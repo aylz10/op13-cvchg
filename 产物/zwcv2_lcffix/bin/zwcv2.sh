@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.2 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -10,6 +10,9 @@
 #   CV_ONLY：SOC>=85 或 vbat>=4560 时接管但只降不升；首拍不抬 1200 地板。
 #   FAILSAFE：先压 910mA 地板，连续 FAILSAFE_HOLD_TICKS 拍不回落才释放退出。
 #   SVOOC 直接写目标；PPS/UFCS 走 PID ramp。
+#   v1.3.2：PPS 的 vbus 跟随 2×vbat（低 SOC 7–8V），高压门限按协议；
+#           伪插拔恢复只看 Charging；PPS 不做 180s 时间驱动 reset；
+#           BUS_DROP 对 PPS 用 <5.5V；伪插拔后恢复 saved_target，不再砸回 1200。
 # =============================================================================
 
 SETPOINT=4560
@@ -82,7 +85,8 @@ term_hits=0
 cool_down_forced=0
 dropped_to_5v=0
 warn_tick=0
-saw_9v=0
+saw_high_v=0
+saved_target=0
 done_full=0
 fetch_fail=0
 drop_count=0
@@ -298,6 +302,20 @@ derate_ceiling() {
     fi
 }
 
+# PPS 的 vbus 跟随 2×vbat（低 SOC 只有 7–8V），不能要求 8V；
+# UFCS/SVOOC 才是固定 ~9V。
+high_v_mv() {
+    case "$g_chgtype" in
+        8) echo 5500 ;;
+        14|15) echo 8000 ;;
+        *) echo 5000 ;;
+    esac
+}
+
+v_high_ok() {
+    [ "$g_vbus_mv" -gt "$(high_v_mv)" ]
+}
+
 set_cv_only() {
     if [ "$cv_only" = "1" ]; then
         return 0
@@ -355,6 +373,7 @@ set_initial_target() {
 }
 
 pseudo_plug() {
+    saved_target=$target_current
     log "PSEUDO_PLUG #$((reset_count+1)) start type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma vbus=$g_vbus_mv"
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLUG_START"
     for v in UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
@@ -378,12 +397,12 @@ pseudo_plug() {
     j=0
     cur=""
     vb=0
-    while [ $j -lt 150 ]; do
+    while [ $j -lt 100 ]; do
         sleep 0.1
         cur=$(cat $PSB/status 2>/dev/null)
         vb=$(cat $PSU/voltage_now 2>/dev/null)
         case "$vb" in ''|*[!0-9]*) vb=0 ;; esac
-        [ "$cur" = "Charging" ] && [ "$vb" -gt 8000000 ] && break
+        [ "$cur" = "Charging" ] && break
         j=$((j+1))
     done
     log "PSEUDO_PLUG recovered status=$cur vbus=$vb j=$j"
@@ -398,20 +417,26 @@ pseudo_plug() {
     fi
     update_cap
     case "$g_chgtype" in 8|14|15) ;; *) log "PSEUDO_PLUG unsupported type=$g_chgtype"; return 1 ;; esac
-    if [ "$cap_valid" != "1" ] || [ "$g_online" != "1" ] || [ "$g_vbus_mv" -le 8000 ]; then
-        log "PSEUDO_PLUG no valid cap/9V type=$g_chgtype cap=$cap_current vbus=$g_vbus_mv"
+    if [ "$cap_valid" != "1" ] || [ "$g_online" != "1" ] || ! v_high_ok; then
+        log "PSEUDO_PLUG no valid cap/highV type=$g_chgtype cap=$cap_current vbus=$g_vbus_mv"
         return 1
     fi
     apply_forces
     set_cv_only
     set_initial_target
+    if [ "$saved_target" -gt "$target_current" ]; then
+        target_current=$saved_target
+        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        ceiling=$(derate_ceiling "$g_temp")
+        [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
+    fi
     pid_integral=0
     pid_last_error=0
     pid_last_ms=$(now_ms)
     write_current "$target_current"
     engaged=1
     cool_down_forced=1
-    saw_9v=0
+    saw_high_v=0
     failsafe_hits=0
     log "PSEUDO_PLUG re-engaged type=$g_chgtype cap=$cap_current cv=$cv_only target=$target_current count=$reset_count"
     return 0
@@ -551,7 +576,9 @@ apply_temp_preset() {
     esac
 }
 
-log "zwcv2 v1.3 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+load_conf
+
+log "zwcv2 v1.3.2 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -610,7 +637,7 @@ while true; do
         continue
     fi
 
-    if [ "$engaged" = "0" ] && [ "$dropped_to_5v" = "1" ] && [ "$g_vbus_mv" -gt 8000 ] && [ "$drop_count" -lt "$MAX_REENGAGE" ]; then
+    if [ "$engaged" = "0" ] && [ "$dropped_to_5v" = "1" ] && v_high_ok && [ "$drop_count" -lt "$MAX_REENGAGE" ]; then
         log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv"
         apply_forces
         set_cv_only
@@ -634,7 +661,7 @@ while true; do
             sleep 5
             continue
         fi
-        if [ "$g_vbus_mv" -le 8000 ]; then
+        if ! v_high_ok; then
             sleep 2
             continue
         fi
@@ -654,7 +681,7 @@ while true; do
         cool_down_forced=1
         term_hits=0
         dropped_to_5v=0
-        saw_9v=0
+        saw_high_v=0
         freeze_raise=0
         failsafe_hits=0
         last_reset_ms=$(now_ms)
@@ -665,7 +692,7 @@ while true; do
 
     set_cv_only
 
-    if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && [ "$g_vbus_mv" -gt 8000 ] && [ "$reset_count" -lt "$MAX_RESET" ]; then
+    if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && v_high_ok && [ "$reset_count" -lt "$MAX_RESET" ]; then
         if [ $(( $(now_ms) - last_reset_ms )) -ge 30000 ]; then
             if [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * 85 / 100)) ]; then
                 backoff_cnt=$((backoff_cnt + 1))
@@ -675,7 +702,7 @@ while true; do
         else
             backoff_cnt=0
         fi
-        if [ "$backoff_cnt" -ge 3 ] || { [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ $(( $(now_ms) - last_reset_ms )) -ge $((RESET_INTERVAL * 1000)) ]; }; then
+        if [ "$backoff_cnt" -ge 3 ] || { [ "$g_chgtype" != "8" ] && [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ $(( $(now_ms) - last_reset_ms )) -ge $((RESET_INTERVAL * 1000)) ]; }; then
             if pseudo_plug; then
                 continue
             fi
@@ -685,7 +712,7 @@ while true; do
         fi
     fi
 
-    [ "$g_vbus_mv" -gt 8000 ] && saw_9v=1
+    v_high_ok && saw_high_v=1
 
     if [ "$g_vbat_mv" -ge "$FAILSAFE" ]; then
         failsafe_hits=$((failsafe_hits + 1))
@@ -725,10 +752,16 @@ while true; do
         log "unfreeze raise, vbat=$g_vbat_mv"
     fi
 
-    if [ "$g_vbus_mv" -lt 6000 ] && [ "$dropped_to_5v" = "0" ] && [ "$saw_9v" = "1" ]; then
+    drop_now=0
+    if [ "$g_chgtype" = "8" ]; then
+        [ "$g_vbus_mv" -lt 5500 ] && drop_now=1
+    else
+        [ "$g_vbus_mv" -lt 6000 ] && [ "$saw_high_v" = "1" ] && drop_now=1
+    fi
+    if [ "$drop_now" = "1" ] && [ "$dropped_to_5v" = "0" ]; then
         dropped_to_5v=1
         drop_count=$((drop_count + 1))
-        log "BUS_DROP 9V->5V at type=$g_chgtype soc=$g_soc -> RELEASE_ALL"
+        log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc -> RELEASE_ALL"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,BUS_DROP"
         release_all
         sleep 2
