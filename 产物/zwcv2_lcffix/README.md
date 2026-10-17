@@ -1,7 +1,13 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.1
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.1 修复（必须先看）
+
+- v1.3 的 UFCS_ENABLE=0 是 zwcv2 启动后才置 UFCS_DISABLE；但 service 是在插电后才启动 zwcv2，此时充电器已经握手 UFCS，再置 disable 只会掉到 5V，不会重新选 SVOOC/PPS。
+- v1.3.1 让 service 在 **charger_wait 之前（未插电）** 读取 zwcv1.conf 并预置 UFCS_DISABLE；插上时充电器直接看到 UFCS 禁用，才会选 SVOOC/PPS。
+- 实测：v1.3 的第一次 SVOOC 重插失败（停在 UFCS 15/5V）；v1.3.1 修复后重测。
 
 ## v1.3 做了什么
 

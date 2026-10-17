@@ -1,9 +1,8 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务 v1.3（UFCS/PPS/SVOOC 多协议 + UFCS_ENABLE 开关）
+# zwcv2 + lcffix 开机自启服务 v1.3.1（UFCS/PPS/SVOOC 多协议 + UFCS_ENABLE 开关）
+# v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 必须在“未插电”时预置，否则插上后已经握手 UFCS，
+#         再置 disable 只会掉 5V，充电器不会重新选 SVOOC/PPS。
 # v1.3：启动前/子进程退出后清全部 12 个 force（3 CURR + 2 SVOOC 附加 + 4 DISABLE + 3 公共）。
-#  1) 加载 lcffix.ko 并武装（屏蔽 LCF 对 UFCS_DISABLE 的投票）
-#  2) 事件驱动监督：charger_wait 阻塞在内核 uevent 上（未插电零唤醒）
-#  3) 日志：全部落 MODDIR/logs/，CSV 只保留最近 KEEP_CSV 份，服务日志保留 KEEP_LOG 份
 MODDIR=$(dirname "$0")
 LOGDIR=$MODDIR/logs
 KEEP_CSV=10
@@ -34,6 +33,37 @@ clear_forces() {
     done
 }
 
+set_disable() {
+    local n=$1 v=$2
+    chmod 0644 /proc/oplus-votable/$n/force_active 2>/dev/null
+    echo 0 > /proc/oplus-votable/$n/force_active 2>/dev/null
+    chmod 0644 /proc/oplus-votable/$n/force_val 2>/dev/null
+    echo "$v" > /proc/oplus-votable/$n/force_val 2>/dev/null
+    if [ "$v" = "1" ]; then
+        echo 1 > /proc/oplus-votable/$n/force_active 2>/dev/null
+    else
+        echo 0 > /proc/oplus-votable/$n/force_active 2>/dev/null
+    fi
+    chmod 0444 /proc/oplus-votable/$n/force_active 2>/dev/null
+    chmod 0444 /proc/oplus-votable/$n/force_val 2>/dev/null
+}
+
+apply_ufcs_mode() {
+    local e
+    e=$(grep '^UFCS_ENABLE=' "$MODDIR/zwcv1.conf" 2>/dev/null | tail -1 | cut -d= -f2)
+    case "$e" in
+        0|1) : ;;
+        *) e=1 ;;
+    esac
+    if [ "$e" = "0" ]; then
+        set_disable UFCS_DISABLE 1
+    else
+        set_disable UFCS_DISABLE 0
+    fi
+    set_disable PPS_DISABLE 0
+    set_disable VOOC_DISABLE 0
+}
+
 i=0
 while [ $i -lt 120 ]; do
     [ "$(getprop sys.boot_completed)" = "1" ] && break
@@ -56,9 +86,14 @@ else
     echo "[$(date '+%F %T')] ERROR: lcf_enable 不可写，LCF 屏蔽未生效" >> $LOG
 fi
 
+clear_forces
+apply_ufcs_mode
+echo "[$(date '+%F %T')] pre-wait UFCS mode applied" >> $LOG
+
 export LOG_DIR="$LOGDIR"
 export CONF="$MODDIR/zwcv1.conf"
 while true; do
+    apply_ufcs_mode
     if [ -x $MODDIR/bin/charger_wait ]; then
         $MODDIR/bin/charger_wait
         rc=$?
@@ -73,11 +108,13 @@ while true; do
     fi
     sleep 3
     clear_forces
-    echo "[$(date '+%F %T')] pre-start clear 12 forces" >> $LOG
+    apply_ufcs_mode
+    echo "[$(date '+%F %T')] pre-start clear 12 forces + UFCS mode" >> $LOG
     echo "[$(date '+%F %T')] charger online -> start zwcv2" >> $LOG
     sh $MODDIR/bin/zwcv2.sh >> $LOG 2>&1
     rc=$?
     clear_forces
+    apply_ufcs_mode
     echo "[$(date '+%F %T')] zwcv2 exited rc=$rc" >> $LOG
     ls -1t $LOGDIR/zwcv2-run-*.csv 2>/dev/null | tail -n +$((KEEP_CSV + 1)) | while read f; do rm -f "$f"; done
     [ "$(cat /sys/class/power_supply/usb/online 2>/dev/null)" = "1" ] && sleep 60

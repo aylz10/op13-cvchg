@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=zwcv2恒压+LCF屏蔽
-version=v1.3
-versionCode=5
+version=v1.3.1
+versionCode=6
 author=枫落1911
-description=一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍；12节点清理。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
+description=一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍；12节点清理。v1.3.1修复：UFCS_ENABLE=0 的 UFCS_DISABLE 在未插电时由 service 预置，避免插上后才置 disable 掉 5V 不重协商。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
 updateJson=
