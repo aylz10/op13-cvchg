@@ -1,0 +1,7 @@
+id=zwcv2_lcffix
+name=zwcv2恒压+LCF屏蔽
+version=v1.2
+versionCode=3
+author=枫落1911
+description=一加13(PJZ110) UFCS force恒压 + kretprobe屏蔽LCF。9V全程不断，0→80%约14min(原厂阶梯约17min)。v1.1:零轮询+日志落模块目录。v1.2:三档热平衡温控(comfort/balanced/aggressive)+降速带改为单调下降绝对值地板+删除空操作温度墙+高温释放COOL_DOWN让平台降速作后备+修复conf白名单。不改原厂满充/安全阈值，可随时回滚。
+updateJson=
