@@ -1,6 +1,12 @@
 #!/system/bin/sh
 # =============================================================================
 # zwcv2.sh — 一加13 PJZ110 用户态恒压 + 伪插拔会话重置控制器 v2.0（自研）
+# v1.2.1 热修（2026-10-17）：
+#   pseudo_plug 会置 UFCS/VOOC/PPS/CHG_DISABLE 四个 force；原 cleanup 只清 4 个控制节点，
+#   伪插拔窗口内被杀会残留 disable=1，导致充电被禁用。本版：
+#   - release_all 清全部 8 个 force；
+#   - cleanup 加 EXIT trap（保留原退出码），信号 trap 先 cleanup 再 exit 0；
+#   - 启动时先清一次残留，service.sh 启动前/子进程退出后再清一次。
 # v1.3（依据 2026-10-13 全程实测的 FAILSAFE 4576 事件）：
 #   9) BUS_DROP 时立即 release_all（v1.x 的"冻结写"会把最后写值 9100 留在 votable 上，
 #      重新 9V 协商时内核带着这个帽裸奔，实测冲到 4576 被 FAILSAFE 接住——教训），
@@ -174,7 +180,10 @@ apply_forces() {
 
 release_all() {
     log "RELEASE_ALL forces"
-    for v in UFCS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE; do
+    # v1.2.1: 必须清全部 8 个。pseudo_plug 会置位 4 个 *_DISABLE，
+    # 旧版只清 4 个控制节点，伪插拔窗口内被杀会留下 disable=1。
+    for v in UFCS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE \
+             UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
         vset $VOT/$v/force_active 0
         vset $VOT/$v/force_val 0
     done
@@ -241,13 +250,18 @@ pseudo_plug() {
     fi
 }
 
+cleanup_done=0
 cleanup() {
+    # v1.2.1: EXIT trap 与信号 trap 可能先后触发，用 guard 保证只清一次；
+    # 不在 cleanup 内部 exit，避免把 FETCH_FAIL/FAILSAFE 的 exit 1 改成 0。
+    [ "$cleanup_done" = "1" ] && return 0
+    cleanup_done=1
     log "CLEANUP"
     release_all
     vset $BATTDIR/mmi_charging_enable 1
-    exit 0
 }
-trap cleanup INT TERM HUP
+trap 'cleanup; exit 0' INT TERM HUP
+trap cleanup EXIT
 
 load_conf() {
     [ -f "$CONF" ] || return 0
@@ -288,9 +302,13 @@ derate_ceiling() {
     fi
 }
 
-log "zwcv2 v1.2 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT max=$VOLT_MAX red=$HARD_RED fv=$FV_TARGET preset=$TEMP_PRESET TLO=$TEMP_DERATE_TLO TMID=$TEMP_DERATE_TMID THI=$TEMP_DERATE_THI ISTAR=$DERATE_I_STAR FLOOR=$DERATE_FLOOR_MA cdtmax=$COOL_DOWN_FORCE_TMAX div=$VOTABLE_DIV"
+log "zwcv2 v1.2.1 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT max=$VOLT_MAX red=$HARD_RED fv=$FV_TARGET preset=$TEMP_PRESET TLO=$TEMP_DERATE_TLO TMID=$TEMP_DERATE_TMID THI=$TEMP_DERATE_THI ISTAR=$DERATE_I_STAR FLOOR=$DERATE_FLOOR_MA cdtmax=$COOL_DOWN_FORCE_TMAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
+
+# v1.2.1: 启动时清一次上一次崩溃/伪插拔残留（8 个 force 全部归零）
+log "STARTUP_CLEANUP stale forces"
+release_all
 
 while true; do
     load_conf

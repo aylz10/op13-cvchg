@@ -1,4 +1,4 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.2
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.2.1
 
 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 实测验证（2026-10-15 与 2026-10-16 两次全程 1%→100%）。
 
@@ -7,6 +7,13 @@
    ⇒ LCF（STRATEGY_LOW_CURR_FULL）永不投 CHG_FULL_VOTER ⇒ 快充不会因「低电流充满」提前退出。
 2. **zwcv2.sh**：用户态 UFCS_CURR force 接管 + PID 恒压（setpoint 4560 mV），
    让 9 V 会话持续到 100%，后段走 9 V CV 而不是 5 V 涓流。
+
+## v1.2.1 热修（2026-10-17）
+
+- **问题**：`pseudo_plug()` 会置 `UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE` 四个 force；旧 `cleanup()` 只清 4 个控制节点。伪插拔窗口（3–6 s）内收到 SIGTERM/SIGINT，或进程被 SIGKILL，会残留 `disable=1`，充电可能被一直禁用；正常 service 停止/重启也不会清。
+- **修复**：`release_all` 清全部 8 个 force；`cleanup` 加 EXIT trap（保留原退出码）；启动时先清一次；`service.sh` 启动前/子进程退出后再清一次。
+- **不改充电控制行为**：v1.2 的配置、温控曲线、阈值、伪插拔时序完全不变。
+- **回滚**：卸载 v1.2.1，重刷 `zwcv2_lcffix-v1.2.zip`。
 
 ## v1.2 变更（温控重做）
 

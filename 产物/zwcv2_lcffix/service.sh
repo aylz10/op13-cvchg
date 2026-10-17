@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务（v1.2：事件驱动零轮询 + 日志 A 方案 + 三档热平衡温控）
+# zwcv2 + lcffix 开机自启服务（v1.2.1：事件驱动 + 日志 A 方案 + 三档热平衡温控）
+# v1.2.1 热修：启动前/子进程退出后清全部 8 个 force，覆盖伪插拔窗口被 SIGKILL 的残留。
 #  1) 加载 lcffix.ko 并武装（屏蔽 LCF 对 UFCS_DISABLE 的投票）
 #  2) 事件驱动监督：charger_wait 阻塞在内核 uevent 上（未插电零唤醒）
 #  3) 日志：全部落 MODDIR/logs/，CSV 只保留最近 KEEP_CSV 份，服务日志保留 KEEP_LOG 份
@@ -22,6 +23,19 @@ if [ -f "$LOG" ]; then
 fi
 
 echo "[$(date '+%F %T')] service start MODDIR=$MODDIR" >> $LOG
+
+# v1.2.1: 清全部 8 个 force（含 4 个 *_DISABLE），覆盖上一次 SIGKILL/伪插拔残留
+clear_forces() {
+    for v in UFCS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE \
+             UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
+        chmod 0644 /proc/oplus-votable/$v/force_active 2>/dev/null
+        echo 0 > /proc/oplus-votable/$v/force_active 2>/dev/null
+        chmod 0644 /proc/oplus-votable/$v/force_val 2>/dev/null
+        echo 0 > /proc/oplus-votable/$v/force_val 2>/dev/null
+        chmod 0444 /proc/oplus-votable/$v/force_active 2>/dev/null
+        chmod 0444 /proc/oplus-votable/$v/force_val 2>/dev/null
+    done
+}
 
 # --- 等系统启动完成 ---
 i=0
@@ -63,9 +77,13 @@ while true; do
         while [ "$(cat /sys/class/power_supply/usb/online 2>/dev/null)" != "1" ]; do sleep 30; done
     fi
     sleep 3
+    clear_forces
+    echo "[$(date '+%F %T')] pre-start clear forces" >> $LOG
     echo "[$(date '+%F %T')] charger online -> start zwcv2" >> $LOG
     sh $MODDIR/bin/zwcv2.sh >> $LOG 2>&1
-    echo "[$(date '+%F %T')] zwcv2 exited rc=$?" >> $LOG
+    rc=$?
+    clear_forces
+    echo "[$(date '+%F %T')] zwcv2 exited rc=$rc" >> $LOG
     # --- 3) A 方案：CSV 只保留最近 KEEP_CSV 份 ---
     ls -1t $LOGDIR/zwcv2-run-*.csv 2>/dev/null | tail -n +$((KEEP_CSV + 1)) | while read f; do rm -f "$f"; done
     # 防热循环：zwcv2 非拔线退出（仍在充电）时多等一会
