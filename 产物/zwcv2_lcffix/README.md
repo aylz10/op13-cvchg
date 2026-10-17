@@ -1,109 +1,89 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.2.1
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3
 
-一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 实测验证（2026-10-15 与 2026-10-16 两次全程 1%→100%）。
+> 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
+> 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
 
-## 做了什么
-1. **lcffix.ko**：kretprobe 挂 __lcf_strategy_get_data，return handler 把出参 *ret_val 写回 0
-   ⇒ LCF（STRATEGY_LOW_CURR_FULL）永不投 CHG_FULL_VOTER ⇒ 快充不会因「低电流充满」提前退出。
-2. **zwcv2.sh**：用户态 UFCS_CURR force 接管 + PID 恒压（setpoint 4560 mV），
-   让 9 V 会话持续到 100%，后段走 9 V CV 而不是 5 V 涓流。
+## v1.3 做了什么
 
-## v1.2.1 热修（2026-10-17）
-
-- **问题**：`pseudo_plug()` 会置 `UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE` 四个 force；旧 `cleanup()` 只清 4 个控制节点。伪插拔窗口（3–6 s）内收到 SIGTERM/SIGINT，或进程被 SIGKILL，会残留 `disable=1`，充电可能被一直禁用；正常 service 停止/重启也不会清。
-- **修复**：`release_all` 清全部 8 个 force；`cleanup` 加 EXIT trap（保留原退出码）；启动时先清一次；`service.sh` 启动前/子进程退出后再清一次。
-- **不改充电控制行为**：v1.2 的配置、温控曲线、阈值、伪插拔时序完全不变。
-- **回滚**：卸载 v1.2.1，重刷 `zwcv2_lcffix-v1.2.zip`。
-
-## v1.2 变更（温控重做）
-
-### 1. 三档热平衡温控（核心）
-
-旧版降速带是「41→44.5 ℃ 线性压到 50%，之后**恒定 4550 mA**」——问题在于
-**50% 地板在高温段变成「下限绑架」**：45 ℃ 到 70 ℃ 输出恒定 4550 mA，
-等于把「高温失控」路径留着（安全天花板高达 42–51 ℃）。
-
-新版改为**单调下降 + 绝对值地板**，并按热平衡理论标定三档：
-
-    平衡温度是 T→限流→发热→T 反馈环的不动点。
-    让曲线在 T_MID 处与「热中性线」相交，平衡温度即锁定在 T_MID：
-      I_neutral(T) = 1000 * sqrt( (T - T_amb) / (R_th * 2 * R_eff) )
-      T_amb=27.8C, R_th=9.00 K/W, R_eff≈40 mΩ
-
-| 预设 | 折线（温度℃→电流mA） | 平衡温度 | 0→80% | 安全天花板 |
-|---|---|---|---|---|
-| comfort | (38,9100)→(40,4109)→(48,910) | **40.0 ℃** | 26.7 min | 28.4 ℃ |
-| balanced（默认） | (41,9100)→(45,4877)→(52,910) | **45.0 ℃** | 21.3 min | 28.7 ℃ |
-| aggressive | (42,9100)→(48,5453)→(55,910) | **48.0 ℃** | 19.0 min | 28.4 ℃ |
-
-> 旧版地板 4550 mA 对应天花板 **42–51 ℃**；三档地板 910 mA 对应 **28.4–28.7 ℃**。
-> **地板不改变平衡温度，只决定「温度失控时最多能烧到多少」** —— 这是三档最重要的安全改进。
-
-### 2. 删除空操作温度墙（P2）
-
-原 TEMP_STOP=450（45 ℃）分支的动作是「降到触发瞬间 target 的 50%」，
-而 derate 在 44.5 ℃ 已压到地板 ⇒ 2026-10-16 实测温度最高 44.5 ℃、**该分支从未触发**。
-现已删除，由降速带统一承担。
-
-### 3. 高温释放 COOL_DOWN force
-
-旧版在任何温度都写 COOL_DOWN/force_val=0 + force_active=1，把平台降速路径关掉。
-新版**超过 COOL_DOWN_FORCE_TMAX（默认 45 ℃）就释放**，让平台降速作为后备；低温段仍屏蔽以保速度。
-
-### 4. 接管闸门语义反转（关键安全修复）
-
-旧版 ENGAGE_MAX_TEMP=445（44.5 ℃）的语义是「**超过则不接管**」——
-一旦原厂温控被去温控类模块破坏，**高温时模块完全不接管 = 放任原厂 9100 mA**。
-新版反转为「**高温仍然接管**，只是起始电流 = 该温度对应的降速带值」，
-仅超过极端上界 ENGAGE_MAX_TEMP（默认 56 ℃）才拒绝。
-
-### 5. 修复 conf 白名单（P1）
-
-旧版 load_conf 白名单漏了温控参数 ⇒ 往 conf 写会被**静默忽略**。
-现已补全，并新增 6 个 v1.2 参数。
-
-## 实测成绩（原厂满充阈值一字未改）
-
-| 指标 | 有风扇（2026-10-15） | 无散热（2026-10-16，环温 27.8 ℃，起点 34.6 ℃） |
-|---|---|---|
-| 0 → 80% | **14.20 min** | 22.10 min |
-| 80 → 100% | 17.52 min | 14.89 min |
-| 母线 >8 V | **100%**（5557/5557） | 98.6%（706/716，唯一缺口是伪插拔的 5 V 窗口） |
-| LCF 断言 / 挡下 / 漏挡 | 109 / 109 / 0 | 111 / 111 / **0** |
-| max 电池温度 | 42.4 ℃ | 44.5 ℃（全程零平台介入） |
+- 多协议：UFCS（charge_type=15）、PPS（8）、SVOOC（14）三条控制路径；
+- 动态 cap：按 adapter_power / cpa_power 的较小值查表，未知或 0 时 fail-closed，不接管；
+- UFCS_ENABLE 开关：1=UFCS 优先；0=UFCS_DISABLE=1，PPS/SVOOC 由充电器自己选；
+- 主动 CV_ONLY：SOC>=85% 或 vbat>=4560mV 时接管但只降不升，首拍不抬 1200mA 地板；
+- FAILSAFE：vbat>=4575mV 时先压 910mA 地板，连续 3 拍不回落才释放退出；
+- 12 节点清理：3 个 CURR + 2 个 SVOOC 附加 + 4 个 DISABLE + COOL_DOWN/FV_MAX/GAUGE_UPDATE；
+- 电压统一官方：SETPOINT 4560 / FV_MAX 4500 / VOLT_MAX 4565 / HARD_RED 4570 / FAILSAFE 4575，不再按协议降 4490/4500；
+- 配置不再 eval：白名单 + 数字/范围校验；注入串会被忽略并记 CONF_IGNORE。
 
 ## 安装
-KernelSU / Magisk 管理器直接刷入本 ZIP，重启生效。
 
-## 日志与回滚
-- 日志：/data/adb/modules/zwcv2_lcffix/logs/
-  - zwcv2_lcffix.log（服务事件 + zwcv2 stdout）
-  - zwcv2-run-<epoch>.csv（逐拍控制采样，保留最近 10 份）
-- 临时停用屏蔽：echo 0 > /sys/module/lcffix/parameters/lcf_enable
-- 完全回滚：卸载模块（uninstall.sh 自动 rmmod + 清空所有 force）
+1. KSU/Magisk 刷入 zwcv2_lcffix-v1.3.zip；
+2. 重启；
+3. 看日志 /data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log。
 
-## 可调参数
+## 配置：模块目录/zwcv1.conf
 
-<模块目录>/zwcv1.conf 或 /data/local/tmp/zwcv1.conf（KEY=VAL，每循环热读）：
+service.sh 会把它作为 CONF 传给 zwcv2.sh。修改后重启服务或等下一轮 load_conf；UFCS_ENABLE 切换必须物理拔插一次。
 
-    # 温控档位（三选一）
-    TEMP_PRESET=balanced      # comfort | balanced | aggressive | custom
+| 键 | 默认 | 作用 |
+|---|---|---|
+| UFCS_ENABLE | 1 | 1=UFCS 优先；0=禁 UFCS，PPS/SVOOC 由充电器选 |
+| TEMP_PRESET | balanced | comfort / balanced / aggressive / custom |
+| SOC_CV_ONLY | 85 | 达到该 SOC 后只降不升 |
+| VBAT_CV_ONLY | 4560 | 达到该 vbat 后只降不升 |
+| FAILSAFE_HOLD_TICKS | 3 | FAILSAFE 压 910mA 后连续多少拍才释放 |
+| RESET_ENABLE | 1 | 伪插拔会话重置开关 |
+| RESET_INTERVAL | 180 | CC 段周期重置秒数（最小 10） |
+| MAX_RESET | 4 | 单会话最多重置次数 |
+| CAP_MAX | 9100 | 动态 cap 上限 |
+| SETPOINT / FV_TARGET / HARD_RED / FAILSAFE | 4560 / 4500 / 4570 / 4575 | 官方电压；取消注释可覆盖 |
 
-    # 选 custom 时下面 5 个值生效（也可在预设基础上覆盖）
-    TEMP_DERATE_TLO=410       # 起始温度(0.1C)
-    TEMP_DERATE_TMID=450      # 目标平衡温度(0.1C)
-    TEMP_DERATE_THI=520       # 到达地板温度(0.1C)
-    DERATE_I_STAR=4877        # T_MID 处限流(mA)
-    DERATE_FLOOR_MA=910       # 地板(mA)
+显式写 TEMP_DERATE_TLO/TMID/THI/DERATE_I_STAR/DERATE_FLOOR_MA 会关闭预设覆盖；TEMP_PRESET=custom 使用显式值。
 
-    COOL_DOWN_FORCE_TMAX=450  # 超过此温度(0.1C)释放 COOL_DOWN force
-    ENGAGE_MAX_TEMP=560       # 极端上界(0.1C)，超过则不接管
+## 协议与 cap
 
-    # 恒压与安全红线（一般不动）
-    SETPOINT=4560
-    VOLT_MAX=4565
-    HARD_RED=4570
-    FAILSAFE=4575
+| 协议 | charge_type | 控制节点 | 典型 cap |
+|---|---:|---|---:|
+| UFCS | 15 | UFCS_CURR | 100W→9100；vivo 33W→3000 |
+| PPS | 8 | PPS_CURR | 55W→5000 |
+| SVOOC | 14 | VOOC_CURR + WIRED_FCC + WIRED_ICL | 100W→9100 |
 
-> **温度口径提醒**：以上温度都是**电池表贴传感器**读数。电芯核心可能比表贴高 1–2 ℃，
-> 因此 comfort 的「平衡 40 ℃」按核心温度算可能是 41–42 ℃。
+- 动态 cap 用 min(adapter_power, cpa_power)；已知功率查表，未知功率用 mW/11，上限 9100；
+- adapter_power 或 cpa_power 为 0/读不到：不接管；
+- SVOOC 直接写目标，不走 PID ramp；PPS/UFCS 走 PID；
+- Xiaomi 67W 是 PD（charge_type=6），不在本模块范围，直接拒绝。
+
+## UFCS_ENABLE 的实际效果
+
+| 适配器 | UFCS_ENABLE=1 | UFCS_ENABLE=0 |
+|---|---|---|
+| 原厂 100W | UFCS 100W，cap 9100 | SVOOC 100W，cap 9100 |
+| vivo 120W | UFCS 33W，cap 3000 | PPS 55W，cap 5000 |
+| Xiaomi 67W | PD 6，拒绝 | PD 6，拒绝 |
+
+关闭 UFCS 后，模块只置 UFCS_DISABLE=1，PPS_DISABLE/VOOC_DISABLE 保持 0；充电器自己选 PPS 还是 SVOOC。模块不能替用户拔线；切换后必须物理拔插，日志会写 replug required。
+
+## 安全与清理
+
+- CV_ONLY：85% / 4560mV 起只降不升；高 SOC 新插枪不会先抬 1200mA；
+- FAILSAFE：4575mV 先压 910mA，3 拍不回落才释放退出；
+- HARD_RED：4570mV 降 8% 并冻结升流，回落到 WARN_ZONE 以下解冻；
+- 温度降速带：单调下降 + 910mA 绝对地板；56℃ 以上仍接管，不交还原厂；
+- 清理：release_all 清 12 个节点；启动、service 启动前、子进程退出后都清；SIGTERM 由 trap 清；SIGKILL 由下一次启动清；
+- 伪插拔窗口内被杀不会留下 DISABLE=1。
+
+## 日志
+
+- /data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log：服务事件 + 控制器 stdout；
+- zwcv2-run-<epoch>.csv：逐拍采样，保留最近 10 份；
+- 关键行：CAP、ENGAGE、CV_ONLY、SVOOC_DIRECT、FAILSAFE、HARD_RED、PSEUDO_PLUG、CLEANUP。
+
+## 已验证 / 未验证
+
+- 协议节点与真机握手已实测：原厂 100W UFCS 100W、SVOOC 100W；vivo 120W UFCS 33W、PPS 55W；Xiaomi 67W PD 被拒绝；
+- v1.3 控制逻辑已用宿主假 sysfs 覆盖：UFCS/PPS/SVOOC、动态 cap、CV_ONLY、FAILSAFE、12 节点清理、配置注入、UFCS_ENABLE；
+- v1.3 尚未做完整 0→100 真机满充验收；首次刷入建议先看日志和温度，保留 v1.2.1 ZIP 回滚。
+
+## 回滚
+
+- 卸载 v1.3，重刷 zwcv2_lcffix-v1.2.1.zip（v1.2 + 8-force 清理热修）；
+- 或 git checkout v1.2.1 -- 脚本/zwcv2.sh 产物/zwcv2_lcffix/。

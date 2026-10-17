@@ -1,6 +1,6 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务（v1.2.1：事件驱动 + 日志 A 方案 + 三档热平衡温控）
-# v1.2.1 热修：启动前/子进程退出后清全部 8 个 force，覆盖伪插拔窗口被 SIGKILL 的残留。
+# zwcv2 + lcffix 开机自启服务 v1.3（UFCS/PPS/SVOOC 多协议 + UFCS_ENABLE 开关）
+# v1.3：启动前/子进程退出后清全部 12 个 force（3 CURR + 2 SVOOC 附加 + 4 DISABLE + 3 公共）。
 #  1) 加载 lcffix.ko 并武装（屏蔽 LCF 对 UFCS_DISABLE 的投票）
 #  2) 事件驱动监督：charger_wait 阻塞在内核 uevent 上（未插电零唤醒）
 #  3) 日志：全部落 MODDIR/logs/，CSV 只保留最近 KEEP_CSV 份，服务日志保留 KEEP_LOG 份
@@ -11,7 +11,6 @@ KEEP_LOG=2
 mkdir -p "$LOGDIR" 2>/dev/null
 LOG=$LOGDIR/zwcv2_lcffix.log
 
-# --- 服务日志轮转（保留最近 KEEP_LOG 份）---
 if [ -f "$LOG" ]; then
     i=$KEEP_LOG
     while [ $i -ge 1 ]; do
@@ -24,10 +23,8 @@ fi
 
 echo "[$(date '+%F %T')] service start MODDIR=$MODDIR" >> $LOG
 
-# v1.2.1: 清全部 8 个 force（含 4 个 *_DISABLE），覆盖上一次 SIGKILL/伪插拔残留
 clear_forces() {
-    for v in UFCS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE \
-             UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
+    for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
         chmod 0644 /proc/oplus-votable/$v/force_active 2>/dev/null
         echo 0 > /proc/oplus-votable/$v/force_active 2>/dev/null
         chmod 0644 /proc/oplus-votable/$v/force_val 2>/dev/null
@@ -37,7 +34,6 @@ clear_forces() {
     done
 }
 
-# --- 等系统启动完成 ---
 i=0
 while [ $i -lt 120 ]; do
     [ "$(getprop sys.boot_completed)" = "1" ] && break
@@ -46,7 +42,6 @@ while [ $i -lt 120 ]; do
 done
 sleep 25
 
-# --- 1) lcffix ---
 if grep -q lcffix /proc/modules 2>/dev/null; then
     echo "[$(date '+%F %T')] lcffix already loaded" >> $LOG
 else
@@ -61,8 +56,8 @@ else
     echo "[$(date '+%F %T')] ERROR: lcf_enable 不可写，LCF 屏蔽未生效" >> $LOG
 fi
 
-# --- 2) 事件驱动监督（未插电时零轮询）---
 export LOG_DIR="$LOGDIR"
+export CONF="$MODDIR/zwcv1.conf"
 while true; do
     if [ -x $MODDIR/bin/charger_wait ]; then
         $MODDIR/bin/charger_wait
@@ -78,14 +73,12 @@ while true; do
     fi
     sleep 3
     clear_forces
-    echo "[$(date '+%F %T')] pre-start clear forces" >> $LOG
+    echo "[$(date '+%F %T')] pre-start clear 12 forces" >> $LOG
     echo "[$(date '+%F %T')] charger online -> start zwcv2" >> $LOG
     sh $MODDIR/bin/zwcv2.sh >> $LOG 2>&1
     rc=$?
     clear_forces
     echo "[$(date '+%F %T')] zwcv2 exited rc=$rc" >> $LOG
-    # --- 3) A 方案：CSV 只保留最近 KEEP_CSV 份 ---
     ls -1t $LOGDIR/zwcv2-run-*.csv 2>/dev/null | tail -n +$((KEEP_CSV + 1)) | while read f; do rm -f "$f"; done
-    # 防热循环：zwcv2 非拔线退出（仍在充电）时多等一会
     [ "$(cat /sys/class/power_supply/usb/online 2>/dev/null)" = "1" ] && sleep 60
 done

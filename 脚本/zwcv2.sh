@@ -1,91 +1,38 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh — 一加13 PJZ110 用户态恒压 + 伪插拔会话重置控制器 v2.0（自研）
-# v1.2.1 热修（2026-10-17）：
-#   pseudo_plug 会置 UFCS/VOOC/PPS/CHG_DISABLE 四个 force；原 cleanup 只清 4 个控制节点，
-#   伪插拔窗口内被杀会残留 disable=1，导致充电被禁用。本版：
-#   - release_all 清全部 8 个 force；
-#   - cleanup 加 EXIT trap（保留原退出码），信号 trap 先 cleanup 再 exit 0；
-#   - 启动时先清一次残留，service.sh 启动前/子进程退出后再清一次。
-# v1.3（依据 2026-10-13 全程实测的 FAILSAFE 4576 事件）：
-#   9) BUS_DROP 时立即 release_all（v1.x 的"冻结写"会把最后写值 9100 留在 votable 上，
-#      重新 9V 协商时内核带着这个帽裸奔，实测冲到 4576 被 FAILSAFE 接住——教训），
-#      重接管由 RE-ENGAGE 路径重新施加全部 force。
-# v1.2 变更（依据 2026-10-13 全程实测的热拍击事件）：
-#   6) 温度提前降速带：TEMP_DERATE=410 起线性缩 target 上限，450 全停、440 恢复
-#      —— 实测平台在 batt_temp≈44.2C 会硬性断开 UFCS 会话（COOL_DOWN 绕不开 SMART_CHG 温控路径）
-#   7) BUS_DROP 新增重接管路径：vin 复升 >8000 且在安全窗内 -> 重新 apply+PID（最多 3 次/会话）
-#   8) 接管闸门收紧：temp >= 445 不新接管
-# v1.1 变更（依据 AX 首测，数据见 报告/AX-zwcv1-首测报告.md）：
-#   1) 接管爬升改启发式：target = ibat + (SETPOINT-vbat)*1000/R(SOC)，封顶 ibat+2000
-#      —— 消除 v1 初始盲目爬升到 9100 导致的 4571mV 瞬态
-#   2) 分区收紧：WARN 4500 / STOP 4530（原 4480/4540）；节奏 <4500:1s, 4500+:0.5s, 4530+:0.2s
-#   3) HARD_RED 解冻门槛从 STOP_ZONE 改为 <4500
-#   4) 掉档(BUS_DROP)后冻结对 UFCS_CURR 的写入（5V 路径不消费该投票），仅保留终止/安全监控
-#   5) fetch 连续失败 3 次 -> 全量释放退出（防盲控）
-#   用户决策：深尾段不挖（不做 UFCS_DISABLE 覆盖），97% 前后掉档后走原厂 5V 收尾
-#
-# 机制复刻自社区恒压模块 3.1.6.1（已完整逆向，见 报告/AR、AS、AO、AP、AQ），
-# 按本机实测数据重新设计与标定：
-#   - 纯 /proc/oplus-votable 用户态写入，不加载内核模块、不刷分区、不改 dtbo
-#   - 被控量 = 电量计带载电芯电压 battery_log_content: vbat_mv
-#   - 执行器 = UFCS_CURR/force_val + force_active=1（电池侧 mA）
-#   - 旁路  = COOL_DOWN=0、FV_MAX=4500（用户选择 spec 值）、GAUGE_UPDATE=1000
-#   - 明确不做：PLC_FORCE_BUCK（语义未明）、SOC>=90 门禁、伪插拔、fv 4515、52C 温度墙
-#
-# 安全层（自内向外）：
-#   SETPOINT   4560   控制目标（带载 mV）
-#   WARN_ZONE  4500   (SETPOINT-60) 升流步长减半
-#   STOP_ZONE  4530   (SETPOINT-30) 停止升流
-#   VOLT_MAX   4565   清积分 + 紧急降流循环
-#   HARD_RED   4570   用户红线：立即 -8% 并冻结升流（直至回落到 STOP_ZONE 以下）
-#   FAILSAFE   4575   失控线：全量释放所有 force 并退出
-#   TEMP       470/455 电池温度墙（battery/temp 口径，比阶梯传感器低 3-7C）
-#
-# 终止：ui_soc>=100 且 ibat<=1100mA 连续 3 次 -> 全量释放（交还系统）
-# 掉档：vbus<6V（如 LCF 仍触发）-> 记日志、保持现状转入观察（保守 v1）
-#
-# 时钟防御：所有 dt 用 date 实测墙钟，不用 sleep 标称值（AT/AV 记录过 hrtimer 异常）
-#
-# 用法：
-#   DRY_RUN=1 sh zwcv1.sh        # 影子模式：只算只记，不写任何节点
-#   sh zwcv1.sh                  # 实际控制
-#   配置文件热更新： /data/local/tmp/zwcv1.conf  (KEY=VAL, 每循环重读)
+# zwcv2.sh v1.3 — 一加13 PJZ110 多协议用户态恒压控制器
+#   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
+#   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
+#   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
+#   UFCS_ENABLE=1 默认：UFCS 优先；=0：UFCS_DISABLE=1，PPS/SVOOC 由充电器选择。
+#   协议切换必须物理拔插；模块只置 disable，不能替用户拔线。
+#   电压统一官方：SETPOINT 4560 / FV_MAX 4500 / VOLT_MAX 4565 / HARD_RED 4570 / FAILSAFE 4575
+#   CV_ONLY：SOC>=85 或 vbat>=4560 时接管但只降不升；首拍不抬 1200 地板。
+#   FAILSAFE：先压 910mA 地板，连续 FAILSAFE_HOLD_TICKS 拍不回落才释放退出。
+#   SVOOC 直接写目标；PPS/UFCS 走 PID ramp。
 # =============================================================================
 
-# ---------- 默认配置（可被 zwcv1.conf 覆盖，每循环热读） ----------
 SETPOINT=4560
 VOLT_MAX=4565
 WARN_ZONE=4500
 STOP_ZONE=4530
 HARD_RED=4570
 FAILSAFE=4575
-# ===== v1.2 温控：三档热平衡降速带 =====
-# 原理（报告/BQ-三档热平衡标定.md）：
-#   平衡温度是 T→限流→发热→T 反馈环的不动点。让曲线在 T_MID 处与"热中性线"相交，
-#   平衡温度即锁定在 T_MID。热中性线 I_neutral(T) = 1000*sqrt((T-T_amb)/(R_th*2*R_eff))
-#   T_amb=27.8C, R_th=9.00 K/W, R_eff≈40 mΩ（闭环时间加权，不要用 55）
-#   地板 DERATE_FLOOR_MA 不改变平衡温度，只决定"安全天花板"
-#     T_ceiling = T_amb + R_th*(I_floor/1000)^2*2R
-TEMP_PRESET=balanced     # comfort | balanced | aggressive | custom
-# 以下 5 个值在 TEMP_PRESET=custom 时生效；选预设时被自动覆盖（也可在 conf 里显式指定）
-TEMP_DERATE_TLO=410      # 起始温度(0.1C)，此温度以下不降速
-TEMP_DERATE_TMID=450     # 目标平衡温度(0.1C)，曲线在此穿过热中性线
-TEMP_DERATE_THI=520      # 到达地板的温度(0.1C)
-DERATE_I_STAR=4877       # T_MID 处限流(mA，绝对值)
-DERATE_FLOOR_MA=910      # 地板(mA，绝对值)
-# v1.2: ENGAGE_MAX_TEMP 语义反转 —— 不再是"超过则不接管"，而是接管闸门的安全上界。
-#   高温时模块**仍然接管**，只是起始电流 = 该温度对应的降速带值（避免"高温时无人限流"）。
-ENGAGE_MAX_TEMP=560      # 56.0C：超过此温度连接管都不做（仅极端兜底）
-COOL_DOWN_FORCE_TMAX=450 # 45.0C：超过此温度**释放** COOL_DOWN force，让平台降速路径作为后备
+FAILSAFE_HOLD_TICKS=3
+TEMP_PRESET=balanced
+TEMP_DERATE_TLO=410
+TEMP_DERATE_TMID=450
+TEMP_DERATE_THI=520
+DERATE_I_STAR=4877
+DERATE_FLOOR_MA=910
 MAX_REENGAGE=3
-# ---- v2 新增：伪插拔（会话重置）----
 RESET_ENABLE=1
-RESET_INTERVAL=180      # CC 段每多少秒重置一次（秒）
-MAX_RESET=4             # 一次插线会话最多重置次数
-RESET_CC_MARGIN=50      # vbat < SETPOINT-该值 才允许重置（mV）
-# v1.2 废弃（保留仅为兼容旧 conf，不再参与计算）：DERATE_FLOOR_PCT / TEMP_STOP / TEMP_RESUME / TEMP_STEP_PCT / TEMP_FLOOR_PCT
-KP=2; KI=1; KD=6
+RESET_INTERVAL=180
+MAX_RESET=4
+RESET_CC_MARGIN=50
+KP=2
+KI=1
+KD=6
 INTEGRAL_CLAMP=200
 MAX_STEP_EMERG_PCT=8
 TERM_CURR=1100
@@ -93,24 +40,38 @@ TERM_SOC=100
 TERM_COUNT=3
 FV_TARGET=4500
 GAUGE_RATE=1000
-ENGAGE_MAX_SOC=96
-ENGAGE_MAX_VBAT=4565
-DRY_RUN=${DRY_RUN:-0}
-VOTABLE_DIV=${VOTABLE_DIV:-1}
+SOC_CV_ONLY=85
+VBAT_CV_ONLY=4560
+UFCS_ENABLE=1
+CAP_MAX=9100
+DRY_RUN=$DRY_RUN
+[ -n "$DRY_RUN" ] || DRY_RUN=0
+VOTABLE_DIV=$VOTABLE_DIV
+[ -n "$VOTABLE_DIV" ] || VOTABLE_DIV=1
 
-CONF=/data/local/tmp/zwcv1.conf
-VOT=/proc/oplus-votable
-PSB=/sys/class/power_supply/battery
-PSU=/sys/class/power_supply/usb
-BATTDIR=/sys/devices/virtual/oplus_chg/battery
+CONF=$CONF
+[ -n "$CONF" ] || CONF=/data/local/tmp/zwcv1.conf
+VOT=$VOT
+[ -n "$VOT" ] || VOT=/proc/oplus-votable
+PSB=$PSB
+[ -n "$PSB" ] || PSB=/sys/class/power_supply/battery
+PSU=$PSU
+[ -n "$PSU" ] || PSU=/sys/class/power_supply/usb
+BATTDIR=$BATTDIR
+[ -n "$BATTDIR" ] || BATTDIR=/sys/devices/virtual/oplus_chg/battery
+ADP=$ADP
+[ -n "$ADP" ] || ADP=/sys/devices/virtual/oplus_chg/common/adapter_power
+CPA=$CPA
+[ -n "$CPA" ] || CPA=/sys/class/oplus_chg/common/cpa_power
+UIP=$UIP
+[ -n "$UIP" ] || UIP=/sys/devices/virtual/oplus_chg/common/ui_power
 HEADFILE=$BATTDIR/battery_log_head
 CONTENTFILE=$BATTDIR/battery_log_content
-# v1.1: 日志目录可由 LOG_DIR 覆盖（KSU 模块传模块目录），默认沿用 /data/local/tmp
-LOG_DIR=${LOG_DIR:-/data/local/tmp}
+LOG_DIR=$LOG_DIR
+[ -n "$LOG_DIR" ] || LOG_DIR=/data/local/tmp
 mkdir -p "$LOG_DIR" 2>/dev/null
 LOGCSV=$LOG_DIR/zwcv2-run-$(date +%s).csv
 
-# ---------- 初始状态 ----------
 pid_integral=0
 pid_last_error=0
 pid_last_ms=0
@@ -128,7 +89,12 @@ drop_count=0
 reset_count=0
 last_reset_ms=0
 backoff_cnt=0
-cap_current=9100    # 会话电流帽（适配器档；本机 9100）
+cap_current=0
+cap_valid=0
+cv_only=0
+failsafe_hits=0
+ufcs_last=$UFCS_ENABLE
+preset_override=0
 
 now_ms() {
     local s
@@ -139,34 +105,129 @@ now_ms() {
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 csv() { echo "$*" >> "$LOGCSV"; }
 
+is_num() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+
+read_num_file() {
+    local v
+    v=$(cat "$1" 2>/dev/null)
+    case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+}
+
 fetch() {
+    [ -f "$HEADFILE" ] || return 1
     [ -f "$CONTENTFILE" ] || return 1
-    eval $(awk -F, '
-        NR==FNR { for(i=1;i<=NF;i++) h[i]=$i; next }
-        { for(i=1;i<=NF;i++) {
-            if (h[i] == "") continue;
-            val = $i;
-            gsub(/^[ \t,]+|[ \t,]+$/, "", val);
-            print h[i] "=" val;
-        } }
+    vals=$(awk -F, '
+        NR==FNR { for (i=1;i<=NF;i++) h[$i]=i; next }
+        {
+            v=$h["vbat_mv"]; gsub(/[[:space:]]/, "", v);
+            a=$h["ibat_ma"]; gsub(/[[:space:]]/, "", a);
+            s=$h["ui_soc"]; gsub(/[[:space:]]/, "", s);
+            t=$h["batt_temp"]; gsub(/[[:space:]]/, "", t);
+            o=$h["wired_online"]; gsub(/[[:space:]]/, "", o);
+            c=$h["charge_type"]; gsub(/[[:space:]]/, "", c);
+            b=$h["wired_vbus_mv"]; gsub(/[[:space:]]/, "", b);
+            print v "|" a "|" s "|" t "|" o "|" c "|" b
+        }
     ' "$HEADFILE" "$CONTENTFILE" 2>/dev/null)
-    g_vbat_mv=${vbat_mv:-0}
-    g_ibat_ma=${ibat_ma:-0}; g_ibat_ma=${g_ibat_ma#-}
-    g_soc=${ui_soc:-0}
-    g_temp=${batt_temp:-0}
-    g_online=${wired_online:-0}
-    g_chgtype=${charge_type:-0}
-    g_vbus_mv=${wired_vbus_mv:-0}
-    case "$g_vbat_mv" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$g_vbat_mv" -gt 0 ]
+    [ -n "$vals" ] || return 1
+    IFS='|' read -r g_vbat_mv g_ibat_ma g_soc g_temp g_online g_chgtype g_vbus_mv <<EOF
+$vals
+EOF
+    g_adapter_power=$(read_num_file "$ADP")
+    g_cpa_power=$(read_num_file "$CPA")
+    g_ui_power=$(read_num_file "$UIP")
+    case "$g_ibat_ma" in -*) g_ibat_ma=$(echo "$g_ibat_ma" | tr -d '-') ;; esac
+    is_num "$g_vbat_mv" || return 1
+    is_num "$g_ibat_ma" || return 1
+    is_num "$g_soc" || return 1
+    is_num "$g_temp" || return 1
+    is_num "$g_online" || return 1
+    is_num "$g_chgtype" || return 1
+    is_num "$g_vbus_mv" || return 1
+    [ "$g_vbat_mv" -gt 0 ] || return 1
+    [ "$g_temp" -gt 0 ] && [ "$g_temp" -lt 1000 ] || return 1
+    [ "$g_soc" -ge 0 ] && [ "$g_soc" -le 100 ] || return 1
+    [ "$g_online" -eq 0 ] || [ "$g_online" -eq 1 ] || return 1
+    return 0
 }
 
 vset() {
-    if [ "$DRY_RUN" = "1" ]; then log "DRY  write $1 = $2"; return 0; fi
+    if [ "$DRY_RUN" = "1" ]; then log "DRY write $1 = $2"; return 0; fi
     [ -e "$1" ] || return 1
     chmod 0644 "$1" 2>/dev/null
     echo "$2" >"$1" 2>/dev/null
     chmod 0444 "$1" 2>/dev/null
+}
+
+cap_from_power() {
+    local mw=$1 w
+    is_num "$mw" || { echo 0; return; }
+    [ "$mw" -gt 0 ] || { echo 0; return; }
+    w=$(( (mw + 500) / 1000 ))
+    case "$w" in
+        10) echo 1000 ;;
+        15) echo 1500 ;;
+        20) echo 2000 ;;
+        22) echo 2200 ;;
+        25) echo 2500 ;;
+        30) echo 3000 ;;
+        35) echo 3500 ;;
+        40) echo 4000 ;;
+        45) echo 4500 ;;
+        50) echo 5000 ;;
+        65) echo 6500 ;;
+        75) echo 7000 ;;
+        80|88) echo 7300 ;;
+        100) echo 9100 ;;
+        120) echo 10900 ;;
+        150) echo 13700 ;;
+        *) echo $(( mw / 11 )) ;;
+    esac
+}
+
+update_cap() {
+    local a=$g_adapter_power c=$g_cpa_power p cap
+    if ! is_num "$a" || ! is_num "$c"; then
+        cap_current=0
+        cap_valid=0
+        return 1
+    fi
+    if [ "$a" -le 0 ] || [ "$c" -le 0 ]; then
+        cap_current=0
+        cap_valid=0
+        return 1
+    fi
+    p=$a
+    [ "$c" -lt "$p" ] && p=$c
+    cap=$(cap_from_power "$p")
+    [ "$cap" -gt "$CAP_MAX" ] && cap=$CAP_MAX
+    if [ "$cap" -le 0 ]; then
+        cap_current=0
+        cap_valid=0
+        return 1
+    fi
+    if [ "$cap" -ne "$cap_current" ]; then
+        log "CAP power=$p mW -> $cap mA"
+    fi
+    cap_current=$cap
+    cap_valid=1
+    return 0
+}
+
+apply_ufcs_switch() {
+    if [ "$UFCS_ENABLE" = "1" ]; then
+        vset $VOT/UFCS_DISABLE/force_active 0
+        vset $VOT/UFCS_DISABLE/force_val 0
+    else
+        vset $VOT/UFCS_DISABLE/force_val 1
+        vset $VOT/UFCS_DISABLE/force_active 1
+    fi
+    vset $VOT/PPS_DISABLE/force_active 0
+    vset $VOT/PPS_DISABLE/force_val 0
+    vset $VOT/VOOC_DISABLE/force_active 0
+    vset $VOT/VOOC_DISABLE/force_val 0
 }
 
 apply_forces() {
@@ -176,37 +237,133 @@ apply_forces() {
     vset $VOT/FV_MAX/force_active 1
     vset $VOT/GAUGE_UPDATE/force_val $GAUGE_RATE
     vset $VOT/GAUGE_UPDATE/force_active 1
+    apply_ufcs_switch
 }
 
 release_all() {
     log "RELEASE_ALL forces"
-    # v1.2.1: 必须清全部 8 个。pseudo_plug 会置位 4 个 *_DISABLE，
-    # 旧版只清 4 个控制节点，伪插拔窗口内被杀会留下 disable=1。
-    for v in UFCS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE \
-             UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
+    for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
         vset $VOT/$v/force_active 0
         vset $VOT/$v/force_val 0
     done
     engaged=0
     cool_down_forced=0
+    cv_only=0
+    failsafe_hits=0
 }
 
 write_current() {
     local val=$(( $1 / VOTABLE_DIV ))
-    vset $VOT/UFCS_CURR/force_val "$val"
-    vset $VOT/UFCS_CURR/force_active 1
+    [ "$val" -lt 0 ] && val=0
+    if [ "$cap_current" -gt 0 ] && [ "$val" -gt "$cap_current" ]; then
+        val=$cap_current
+    fi
+    case "$g_chgtype" in
+        8)
+            vset $VOT/PPS_CURR/force_val "$val"
+            vset $VOT/PPS_CURR/force_active 1
+            ;;
+        15)
+            vset $VOT/UFCS_CURR/force_val "$val"
+            vset $VOT/UFCS_CURR/force_active 1
+            ;;
+        14)
+            vset $VOT/VOOC_CURR/force_val "$val"
+            vset $VOT/VOOC_CURR/force_active 1
+            vset $VOT/WIRED_FCC/force_val "$val"
+            vset $VOT/WIRED_FCC/force_active 1
+            vset $VOT/WIRED_ICL/force_val "$val"
+            vset $VOT/WIRED_ICL/force_active 1
+            ;;
+        *)
+            log "WRITE unsupported chgtype=$g_chgtype"
+            return 1
+            ;;
+    esac
 }
 
-# v2：伪插拔（会话重置）——复刻社区 restart_charging() 最小序列
+derate_ceiling() {
+    local t=$1 istar=$DERATE_I_STAR
+    if [ "$istar" -gt "$cap_current" ]; then
+        istar=$cap_current
+    fi
+    if [ "$t" -le "$TEMP_DERATE_TLO" ]; then
+        echo "$cap_current"
+    elif [ "$t" -le "$TEMP_DERATE_TMID" ]; then
+        echo $(( cap_current + (istar - cap_current) * (t - TEMP_DERATE_TLO) / (TEMP_DERATE_TMID - TEMP_DERATE_TLO) ))
+    elif [ "$t" -le "$TEMP_DERATE_THI" ]; then
+        echo $(( istar + (DERATE_FLOOR_MA - istar) * (t - TEMP_DERATE_TMID) / (TEMP_DERATE_THI - TEMP_DERATE_TMID) ))
+    else
+        echo "$DERATE_FLOOR_MA"
+    fi
+}
+
+set_cv_only() {
+    if [ "$cv_only" = "1" ]; then
+        return 0
+    fi
+    if [ "$g_soc" -ge "$SOC_CV_ONLY" ] || [ "$g_vbat_mv" -ge "$VBAT_CV_ONLY" ]; then
+        cv_only=1
+        if [ "$engaged" = "1" ]; then
+            if [ "$target_current" -gt "$g_ibat_ma" ]; then
+                target_current=$g_ibat_ma
+            fi
+            if [ "$target_current" -gt "$cap_current" ]; then
+                target_current=$cap_current
+            fi
+            write_current "$target_current"
+        fi
+        if [ "$engaged" = "1" ]; then
+            log "CV_ONLY soc=$g_soc vbat=$g_vbat_mv target=$target_current (no raise)"
+        else
+            log "CV_ONLY soc=$g_soc vbat=$g_vbat_mv (no raise; initial target follows)"
+        fi
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,CV_ONLY"
+    fi
+}
+
+set_initial_target() {
+    local ceiling
+    ceiling=$(derate_ceiling "$g_temp")
+    if [ "$g_chgtype" = "14" ]; then
+        target_current=$ceiling
+        if [ "$target_current" -gt "$cap_current" ]; then
+            target_current=$cap_current
+        fi
+        if [ "$cv_only" = "1" ]; then
+            target_current=$g_ibat_ma
+            if [ "$target_current" -gt "$cap_current" ]; then
+                target_current=$cap_current
+            fi
+            if [ "$target_current" -gt "$ceiling" ]; then
+                target_current=$ceiling
+            fi
+        fi
+    else
+        target_current=$g_ibat_ma
+        if [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ]; then
+            target_current=1200
+        fi
+        if [ "$target_current" -gt "$cap_current" ]; then
+            target_current=$cap_current
+        fi
+        if [ "$target_current" -gt "$ceiling" ]; then
+            target_current=$ceiling
+        fi
+    fi
+    [ "$target_current" -lt 0 ] && target_current=0
+}
+
 pseudo_plug() {
-    log "PSEUDO_PLUG #$((reset_count+1)) start soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma vbus=$g_vbus_mv"
+    log "PSEUDO_PLUG #$((reset_count+1)) start type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma vbus=$g_vbus_mv"
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLUG_START"
     for v in UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
         vset $VOT/$v/force_val 1
         vset $VOT/$v/force_active 1
     done
     t_plug=$(now_ms)
-    j=0; cur=""
+    j=0
+    cur=""
     while [ $j -lt 60 ]; do
         sleep 0.1
         cur=$(cat $PSB/status 2>/dev/null)
@@ -218,12 +375,14 @@ pseudo_plug() {
         vset $VOT/$v/force_val 0
         vset $VOT/$v/force_active 0
     done
-    j=0; cur=""; vb=0
+    j=0
+    cur=""
+    vb=0
     while [ $j -lt 150 ]; do
         sleep 0.1
         cur=$(cat $PSB/status 2>/dev/null)
         vb=$(cat $PSU/voltage_now 2>/dev/null)
-        case "$vb" in ''|*[!0-9]*) vb=0;; esac
+        case "$vb" in ''|*[!0-9]*) vb=0 ;; esac
         [ "$cur" = "Charging" ] && [ "$vb" -gt 8000000 ] && break
         j=$((j+1))
     done
@@ -233,27 +392,33 @@ pseudo_plug() {
     last_reset_ms=$(now_ms)
     backoff_cnt=0
     release_all
-    if [ "$vb" -gt 8000000 ]; then
-        sleep 1
-        apply_forces
-        target_current=$g_ibat_ma
-        [ "$target_current" -lt 1200 ] && target_current=1200
-        [ "$target_current" -gt 9100 ] && target_current=9100
-        pid_integral=0; pid_last_error=0; pid_last_ms=$(now_ms)
-        write_current "$target_current"
-        engaged=1
-        saw_9v=0
-        log "PSEUDO_PLUG re-engaged target=$target_current count=$reset_count"
-    else
-        engaged=0
-        log "PSEUDO_PLUG no 9V (vbus=$vb) -> released, wait re-engage count=$reset_count"
+    if ! fetch; then
+        log "PSEUDO_PLUG fetch failed after replug"
+        return 1
     fi
+    update_cap
+    case "$g_chgtype" in 8|14|15) ;; *) log "PSEUDO_PLUG unsupported type=$g_chgtype"; return 1 ;; esac
+    if [ "$cap_valid" != "1" ] || [ "$g_online" != "1" ] || [ "$g_vbus_mv" -le 8000 ]; then
+        log "PSEUDO_PLUG no valid cap/9V type=$g_chgtype cap=$cap_current vbus=$g_vbus_mv"
+        return 1
+    fi
+    apply_forces
+    set_cv_only
+    set_initial_target
+    pid_integral=0
+    pid_last_error=0
+    pid_last_ms=$(now_ms)
+    write_current "$target_current"
+    engaged=1
+    cool_down_forced=1
+    saw_9v=0
+    failsafe_hits=0
+    log "PSEUDO_PLUG re-engaged type=$g_chgtype cap=$cap_current cv=$cv_only target=$target_current count=$reset_count"
+    return 0
 }
 
 cleanup_done=0
 cleanup() {
-    # v1.2.1: EXIT trap 与信号 trap 可能先后触发，用 guard 保证只清一次；
-    # 不在 cleanup 内部 exit，避免把 FETCH_FAIL/FAILSAFE 的 exit 1 改成 0。
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
     log "CLEANUP"
@@ -265,58 +430,148 @@ trap cleanup EXIT
 
 load_conf() {
     [ -f "$CONF" ] || return 0
+    preset_override=0
+    local k v
     while IFS='=' read -r k v; do
         case "$k" in
-            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|TEMP_PRESET|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|COOL_DOWN_FORCE_TMAX|ENGAGE_MAX_TEMP|TEMP_STOP|TEMP_RESUME|TEMP_STEP_PCT|KP|KI|KD|TERM_CURR|FV_TARGET|VOTABLE_DIV|RESET_ENABLE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|DERATE_FLOOR_PCT|TEMP_FLOOR_PCT)
-                eval "$k=$v" ;;
+            TEMP_PRESET)
+                case "$v" in
+                    comfort|balanced|aggressive|custom) TEMP_PRESET=$v ;;
+                    *) log "CONF_IGNORE $k=$v" ;;
+                esac
+                ;;
+            RESET_ENABLE|UFCS_ENABLE)
+                case "$v" in
+                    0|1)
+                        case "$k" in
+                            RESET_ENABLE) RESET_ENABLE=$v ;;
+                            UFCS_ENABLE) UFCS_ENABLE=$v ;;
+                        esac
+                        ;;
+                    *) log "CONF_IGNORE $k=$v" ;;
+                esac
+                ;;
+            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|CAP_MAX)
+                case "$v" in
+                    ''|*[!0-9]*) log "CONF_IGNORE $k=$v" ;;
+                    *)
+                        case "$k" in
+                            SETPOINT) SETPOINT=$v ;;
+                            VOLT_MAX) VOLT_MAX=$v ;;
+                            WARN_ZONE) WARN_ZONE=$v ;;
+                            STOP_ZONE) STOP_ZONE=$v ;;
+                            HARD_RED) HARD_RED=$v ;;
+                            FAILSAFE) FAILSAFE=$v ;;
+                            FAILSAFE_HOLD_TICKS) FAILSAFE_HOLD_TICKS=$v ;;
+                            TEMP_DERATE_TLO) TEMP_DERATE_TLO=$v; preset_override=1 ;;
+                            TEMP_DERATE_TMID) TEMP_DERATE_TMID=$v; preset_override=1 ;;
+                            TEMP_DERATE_THI) TEMP_DERATE_THI=$v; preset_override=1 ;;
+                            DERATE_I_STAR) DERATE_I_STAR=$v; preset_override=1 ;;
+                            DERATE_FLOOR_MA) DERATE_FLOOR_MA=$v; preset_override=1 ;;
+                            MAX_REENGAGE) MAX_REENGAGE=$v ;;
+                            RESET_INTERVAL) RESET_INTERVAL=$v ;;
+                            MAX_RESET) MAX_RESET=$v ;;
+                            RESET_CC_MARGIN) RESET_CC_MARGIN=$v ;;
+                            KP) KP=$v ;;
+                            KI) KI=$v ;;
+                            KD) KD=$v ;;
+                            TERM_CURR) TERM_CURR=$v ;;
+                            TERM_SOC) TERM_SOC=$v ;;
+                            TERM_COUNT) TERM_COUNT=$v ;;
+                            FV_TARGET) FV_TARGET=$v ;;
+                            GAUGE_RATE) GAUGE_RATE=$v ;;
+                            VOTABLE_DIV) VOTABLE_DIV=$v ;;
+                            SOC_CV_ONLY) SOC_CV_ONLY=$v ;;
+                            VBAT_CV_ONLY) VBAT_CV_ONLY=$v ;;
+                            CAP_MAX) CAP_MAX=$v ;;
+                        esac
+                        ;;
+                esac
+                ;;
+            *) : ;;
         esac
     done < "$CONF"
+    if [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4600 ]; then SETPOINT=4560; fi
+    if [ "$VOLT_MAX" -lt 4400 ] || [ "$VOLT_MAX" -gt 4600 ]; then VOLT_MAX=4565; fi
+    if [ "$STOP_ZONE" -lt 4300 ] || [ "$STOP_ZONE" -ge "$SETPOINT" ]; then STOP_ZONE=$((SETPOINT - 30)); fi
+    if [ "$WARN_ZONE" -lt 4300 ] || [ "$WARN_ZONE" -ge "$STOP_ZONE" ]; then WARN_ZONE=$((STOP_ZONE - 30)); fi
+    if [ "$HARD_RED" -le "$SETPOINT" ] || [ "$HARD_RED" -gt 4600 ]; then HARD_RED=$((SETPOINT + 10)); fi
+    if [ "$FAILSAFE" -le "$HARD_RED" ] || [ "$FAILSAFE" -gt 4600 ]; then FAILSAFE=$((HARD_RED + 5)); fi
+    if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
+    if [ "$VOTABLE_DIV" -lt 1 ] || [ "$VOTABLE_DIV" -gt 10 ]; then VOTABLE_DIV=1; fi
+    if [ "$SOC_CV_ONLY" -gt 100 ]; then SOC_CV_ONLY=85; fi
+    if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
+    if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 9100 ]; then CAP_MAX=9100; fi
+    if [ "$MAX_REENGAGE" -gt 10 ]; then MAX_REENGAGE=3; fi
+    if [ "$RESET_INTERVAL" -lt 10 ]; then RESET_INTERVAL=180; fi
+    if [ "$MAX_RESET" -gt 10 ]; then MAX_RESET=4; fi
+    if [ "$RESET_CC_MARGIN" -gt 200 ]; then RESET_CC_MARGIN=50; fi
+    if [ "$TERM_SOC" -lt 90 ] || [ "$TERM_SOC" -gt 100 ]; then TERM_SOC=100; fi
+    if [ "$TERM_COUNT" -lt 1 ] || [ "$TERM_COUNT" -gt 10 ]; then TERM_COUNT=3; fi
+    if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=4500; fi
+    if [ "$GAUGE_RATE" -lt 100 ] || [ "$GAUGE_RATE" -gt 1000 ]; then GAUGE_RATE=1000; fi
+    if [ "$TEMP_DERATE_TLO" -ge "$TEMP_DERATE_TMID" ] || [ "$TEMP_DERATE_TMID" -ge "$TEMP_DERATE_THI" ]; then
+        TEMP_PRESET=balanced
+        preset_override=0
+    fi
+    if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then DERATE_FLOOR_MA=910; fi
+    if [ "$DERATE_I_STAR" -lt "$DERATE_FLOOR_MA" ]; then DERATE_I_STAR=$DERATE_FLOOR_MA; fi
     apply_temp_preset
 }
 
-# v1.2 三档预设（报告/BQ-三档热平衡标定.md，闭环仿真标定，偏差 <=0.04C）
-#   comfort    平衡 40.0C  0->80% 26.73min  峰值 40.84C
-#   balanced   平衡 44.96C 0->80% 21.30min  峰值 45.47C   <-- 推荐
-#   aggressive 平衡 47.99C 0->80% 19.02min  峰值 48.61C
 apply_temp_preset() {
+    if [ "$TEMP_PRESET" = "custom" ]; then
+        return 0
+    fi
+    if [ "$preset_override" = "1" ]; then
+        return 0
+    fi
     case "$TEMP_PRESET" in
-        comfort)    TEMP_DERATE_TLO=380; TEMP_DERATE_TMID=400; TEMP_DERATE_THI=480; DERATE_I_STAR=4109; DERATE_FLOOR_MA=910 ;;
-        balanced)   TEMP_DERATE_TLO=410; TEMP_DERATE_TMID=450; TEMP_DERATE_THI=520; DERATE_I_STAR=4877; DERATE_FLOOR_MA=910 ;;
-        aggressive) TEMP_DERATE_TLO=420; TEMP_DERATE_TMID=480; TEMP_DERATE_THI=550; DERATE_I_STAR=5453; DERATE_FLOOR_MA=910 ;;
-        *)          : ;;   # custom: 使用 conf/默认中的显式值
+        comfort)
+            TEMP_DERATE_TLO=380
+            TEMP_DERATE_TMID=400
+            TEMP_DERATE_THI=480
+            DERATE_I_STAR=4109
+            DERATE_FLOOR_MA=910
+            ;;
+        balanced)
+            TEMP_DERATE_TLO=410
+            TEMP_DERATE_TMID=450
+            TEMP_DERATE_THI=520
+            DERATE_I_STAR=4877
+            DERATE_FLOOR_MA=910
+            ;;
+        aggressive)
+            TEMP_DERATE_TLO=420
+            TEMP_DERATE_TMID=480
+            TEMP_DERATE_THI=550
+            DERATE_I_STAR=5453
+            DERATE_FLOOR_MA=910
+            ;;
     esac
 }
 
-# v1.2 三档热平衡降速带：给定电池温度(0.1C)返回限流上限(mA)
-#   T<=T_LO: cap | T_LO..T_MID: cap->I_star | T_MID..T_HI: I_star->FLOOR | T>T_HI: FLOOR
-derate_ceiling() {
-    local t=$1
-    if [ "$t" -le "$TEMP_DERATE_TLO" ]; then
-        echo "$cap_current"
-    elif [ "$t" -le "$TEMP_DERATE_TMID" ]; then
-        echo $(( cap_current + (DERATE_I_STAR - cap_current) * (t - TEMP_DERATE_TLO) / (TEMP_DERATE_TMID - TEMP_DERATE_TLO) ))
-    elif [ "$t" -le "$TEMP_DERATE_THI" ]; then
-        echo $(( DERATE_I_STAR + (DERATE_FLOOR_MA - DERATE_I_STAR) * (t - TEMP_DERATE_TMID) / (TEMP_DERATE_THI - TEMP_DERATE_TMID) ))
-    else
-        echo "$DERATE_FLOOR_MA"
-    fi
-}
-
-log "zwcv2 v1.2.1 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT max=$VOLT_MAX red=$HARD_RED fv=$FV_TARGET preset=$TEMP_PRESET TLO=$TEMP_DERATE_TLO TMID=$TEMP_DERATE_TMID THI=$TEMP_DERATE_THI ISTAR=$DERATE_I_STAR FLOOR=$DERATE_FLOOR_MA cdtmax=$COOL_DOWN_FORCE_TMAX div=$VOTABLE_DIV"
+log "zwcv2 v1.3 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
-# v1.2.1: 启动时清一次上一次崩溃/伪插拔残留（8 个 force 全部归零）
 log "STARTUP_CLEANUP stale forces"
 release_all
+apply_ufcs_switch
+log "UFCS_ENABLE=$UFCS_ENABLE (replug required after change)"
 
 while true; do
     load_conf
+    if [ "$UFCS_ENABLE" != "$ufcs_last" ]; then
+        ufcs_last=$UFCS_ENABLE
+        apply_ufcs_switch
+        log "UFCS_ENABLE=$UFCS_ENABLE changed -> replug required"
+    fi
     if ! fetch; then
         fetch_fail=$((fetch_fail + 1))
         log "FETCH_FAIL x$fetch_fail"
         if [ "$fetch_fail" -ge 3 ]; then
-            log "FETCH_FAIL x3 -> release all & exit (防盲控)"
+            log "FETCH_FAIL x3 -> release all & exit"
             release_all
             exit 1
         fi
@@ -324,92 +579,93 @@ while true; do
         continue
     fi
     fetch_fail=0
+    update_cap
 
-    # 未接入 UFCS 快充 -> 空闲等待（期间确保无残留 force）
-    # ZWCV_FORCE_ENGAGE=1 仅供 DRY_RUN 影子测试在无快充时跑通控制路径
-    if [ "$ZWCV_FORCE_ENGAGE" = "1" ] && [ "$DRY_RUN" = "1" ] && [ "$g_online" = "1" ]; then
-        g_chgtype=15
-    fi
-    if [ "$g_online" != "1" ] || [ "$g_chgtype" != "15" ]; then
+    if [ "$g_online" != "1" ]; then
         if [ "$engaged" = "1" ]; then
-            log "charger/protocol changed (online=$g_online type=$g_chgtype) -> release"
             release_all
         fi
-        sleep 5
+        log "unplugged, exit"
+        exit 0
+    fi
+
+    case "$g_chgtype" in
+        8|14|15) : ;;
+        *)
+            if [ "$engaged" = "1" ]; then
+                log "unsupported protocol type=$g_chgtype -> release"
+                release_all
+            fi
+            sleep 5
+            continue
+            ;;
+    esac
+
+    if [ "$cap_valid" != "1" ]; then
+        if [ "$engaged" = "1" ]; then
+            log "cap invalid -> release"
+            release_all
+        fi
+        sleep 1
         continue
     fi
 
-    # v1.2 重接管路径：掉档后若恢复到 9V+UFCS，尝试重接管（限 MAX_REENGAGE 次）
-    if [ "$engaged" = "0" ] && [ "$dropped_to_5v" = "1" ] && [ "$g_vbus_mv" -gt 8000 ] \
-       && [ "$g_soc" -lt "$ENGAGE_MAX_SOC" ] && [ "$g_vbat_mv" -lt "$STOP_ZONE" ] \
-       && [ "$g_temp" -lt "$ENGAGE_MAX_TEMP" ] && [ "$drop_count" -lt "$MAX_REENGAGE" ]; then
-        log "RE-ENGAGE(after drop #$drop_count, max $MAX_REENGAGE) soc=$g_soc vbat=$g_vbat_mv temp=$g_temp"
+    if [ "$engaged" = "0" ] && [ "$dropped_to_5v" = "1" ] && [ "$g_vbus_mv" -gt 8000 ] && [ "$drop_count" -lt "$MAX_REENGAGE" ]; then
+        log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv"
         apply_forces
-        target_current=$g_ibat_ma
-        re_ceiling=$(derate_ceiling "$g_temp")
-        [ "$target_current" -gt "$re_ceiling" ] && target_current=$re_ceiling
-        [ "$target_current" -lt 1200 ] && target_current=1200
-        pid_integral=0; pid_last_error=0; pid_last_ms=$(now_ms)
+        set_cv_only
+        set_initial_target
+        pid_integral=0
+        pid_last_error=0
+        pid_last_ms=$(now_ms)
         write_current "$target_current"
         engaged=1
         cool_down_forced=1
         dropped_to_5v=0
         freeze_raise=0
-        last_reset_ms=$(now_ms); backoff_cnt=0
+        failsafe_hits=0
+        last_reset_ms=$(now_ms)
+        backoff_cnt=0
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
     fi
 
-    # 接管闸门
     if [ "$engaged" = "0" ]; then
-        if [ "$done_full" = "1" ]; then sleep 5; continue; fi
-        if [ "$g_soc" -ge "$ENGAGE_MAX_SOC" ]; then sleep 5; continue; fi
-        # v1.2: ENGAGE_MAX_TEMP 语义反转 —— 高温时**仍然接管**（否则原厂温控被破坏后无人限流），
-        #        仅超过极端上界(默认 56C)才拒绝；接管后的起始电流由 derate_ceiling 决定。
-        if [ "$g_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
-            log "REFUSE engage: t=$g_temp >= $ENGAGE_MAX_TEMP (extreme)"
+        if [ "$done_full" = "1" ]; then
             sleep 5
             continue
         fi
-        if [ "$g_vbus_mv" -lt 8000 ]; then sleep 2; continue; fi
-        if [ "$g_vbat_mv" -ge "$ENGAGE_MAX_VBAT" ]; then
-            log "vbat $g_vbat_mv >= $ENGAGE_MAX_VBAT, no engage"
+        if [ "$g_vbus_mv" -le 8000 ]; then
+            sleep 2
+            continue
+        fi
+        if [ "$drop_count" -ge "$MAX_REENGAGE" ]; then
+            log "drop limit reached $drop_count >= $MAX_REENGAGE, no engage"
             sleep 5
             continue
         fi
         apply_forces
-        # v1.1 爬升启发式：按内阻分段模型估计平衡点，不再盲目爬 9100
-        # R(SOC) 由基线相邻平台法拟合（mΩ），mos_node_impedance 78-104 同口径
-        r_mohm=86
-        [ "$g_soc" -lt 89 ] && r_mohm=72
-        [ "$g_soc" -lt 85 ] && r_mohm=62
-        [ "$g_soc" -lt 80 ] && r_mohm=50
-        [ "$g_soc" -lt 75 ] && r_mohm=45
-        [ "$g_soc" -lt 70 ] && r_mohm=40
-        [ "$g_soc" -lt 65 ] && r_mohm=38
-        [ "$g_soc" -lt 55 ] && r_mohm=40
-        # v2.1: 取消 headroom 跳跃（高 SOC 时 vbat 已接近 setpoint，跳跃会触发 FAILSAFE）
-        # 起始目标 = 当前实测电流，由 PID 以 ±1%/拍 渐进逼近
-        target_current=$g_ibat_ma
-        # v1.2: 起始电流还受当前温度对应的降速带约束（高温首次接管时直接以低电流起充）
-        eng_ceiling=$(derate_ceiling "$g_temp")
-        if [ "$target_current" -gt "$eng_ceiling" ]; then
-            target_current=$eng_ceiling
-            log "ENGAGE capped by derate: t=$g_temp ceiling=${eng_ceiling}mA"
-        fi
-        [ "$target_current" -lt 1200 ] && target_current=1200
-        [ "$target_current" -gt 9100 ] && target_current=9100
-        pid_integral=0; pid_last_error=0; pid_last_ms=$(now_ms)
+        set_cv_only
+        set_initial_target
+        pid_integral=0
+        pid_last_error=0
+        pid_last_ms=$(now_ms)
         write_current "$target_current"
         engaged=1
         cool_down_forced=1
-        term_hits=0; dropped_to_5v=0; saw_9v=0
-        last_reset_ms=$(now_ms); reset_count=0; backoff_cnt=0
-        log "ENGAGE soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma target0=$target_current"
+        term_hits=0
+        dropped_to_5v=0
+        saw_9v=0
+        freeze_raise=0
+        failsafe_hits=0
+        last_reset_ms=$(now_ms)
+        reset_count=0
+        backoff_cnt=0
+        log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current cv=$cv_only target=$target_current"
     fi
-    # ---- v2 伪插拔：CC 段重置会话（背压检测 + 周期兜底）----
-    if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] \
-       && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && [ "$g_vbus_mv" -gt 8000 ] \
-       && [ "$reset_count" -lt "$MAX_RESET" ]; then
+
+    set_cv_only
+
+    if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && [ "$g_vbus_mv" -gt 8000 ] && [ "$reset_count" -lt "$MAX_RESET" ]; then
         if [ $(( $(now_ms) - last_reset_ms )) -ge 30000 ]; then
             if [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * 85 / 100)) ]; then
                 backoff_cnt=$((backoff_cnt + 1))
@@ -420,19 +676,39 @@ while true; do
             backoff_cnt=0
         fi
         if [ "$backoff_cnt" -ge 3 ] || { [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ $(( $(now_ms) - last_reset_ms )) -ge $((RESET_INTERVAL * 1000)) ]; }; then
-            pseudo_plug
+            if pseudo_plug; then
+                continue
+            fi
+            release_all
+            sleep 2
             continue
         fi
     fi
-    # wired_vbus_mv 单位是 mV（实测 4866 @ SDP 5V；UFCS 9V 时 ~9000）
+
     [ "$g_vbus_mv" -gt 8000 ] && saw_9v=1
 
-    # ---- 每拍安全闸 ----
     if [ "$g_vbat_mv" -ge "$FAILSAFE" ]; then
-        log "FAILSAFE vbat=$g_vbat_mv >= $FAILSAFE"
-        release_all
-        exit 1
+        failsafe_hits=$((failsafe_hits + 1))
+        target_current=$DERATE_FLOOR_MA
+        if [ "$target_current" -gt "$cap_current" ]; then
+            target_current=$cap_current
+        fi
+        write_current "$target_current"
+        pid_integral=0
+        freeze_raise=1
+        log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
+        if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ]; then
+            log "FAILSAFE hold $failsafe_hits >= $FAILSAFE_HOLD_TICKS -> release/exit"
+            release_all
+            exit 1
+        fi
+        sleep 0.2
+        continue
+    else
+        failsafe_hits=0
     fi
+
     if [ "$g_vbat_mv" -ge "$HARD_RED" ]; then
         target_current=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
         write_current "$target_current"
@@ -443,30 +719,22 @@ while true; do
         sleep 0.5
         continue
     fi
-    # v1.1: 解冻门槛从 STOP_ZONE 收窄到 WARN_ZONE(4500)
+
     if [ "$freeze_raise" = "1" ] && [ "$g_vbat_mv" -lt "$WARN_ZONE" ]; then
         freeze_raise=0
         log "unfreeze raise, vbat=$g_vbat_mv"
     fi
 
-    # ---- 掉档观察（仅在见过 9V 后才判定） ----
     if [ "$g_vbus_mv" -lt 6000 ] && [ "$dropped_to_5v" = "0" ] && [ "$saw_9v" = "1" ]; then
         dropped_to_5v=1
         drop_count=$((drop_count + 1))
-        log "BUS_DROP 9V->5V at soc=$g_soc -> RELEASE_ALL (re-engage if 9V returns)"
+        log "BUS_DROP 9V->5V at type=$g_chgtype soc=$g_soc -> RELEASE_ALL"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,BUS_DROP"
         release_all
         sleep 2
         continue
     fi
 
-    # ---- 温度墙：v1.2 已删除（P2）----
-    # 原 TEMP_STOP/TEMP_RESUME 分支经 2026-10-16 无散热实测确认是空操作：
-    # 它的动作是"降到触发瞬间 target 的 50%"，而 derate 在 44.5C 已压到地板，
-    # 温度最高 44.5C 时该分支从未触发；且其百分比语义与 v1.2 的绝对地板冲突。
-    # 现由 derate_ceiling() 统一承担：单调下降 + 绝对值地板（高温安全性由地板决定）。
-
-    # ---- 终止判定 ----
     if [ "$g_soc" -ge "$TERM_SOC" ] && [ "$g_ibat_ma" -le "$TERM_CURR" ]; then
         term_hits=$((term_hits + 1))
         if [ "$term_hits" -ge "$TERM_COUNT" ]; then
@@ -483,28 +751,19 @@ while true; do
         term_hits=0
     fi
 
-    # ---- v1.2 三档热平衡降速带（单调下降 + 绝对值地板）----
     ceiling=$(derate_ceiling "$g_temp")
     if [ "$target_current" -gt "$ceiling" ]; then
         target_current=$ceiling
         write_current "$target_current"
-        log "TEMP_DERATE t=$g_temp -> ceiling=${ceiling}mA target=$target_current"
+        log "TEMP_DERATE t=$g_temp -> ceiling=$ceiling mA target=$target_current"
     fi
-    # v1.2: 高温时**释放** COOL_DOWN force，让平台降速路径作为后备（低温段仍屏蔽以保速度）
-    if [ "$g_temp" -ge "$COOL_DOWN_FORCE_TMAX" ]; then
-        if [ "$cool_down_forced" = "1" ]; then
-            cool_down_forced=0
-            vset $VOT/COOL_DOWN/force_active 0
-            vset $VOT/COOL_DOWN/force_val 0
-            log "COOL_DOWN force RELEASED at t=$g_temp (platform derate as backstop)"
-        fi
-    elif [ "$engaged" = "1" ] && [ "$cool_down_forced" = "0" ]; then
+
+    if [ "$engaged" = "1" ] && [ "$cool_down_forced" = "0" ]; then
         cool_down_forced=1
         vset $VOT/COOL_DOWN/force_val 0
         vset $VOT/COOL_DOWN/force_active 1
     fi
 
-    # ---- 控制律（PID, dt 实测） ----
     now=$(now_ms)
     dt_ms=$(( now - pid_last_ms ))
     [ "$dt_ms" -le 0 ] && dt_ms=1
@@ -518,52 +777,70 @@ while true; do
         [ "$step_pct" -gt 8 ] && step_pct=8
         target_current=$(( target_current * (100 - step_pct) / 100 ))
         pid_integral=0
+        freeze_raise=1
         write_current "$target_current"
-        log "EMERG vbat=$g_vbat_mv exceed=${exceed}mV step=${step_pct}% -> $target_current"
+        log "EMERG vbat=$g_vbat_mv exceed=$exceed mV step=$step_pct percent -> $target_current"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,EMERG"
         sleep 0.5
         continue
     fi
 
-    if [ "$error" -gt 0 ] && [ "$freeze_raise" = "0" ]; then
-        pid_integral=$(awk -v i="$pid_integral" -v e="$error" -v dt="$dt_ms" 'BEGIN{printf "%d", i + e*dt/1000}')
-        [ "$pid_integral" -gt $INTEGRAL_CLAMP ] && pid_integral=$INTEGRAL_CLAMP
-        [ "$pid_integral" -lt -$INTEGRAL_CLAMP ] && pid_integral=-$INTEGRAL_CLAMP
-    fi
-
-    deriv=$(awk -v e="$error" -v l="$pid_last_error" -v dt="$dt_ms" 'BEGIN{printf "%d", (e-l)*10000/dt}')
-    pid_last_error=$error
-
-    adjust=$(awk -v kp="$KP" -v ki="$KI" -v kd="$KD" -v e="$error" -v i="$pid_integral" -v d="$deriv" 'BEGIN{
-        p = kp*e + ki*i + kd*d;
-        if (p > 1) p = 1;
-        if (p < -1) p = -1;
-        printf "%d", p;
-    }')
-
-    [ "$g_vbat_mv" -gt "$SETPOINT" ] && [ "$adjust" -gt 0 ] && adjust=0
-    [ "$g_vbat_mv" -lt "$SETPOINT" ] && [ "$adjust" -lt 0 ] && adjust=0
-
-    if [ "$adjust" -gt 0 ]; then
-        [ "$g_vbat_mv" -ge "$STOP_ZONE" ] && adjust=0
-        if [ "$g_vbat_mv" -ge "$WARN_ZONE" ] && [ "$freeze_raise" = "0" ]; then
-            warn_tick=$(( (warn_tick + 1) % 2 ))
-            [ "$warn_tick" = "1" ] && adjust=0
+    if [ "$g_chgtype" = "14" ]; then
+        if [ "$cv_only" = "1" ]; then
+            target_current=$g_ibat_ma
+            if [ "$target_current" -gt "$cap_current" ]; then
+                target_current=$cap_current
+            fi
+            if [ "$target_current" -gt "$ceiling" ]; then
+                target_current=$ceiling
+            fi
+        elif [ "$freeze_raise" = "1" ]; then
+            :
+        else
+            target_current=$ceiling
+            if [ "$target_current" -gt "$cap_current" ]; then
+                target_current=$cap_current
+            fi
         fi
-        [ "$freeze_raise" = "1" ] && adjust=0
-    fi
-
-    if [ "$adjust" != "0" ]; then
-        target_current=$(( target_current * (100 + adjust) / 100 ))
-        [ "$target_current" -lt 500 ] && target_current=500
-        [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
-        [ "$target_current" -gt 9100 ] && target_current=9100
         write_current "$target_current"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,SVOOC_DIRECT"
+    else
+        if [ "$error" -gt 0 ] && [ "$freeze_raise" = "0" ]; then
+            pid_integral=$(awk -v i="$pid_integral" -v e="$error" -v dt="$dt_ms" 'BEGIN{printf "%d", i + e*dt/1000}')
+            [ "$pid_integral" -gt $INTEGRAL_CLAMP ] && pid_integral=$INTEGRAL_CLAMP
+            [ "$pid_integral" -lt -$INTEGRAL_CLAMP ] && pid_integral=-$INTEGRAL_CLAMP
+        fi
+        deriv=$(awk -v e="$error" -v l="$pid_last_error" -v dt="$dt_ms" 'BEGIN{printf "%d", (e-l)*10000/dt}')
+        pid_last_error=$error
+        adjust=$(awk -v kp="$KP" -v ki="$KI" -v kd="$KD" -v e="$error" -v i="$pid_integral" -v d="$deriv" 'BEGIN{p = kp*e + ki*i + kd*d; if (p > 1) p = 1; if (p < -1) p = -1; printf "%d", p}')
+        [ "$g_vbat_mv" -gt "$SETPOINT" ] && [ "$adjust" -gt 0 ] && adjust=0
+        [ "$g_vbat_mv" -lt "$SETPOINT" ] && [ "$adjust" -lt 0 ] && adjust=0
+        if [ "$adjust" -gt 0 ]; then
+            [ "$g_vbat_mv" -ge "$STOP_ZONE" ] && adjust=0
+            if [ "$g_vbat_mv" -ge "$WARN_ZONE" ] && [ "$freeze_raise" = "0" ]; then
+                warn_tick=$(( (warn_tick + 1) % 2 ))
+                [ "$warn_tick" = "1" ] && adjust=0
+            fi
+            [ "$freeze_raise" = "1" ] && adjust=0
+            [ "$cv_only" = "1" ] && adjust=0
+        fi
+        if [ "$adjust" != "0" ]; then
+            target_current=$(( target_current * (100 + adjust) / 100 ))
+            if [ "$cv_only" = "0" ] && [ "$target_current" -lt 500 ]; then
+                target_current=500
+            fi
+            if [ "$target_current" -gt "$ceiling" ]; then
+                target_current=$ceiling
+            fi
+            if [ "$target_current" -gt "$cap_current" ]; then
+                target_current=$cap_current
+            fi
+            [ "$target_current" -lt 0 ] && target_current=0
+            write_current "$target_current"
+        fi
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,adj=$adjust err=$error int=$pid_integral"
     fi
 
-    csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,adj=$adjust err=$error int=$pid_integral"
-
-    # v1.1 节奏分级：STOP 区附近 0.2s，WARN 区 0.5s，其他 1s
     if [ "$g_vbat_mv" -ge "$STOP_ZONE" ]; then
         sleep 0.2
     elif [ "$g_vbat_mv" -ge "$WARN_ZONE" ]; then

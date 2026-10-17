@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=zwcv2恒压+LCF屏蔽
-version=v1.2.1
-versionCode=4
+version=v1.3
+versionCode=5
 author=枫落1911
-description=一加13(PJZ110) UFCS force恒压 + kretprobe屏蔽LCF。9V全程不断，0→80%约14min(原厂阶梯约17min)。v1.1:零轮询+日志落模块目录。v1.2:三档热平衡温控(comfort/balanced/aggressive)+降速带改为单调下降绝对值地板+删除空操作温度墙+高温释放COOL_DOWN让平台降速作后备+修复conf白名单。v1.2.1热修:伪插拔窗口被杀后清全部8个force(含4个DISABLE)，启动/服务退出再清一次。不改原厂满充/安全阈值，可随时回滚。
+description=一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍；12节点清理。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
 updateJson=
