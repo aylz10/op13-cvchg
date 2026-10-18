@@ -1,9 +1,15 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.9
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.10
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
 
-## v1.3.9 调整：anti-stall 判据
+## v1.3.10 调整：回滚 pseudo-plug 误改
+
+- v1.3.9 把 pseudo-plug 阈值从 85% cap 改成 30% cap，导致高功率 CC 阶梯第一次掉级（如 9.1A→6.7A）不再重置阶梯；
+- v1.3.10 恢复 85%：target>=90% cap 且 ibat<85% cap 时重置，最多 MAX_RESET=4 次；
+- pseudo-plug 的目的是提升前期速度，不是 anti-stall；ICL 稳定测量应设 RESET_ENABLE=0。
+
+## v1.3.9 调整：anti-stall 判据（已回滚）
 
 - 伪插拔/anti-stall 从“实际电流 <85% cap”改为“<30% cap”；
 - 低 SOC 下 BMS 把 100W SVOOC 压在 6.7A（73% cap）不再误判为 stall；
