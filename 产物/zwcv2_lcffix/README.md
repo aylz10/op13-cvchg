@@ -1,9 +1,17 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.2
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.3
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
 
-## v1.3.2 修复（必须先看）
+## v1.3.3 新增：PPS 5V 接管
+
+- PPS 在 vbat≈4.50V 触发 DTBO 满充退出、适配器回落 5V 时，不再 `RELEASE_ALL`；
+- 进入 5V 接管：清 PPS_CURR，写 `WIRED_FCC/WIRED_ICL = PPS_5V_MA`（默认 1000mA）；
+- vbat>=4560mV 或 temp>=45.0C 时置 `CHG_DISABLE=1`；拔线/重新协商 9V 时清理并退出；
+- 仅 `active_proto=8` 生效，UFCS/SVOOC 路径不变；
+- 可配置：`PPS_FULL_VBAT`（默认 4460）、`PPS_5V_MA`（默认 1000，范围 300–3000）。
+
+## v1.3.2 修复
 
 - PPS 的 vbus 跟随 2×vbat：低 SOC 只有 7–8V，不再用固定 8V 门限；
 - 高压判据按协议：PPS 5.5V，UFCS/SVOOC 8V；

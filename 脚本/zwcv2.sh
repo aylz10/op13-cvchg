@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.2 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.3 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -13,6 +13,8 @@
 #   v1.3.2：PPS 的 vbus 跟随 2×vbat（低 SOC 7–8V），高压门限按协议；
 #           伪插拔恢复只看 Charging；PPS 不做 180s 时间驱动 reset；
 #           BUS_DROP 对 PPS 用 <5.5V；伪插拔后恢复 saved_target，不再砸回 1200。
+#   v1.3.3：PPS 4.50V 满充退出后不 RELEASE_ALL，进入 5V 接管（WIRED_FCC/ICL
+#           限流，vbat>=4560 或 temp>=45C 时 CHG_DISABLE）；仅 type=8 生效。
 # =============================================================================
 
 SETPOINT=4560
@@ -45,6 +47,8 @@ FV_TARGET=4500
 GAUGE_RATE=1000
 SOC_CV_ONLY=85
 VBAT_CV_ONLY=4560
+PPS_FULL_VBAT=4460
+PPS_5V_MA=1000
 UFCS_ENABLE=1
 CAP_MAX=9100
 DRY_RUN=$DRY_RUN
@@ -81,6 +85,8 @@ pid_last_ms=0
 target_current=0
 freeze_raise=0
 engaged=0
+pps_5v_mode=0
+active_proto=0
 term_hits=0
 cool_down_forced=0
 dropped_to_5v=0
@@ -254,6 +260,8 @@ release_all() {
     cool_down_forced=0
     cv_only=0
     failsafe_hits=0
+    pps_5v_mode=0
+    active_proto=0
 }
 
 write_current() {
@@ -284,6 +292,17 @@ write_current() {
             return 1
             ;;
     esac
+}
+
+write_5v_current() {
+    local val=$1
+    [ "$val" -lt 0 ] && val=0
+    vset $VOT/PPS_CURR/force_active 0
+    vset $VOT/PPS_CURR/force_val 0
+    vset $VOT/WIRED_FCC/force_val "$val"
+    vset $VOT/WIRED_FCC/force_active 1
+    vset $VOT/WIRED_ICL/force_val "$val"
+    vset $VOT/WIRED_ICL/force_active 1
 }
 
 derate_ceiling() {
@@ -435,6 +454,7 @@ pseudo_plug() {
     pid_last_ms=$(now_ms)
     write_current "$target_current"
     engaged=1
+    active_proto=$g_chgtype
     cool_down_forced=1
     saw_high_v=0
     failsafe_hits=0
@@ -476,7 +496,7 @@ load_conf() {
                     *) log "CONF_IGNORE $k=$v" ;;
                 esac
                 ;;
-            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|CAP_MAX)
+            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX)
                 case "$v" in
                     ''|*[!0-9]*) log "CONF_IGNORE $k=$v" ;;
                     *)
@@ -508,6 +528,8 @@ load_conf() {
                             VOTABLE_DIV) VOTABLE_DIV=$v ;;
                             SOC_CV_ONLY) SOC_CV_ONLY=$v ;;
                             VBAT_CV_ONLY) VBAT_CV_ONLY=$v ;;
+                            PPS_FULL_VBAT) PPS_FULL_VBAT=$v ;;
+                            PPS_5V_MA) PPS_5V_MA=$v ;;
                             CAP_MAX) CAP_MAX=$v ;;
                         esac
                         ;;
@@ -526,6 +548,8 @@ load_conf() {
     if [ "$VOTABLE_DIV" -lt 1 ] || [ "$VOTABLE_DIV" -gt 10 ]; then VOTABLE_DIV=1; fi
     if [ "$SOC_CV_ONLY" -gt 100 ]; then SOC_CV_ONLY=85; fi
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
+    if [ "$PPS_FULL_VBAT" -lt 4400 ] || [ "$PPS_FULL_VBAT" -gt 4560 ]; then PPS_FULL_VBAT=4460; fi
+    if [ "$PPS_5V_MA" -lt 300 ] || [ "$PPS_5V_MA" -gt 3000 ]; then PPS_5V_MA=1000; fi
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 9100 ]; then CAP_MAX=9100; fi
     if [ "$MAX_REENGAGE" -gt 10 ]; then MAX_REENGAGE=3; fi
     if [ "$RESET_INTERVAL" -lt 10 ]; then RESET_INTERVAL=180; fi
@@ -578,7 +602,7 @@ apply_temp_preset() {
 
 load_conf
 
-log "zwcv2 v1.3.2 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.3.3 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -616,6 +640,39 @@ while true; do
         exit 0
     fi
 
+    # PPS 满充 4.50V 退出后，适配器回落 5V；保持接管而不是 RELEASE_ALL。
+    if [ "$pps_5v_mode" = "1" ]; then
+        if [ "$g_vbus_mv" -gt 6000 ]; then
+            log "PPS_5V vbus=$g_vbus_mv renegotiated -> normal"
+            release_all
+            sleep 1
+            continue
+        fi
+        if [ "$g_vbat_mv" -ge 4560 ] || [ "$g_temp" -ge 450 ]; then
+            vset $VOT/CHG_DISABLE/force_val 1
+            vset $VOT/CHG_DISABLE/force_active 1
+            log "PPS_5V stop vbat=$g_vbat_mv temp=$g_temp"
+        else
+            write_5v_current "$PPS_5V_MA"
+        fi
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$PPS_5V_MA,PPS_5V"
+        sleep 1
+        continue
+    fi
+
+    enter5=0
+    [ "$g_vbus_mv" -lt 6000 ] && enter5=1
+    [ "$cap_valid" != "1" ] && enter5=1
+    if [ "$engaged" = "1" ] && [ "$active_proto" = "8" ] && [ "$g_vbat_mv" -ge "$PPS_FULL_VBAT" ] && [ "$enter5" = "1" ]; then
+        pps_5v_mode=1
+        log "PPS_5V_TAKEOVER soc=$g_soc vbat=$g_vbat_mv vbus=$g_vbus_mv ibat=$g_ibat_ma target=$PPS_5V_MA"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$PPS_5V_MA,PPS_5V_ENTER"
+        apply_forces
+        write_5v_current "$PPS_5V_MA"
+        sleep 1
+        continue
+    fi
+
     case "$g_chgtype" in
         8|14|15) : ;;
         *)
@@ -647,6 +704,7 @@ while true; do
         pid_last_ms=$(now_ms)
         write_current "$target_current"
         engaged=1
+        active_proto=$g_chgtype
         cool_down_forced=1
         dropped_to_5v=0
         freeze_raise=0
@@ -678,6 +736,7 @@ while true; do
         pid_last_ms=$(now_ms)
         write_current "$target_current"
         engaged=1
+        active_proto=$g_chgtype
         cool_down_forced=1
         term_hits=0
         dropped_to_5v=0
