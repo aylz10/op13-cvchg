@@ -7,5 +7,6 @@ ui_print "- 开关    : zwcv1.conf 的 UFCS_ENABLE=1/0；切换后物理拔插�
 ui_print "- 回滚    : echo 0 > /sys/module/lcffix/parameters/lcf_enable 或 rmmod lcffix"
 set_perm_recursive $MODPATH/bin 0 0 0755 0755
 set_perm $MODPATH/service.sh 0 0 0755
+set_perm $MODPATH/bin/watchdog.sh 0 0 0755
 set_perm $MODPATH/post-fs-data.sh 0 0 0755
 set_perm $MODPATH/zwcv1.conf 0 0 0644

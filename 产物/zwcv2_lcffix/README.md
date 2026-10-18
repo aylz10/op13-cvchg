@@ -1,7 +1,13 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.7
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.8
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.8 调整：runtime watchdog
+
+- service 启动 `bin/watchdog.sh`，监控 service PID；service 被 SIGKILL 后 2–5s 内杀掉残留控制器并清 12 个 force 节点；
+- 开机早期仍由 `post-fs-data.sh` 清一次，二者互补；
+- 控制器逻辑不变（v1.3.7）。
 
 ## v1.3.7 调整：安全与 fail-closed
 

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.7 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.8 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -25,6 +25,7 @@
 #           300mA 维护地板；SVOOC CV 只降不升；写后读回 + 缺节点 fail-closed；
 #           协议切换清旧 CURR；lcffix 未 armed 强制 UFCS_ENABLE=1；
 #           VOTABLE_DIV 先 cap 后 div；post-fs-data 启动清 12 节点。
+#   v1.3.8：仅 service 增加 runtime watchdog（SIGKILL 后清 12 节点）；控制器逻辑不变。
 # =============================================================================
 
 SETPOINT=4560
@@ -668,7 +669,7 @@ if ! check_nodes; then
     exit 1
 fi
 
-log "zwcv2 v1.3.7 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.3.8 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 

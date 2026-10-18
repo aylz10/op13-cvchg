@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务 v1.3.7（UFCS/PPS/SVOOC 多协议 + PPS 5V 接管 + UFCS_ENABLE 开关）
+# zwcv2 + lcffix 开机自启服务 v1.3.8（UFCS/PPS/SVOOC 多协议 + PPS 5V 接管 + runtime watchdog）
 # v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 必须在“未插电”时预置，否则插上后已经握手 UFCS，
 #         再置 disable 只会掉 5V，充电器不会重新选 SVOOC/PPS。
 # v1.3：启动前/子进程退出后清全部 12 个 force（3 CURR + 2 SVOOC 附加 + 4 DISABLE + 3 公共）。
@@ -22,6 +22,9 @@ if [ -f "$LOG" ]; then
 fi
 
 echo "[$(date '+%F %T')] service start MODDIR=$MODDIR" >> $LOG
+
+# runtime watchdog: if this service is SIGKILLed, clear the 12 force nodes
+LOG="$LOG" setsid sh "$MODDIR/bin/watchdog.sh" $$ "$MODDIR" >> "$LOG" 2>&1 &
 
 clear_forces() {
     for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
