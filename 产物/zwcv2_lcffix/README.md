@@ -1,7 +1,14 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.4
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.5
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.5 调整：5V 接管沿用 UFCS 温控曲线
+
+- 5V 接管不再 45C 硬停充；改用与 UFCS 相同的 `derate_ceiling`；
+- 53C 时 5V 目标 = min(3000, 910) = **910mA**，仍保持接管；
+- 只在 vbat>=4560mV 时 `CHG_DISABLE=1`；
+- 45C/48C/50C/52C 分别约 4877/3177/2043/910mA（与 UFCS balanced 曲线一致）。
 
 ## v1.3.4 调整：5V 接管默认 3000mA
 
