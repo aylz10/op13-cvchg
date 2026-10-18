@@ -1,7 +1,14 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.8
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.9
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.9 调整：anti-stall 判据
+
+- 伪插拔/anti-stall 从“实际电流 <85% cap”改为“<30% cap”；
+- 低 SOC 下 BMS 把 100W SVOOC 压在 6.7A（73% cap）不再误判为 stall；
+- 真正 stall（如 1–2A）仍会在 90s/180s 后触发；
+- 修复 Phase 1 在 40% 被 `PSEUDO_PLUG #1` 打断的问题。
 
 ## v1.3.8 调整：runtime watchdog
 

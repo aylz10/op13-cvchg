@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.8 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.9 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -26,6 +26,8 @@
 #           协议切换清旧 CURR；lcffix 未 armed 强制 UFCS_ENABLE=1；
 #           VOTABLE_DIV 先 cap 后 div；post-fs-data 启动清 12 节点。
 #   v1.3.8：仅 service 增加 runtime watchdog（SIGKILL 后清 12 节点）；控制器逻辑不变。
+#   v1.3.9：anti-stall/pseudo-plug 判据改为实际电流 <30% cap 才触发；
+#           低 SOC 下 6.7A/9.1A 的 BMS 限流不再误判为 stall。
 # =============================================================================
 
 SETPOINT=4560
@@ -46,6 +48,8 @@ RESET_ENABLE=1
 RESET_INTERVAL=180
 MAX_RESET=4
 RESET_CC_MARGIN=50
+# v1.3.9: anti-stall 只在实际电流 <30% cap 时判定；6.7A/9.1A 是 BMS 限流，不是 stall
+STALL_CURR_PCT=30
 KP=2
 KI=1
 KD=6
@@ -669,7 +673,7 @@ if ! check_nodes; then
     exit 1
 fi
 
-log "zwcv2 v1.3.8 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.3.9 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -886,7 +890,7 @@ while true; do
 
     if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && v_high_ok && [ "$reset_count" -lt "$MAX_RESET" ]; then
         if [ $(( $(now_ms) - last_reset_ms )) -ge 30000 ]; then
-            if [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * 85 / 100)) ]; then
+            if [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * STALL_CURR_PCT / 100)) ]; then
                 backoff_cnt=$((backoff_cnt + 1))
             else
                 backoff_cnt=0
@@ -894,7 +898,7 @@ while true; do
         else
             backoff_cnt=0
         fi
-        if [ "$backoff_cnt" -ge 3 ] || { [ "$g_chgtype" != "8" ] && [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ $(( $(now_ms) - last_reset_ms )) -ge $((RESET_INTERVAL * 1000)) ]; }; then
+        if [ "$backoff_cnt" -ge 3 ] || { [ "$g_chgtype" != "8" ] && [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * STALL_CURR_PCT / 100)) ] && [ $(( $(now_ms) - last_reset_ms )) -ge $((RESET_INTERVAL * 1000)) ]; }; then
             if pseudo_plug; then
                 continue
             fi
