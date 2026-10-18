@@ -1,7 +1,13 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.3
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.4
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.4 调整：5V 接管默认 3000mA
+
+- 实测 500mA 目标净充 0、1000mA 净充 0.46A、2000mA 净充 1.0A、3000mA 净充 1.47A；
+- 1000mA 会把 80→100% 拖慢约 2–3 倍，默认改为 **3000mA**；
+- temp>=43.0C 自动降到 2000mA，temp>=45.0C 仍 CHG_DISABLE。
 
 ## v1.3.3 新增：PPS 5V 接管
 

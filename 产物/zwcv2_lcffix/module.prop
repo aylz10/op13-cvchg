@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=zwcv2恒压+LCF屏蔽
-version=v1.3.3
-versionCode=8
+version=v1.3.4
+versionCode=9
 author=枫落1911
-description=一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍；12节点清理。v1.3.3：PPS 4.50V 满充退出后进入 5V 接管（WIRED_FCC/ICL 限流，vbat>=4560 或 temp>=45C 时 CHG_DISABLE），仅 type=8；v1.3.2：PPS 低 SOC 8.xV 门限（协议相关高压判据、伪插拔只看 Charging、PPS 不做 180s 时间 reset、BUS_DROP 对 PPS 用 5.5V、恢复 saved_target）；v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 未插电预置。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
+description=一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍；12节点清理。v1.3.4：PPS 5V 接管默认 3000mA（1000 会拖慢 80→100%），43C 降到 2000mA、45C 停充；v1.3.3：PPS 4.50V 满充退出后进入 5V 接管（WIRED_FCC/ICL 限流，vbat>=4560 或 temp>=45C 时 CHG_DISABLE），仅 type=8；v1.3.2：PPS 低 SOC 8.xV 门限（协议相关高压判据、伪插拔只看 Charging、PPS 不做 180s 时间 reset、BUS_DROP 对 PPS 用 5.5V、恢复 saved_target）；v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 未插电预置。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
 updateJson=

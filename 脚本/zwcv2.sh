@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.3 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.4 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -15,6 +15,8 @@
 #           BUS_DROP 对 PPS 用 <5.5V；伪插拔后恢复 saved_target，不再砸回 1200。
 #   v1.3.3：PPS 4.50V 满充退出后不 RELEASE_ALL，进入 5V 接管（WIRED_FCC/ICL
 #           限流，vbat>=4560 或 temp>=45C 时 CHG_DISABLE）；仅 type=8 生效。
+#   v1.3.4：5V 接管默认上限 3000mA（1000 会把 80→100% 拖慢 2–3 倍），
+#           temp>=43C 降到 2000mA，temp>=45C 仍 CHG_DISABLE。
 # =============================================================================
 
 SETPOINT=4560
@@ -48,7 +50,7 @@ GAUGE_RATE=1000
 SOC_CV_ONLY=85
 VBAT_CV_ONLY=4560
 PPS_FULL_VBAT=4460
-PPS_5V_MA=1000
+PPS_5V_MA=3000
 UFCS_ENABLE=1
 CAP_MAX=9100
 DRY_RUN=$DRY_RUN
@@ -549,7 +551,7 @@ load_conf() {
     if [ "$SOC_CV_ONLY" -gt 100 ]; then SOC_CV_ONLY=85; fi
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
     if [ "$PPS_FULL_VBAT" -lt 4400 ] || [ "$PPS_FULL_VBAT" -gt 4560 ]; then PPS_FULL_VBAT=4460; fi
-    if [ "$PPS_5V_MA" -lt 300 ] || [ "$PPS_5V_MA" -gt 3000 ]; then PPS_5V_MA=1000; fi
+    if [ "$PPS_5V_MA" -lt 300 ] || [ "$PPS_5V_MA" -gt 3000 ]; then PPS_5V_MA=3000; fi
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 9100 ]; then CAP_MAX=9100; fi
     if [ "$MAX_REENGAGE" -gt 10 ]; then MAX_REENGAGE=3; fi
     if [ "$RESET_INTERVAL" -lt 10 ]; then RESET_INTERVAL=180; fi
@@ -602,7 +604,7 @@ apply_temp_preset() {
 
 load_conf
 
-log "zwcv2 v1.3.3 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.3.4 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -653,7 +655,12 @@ while true; do
             vset $VOT/CHG_DISABLE/force_active 1
             log "PPS_5V stop vbat=$g_vbat_mv temp=$g_temp"
         else
-            write_5v_current "$PPS_5V_MA"
+            v5_target=$PPS_5V_MA
+            if [ "$g_temp" -ge 430 ]; then
+                v5_target=2000
+                [ "$v5_target" -gt "$PPS_5V_MA" ] && v5_target=$PPS_5V_MA
+            fi
+            write_5v_current "$v5_target"
         fi
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$PPS_5V_MA,PPS_5V"
         sleep 1

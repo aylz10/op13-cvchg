@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务 v1.3.3（UFCS/PPS/SVOOC 多协议 + PPS 5V 接管 + UFCS_ENABLE 开关）
+# zwcv2 + lcffix 开机自启服务 v1.3.4（UFCS/PPS/SVOOC 多协议 + PPS 5V 接管 + UFCS_ENABLE 开关）
 # v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 必须在“未插电”时预置，否则插上后已经握手 UFCS，
 #         再置 disable 只会掉 5V，充电器不会重新选 SVOOC/PPS。
 # v1.3：启动前/子进程退出后清全部 12 个 force（3 CURR + 2 SVOOC 附加 + 4 DISABLE + 3 公共）。
