@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.10 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.11 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -9,7 +9,7 @@
 #   电压统一官方：SETPOINT 4560 / FV_MAX 4500 / VOLT_MAX 4565 / HARD_RED 4570 / FAILSAFE 4575
 #   CV_ONLY：SOC>=85 或 vbat>=4560 时接管但只降不升；0mA 时给 300mA 维护地板。
 #   FAILSAFE：先压 910mA 地板；连续 FAILSAFE_HOLD_TICKS 拍后置 CHG_DISABLE 锁存，
-#             不 release/exit；vbat<WARN_ZONE 或拔线才恢复/释放。
+#             不 release/exit；vbat<FAILSAFE_RECOVER_MV 或拔线才恢复/释放。
 #   SVOOC 直接写目标；PPS/UFCS 走 PID ramp。
 #   v1.3.2：PPS 的 vbus 跟随 2×vbat（低 SOC 7–8V），高压门限按协议；
 #           伪插拔恢复只看 Charging；PPS 不做 180s 时间驱动 reset；
@@ -30,11 +30,16 @@
 #   v1.3.10：恢复 pseudo-plug 85% 阶梯重置（target>=90% cap 且 ibat<85% cap）；
 #            它用于高功率 CC 阶梯掉级时重置阶梯，最多 MAX_RESET=4 次；
 #            ICL 稳定测量应设 RESET_ENABLE=0，而不是改生产判据。
+#   v1.3.11：FAILSAFE 锁存恢复阈值改为 FAILSAFE_RECOVER_MV=4200；
+#            不能用 WARN_ZONE=4500，否则 CHG_DISABLE 后 vbat 回落到 4.3–4.4V
+#            会立即 recover，锁存无法保持。
 # =============================================================================
 
 SETPOINT=4560
 VOLT_MAX=4565
 WARN_ZONE=4500
+# FAILSAFE 锁存恢复阈值：不能用 WARN_ZONE 4500；CHG_DISABLE 后 vbat 会快速回落到 4.3–4.4V
+FAILSAFE_RECOVER_MV=4200
 STOP_ZONE=4530
 HARD_RED=4570
 FAILSAFE=4575
@@ -556,7 +561,7 @@ load_conf() {
                     *) log "CONF_IGNORE $k=$v" ;;
                 esac
                 ;;
-            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX)
+            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX|FAILSAFE_RECOVER_MV)
                 case "$v" in
                     ''|*[!0-9]*) log "CONF_IGNORE $k=$v" ;;
                     *)
@@ -564,6 +569,7 @@ load_conf() {
                             SETPOINT) SETPOINT=$v ;;
                             VOLT_MAX) VOLT_MAX=$v ;;
                             WARN_ZONE) WARN_ZONE=$v ;;
+                            FAILSAFE_RECOVER_MV) FAILSAFE_RECOVER_MV=$v ;;
                             STOP_ZONE) STOP_ZONE=$v ;;
                             HARD_RED) HARD_RED=$v ;;
                             FAILSAFE) FAILSAFE=$v ;;
@@ -602,6 +608,7 @@ load_conf() {
     if [ "$VOLT_MAX" -lt 4400 ] || [ "$VOLT_MAX" -gt 4600 ]; then VOLT_MAX=4565; fi
     if [ "$STOP_ZONE" -lt 4300 ] || [ "$STOP_ZONE" -ge "$SETPOINT" ]; then STOP_ZONE=$((SETPOINT - 30)); fi
     if [ "$WARN_ZONE" -lt 4300 ] || [ "$WARN_ZONE" -ge "$STOP_ZONE" ]; then WARN_ZONE=$((STOP_ZONE - 30)); fi
+    if [ "$FAILSAFE_RECOVER_MV" -lt 3800 ] || [ "$FAILSAFE_RECOVER_MV" -gt "$WARN_ZONE" ]; then FAILSAFE_RECOVER_MV=4200; fi
     if [ "$HARD_RED" -le "$SETPOINT" ] || [ "$HARD_RED" -gt 4600 ]; then HARD_RED=$((SETPOINT + 10)); fi
     if [ "$FAILSAFE" -le "$HARD_RED" ] || [ "$FAILSAFE" -gt 4600 ]; then FAILSAFE=$((HARD_RED + 5)); fi
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
@@ -673,7 +680,7 @@ if ! check_nodes; then
     exit 1
 fi
 
-log "zwcv2 v1.3.10 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.3.11 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -743,7 +750,7 @@ while true; do
     fi
 
     if [ "$failsafe_latched" = "1" ]; then
-        if [ "$g_vbat_mv" -lt "$WARN_ZONE" ]; then
+        if [ "$g_vbat_mv" -lt "$FAILSAFE_RECOVER_MV" ]; then
             vset $VOT/CHG_DISABLE/force_val 0
             vset $VOT/CHG_DISABLE/force_active 0
             failsafe_latched=0

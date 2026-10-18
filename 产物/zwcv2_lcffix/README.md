@@ -1,7 +1,14 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.10
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.11
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.11 调整：FAILSAFE 锁存恢复阈值
+
+- FAILSAFE 锁存后，CHG_DISABLE 会让 vbat 从 4.52V 快速回落到 4.3–4.4V；
+- 原恢复条件 vbat<WARN_ZONE=4500 会立即触发，锁存无法保持；
+- v1.3.11 改用 FAILSAFE_RECOVER_MV=4200，只有深度回落到 4200 以下或拔线才恢复；
+- 锁存期间跳过 BUS_DROP/5V 回落，CHG_DISABLE 保持。
 
 ## v1.3.10 调整：回滚 pseudo-plug 误改
 
