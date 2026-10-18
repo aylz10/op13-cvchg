@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.5 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.6 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -18,6 +18,8 @@
 #   v1.3.4：5V 接管默认上限 3000mA（1000 会把 80→100% 拖慢 2–3 倍）。
 #   v1.3.5：5V 接管改用与 UFCS 相同的 derate_ceiling（53C -> 910mA），
 #           不再 45C 停充；只在 vbat>=4560 时 CHG_DISABLE。
+#   v1.3.6：高温（temp>=44C）PPS 满充门限按 DTBO warm 档 4130mV 提前接管，
+#           入口阈值用 4100mV；常温仍 4460mV。
 # =============================================================================
 
 SETPOINT=4560
@@ -51,6 +53,8 @@ GAUGE_RATE=1000
 SOC_CV_ONLY=85
 VBAT_CV_ONLY=4560
 PPS_FULL_VBAT=4460
+# DTBO warm 档 pps_full_warm_vbat=4130；高温时提前接管，留 30mV 余量
+PPS_FULL_WARM_VBAT=4100
 PPS_5V_MA=3000
 UFCS_ENABLE=1
 CAP_MAX=9100
@@ -605,7 +609,7 @@ apply_temp_preset() {
 
 load_conf
 
-log "zwcv2 v1.3.5 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.3.6 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -669,12 +673,14 @@ while true; do
     enter5=0
     [ "$g_vbus_mv" -lt 6000 ] && enter5=1
     [ "$cap_valid" != "1" ] && enter5=1
-    if [ "$engaged" = "1" ] && [ "$active_proto" = "8" ] && [ "$g_vbat_mv" -ge "$PPS_FULL_VBAT" ] && [ "$enter5" = "1" ]; then
+    pps_full_eff=$PPS_FULL_VBAT
+    [ "$g_temp" -ge 440 ] && pps_full_eff=$PPS_FULL_WARM_VBAT
+    if [ "$engaged" = "1" ] && [ "$active_proto" = "8" ] && [ "$g_vbat_mv" -ge "$pps_full_eff" ] && [ "$enter5" = "1" ]; then
         v5_target=$PPS_5V_MA
         v5_ceiling=$(derate_ceiling "$g_temp")
         [ "$v5_target" -gt "$v5_ceiling" ] && v5_target=$v5_ceiling
         pps_5v_mode=1
-        log "PPS_5V_TAKEOVER soc=$g_soc vbat=$g_vbat_mv vbus=$g_vbus_mv ibat=$g_ibat_ma target=$v5_target"
+        log "PPS_5V_TAKEOVER soc=$g_soc vbat=$g_vbat_mv vbus=$g_vbus_mv ibat=$g_ibat_ma target=$v5_target full=$pps_full_eff"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$v5_target,PPS_5V_ENTER"
         apply_forces
         write_5v_current "$v5_target"

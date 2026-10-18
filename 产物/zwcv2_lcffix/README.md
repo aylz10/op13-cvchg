@@ -1,7 +1,13 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.5
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.6
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.6 调整：高温 PPS 满充门限
+
+- DTBO warm 档 `pps_full_warm_vbat=4130mV`；53C 时 PPS 可能在 4.13V 就退出，而不是 4.50V；
+- 入口阈值：`temp>=44C` 用 4100mV，常温仍 4460mV；
+- 53C、vbat 4.13V 的模拟：ENGAGE target=910，PPS_5V_TAKEOVER target=910，写 WIRED_FCC/ICL=910。
 
 ## v1.3.5 调整：5V 接管沿用 UFCS 温控曲线
 
