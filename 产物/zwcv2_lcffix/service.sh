@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务 v1.3.6（UFCS/PPS/SVOOC 多协议 + PPS 5V 接管 + UFCS_ENABLE 开关）
+# zwcv2 + lcffix 开机自启服务 v1.3.7（UFCS/PPS/SVOOC 多协议 + PPS 5V 接管 + UFCS_ENABLE 开关）
 # v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 必须在“未插电”时预置，否则插上后已经握手 UFCS，
 #         再置 disable 只会掉 5V，充电器不会重新选 SVOOC/PPS。
 # v1.3：启动前/子进程退出后清全部 12 个 force（3 CURR + 2 SVOOC 附加 + 4 DISABLE + 3 公共）。
@@ -49,6 +49,12 @@ set_disable() {
     chmod 0444 /proc/oplus-votable/$n/force_val 2>/dev/null
 }
 
+lcffix_ok() {
+    grep -q '^lcffix ' /proc/modules 2>/dev/null || return 1
+    [ "$(cat /sys/module/lcffix/parameters/lcf_enable 2>/dev/null)" = "Y" ] || return 1
+    return 0
+}
+
 apply_ufcs_mode() {
     local e
     e=$(grep '^UFCS_ENABLE=' "$MODDIR/zwcv1.conf" 2>/dev/null | tail -1 | cut -d= -f2)
@@ -56,6 +62,10 @@ apply_ufcs_mode() {
         0|1) : ;;
         *) e=1 ;;
     esac
+    if [ "$e" = "0" ] && ! lcffix_ok; then
+        echo "[$(date '+%F %T')] lcffix not armed -> fail-closed force UFCS_ENABLE=1" >> $LOG
+        e=1
+    fi
     if [ "$e" = "0" ]; then
         set_disable UFCS_DISABLE 1
     else

@@ -1,14 +1,15 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.3.6 — 一加13 PJZ110 多协议用户态恒压控制器
+# zwcv2.sh v1.3.7 — 一加13 PJZ110 多协议用户态恒压控制器
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
 #   UFCS_ENABLE=1 默认：UFCS 优先；=0：UFCS_DISABLE=1，PPS/SVOOC 由充电器选择。
 #   协议切换必须物理拔插；模块只置 disable，不能替用户拔线。
 #   电压统一官方：SETPOINT 4560 / FV_MAX 4500 / VOLT_MAX 4565 / HARD_RED 4570 / FAILSAFE 4575
-#   CV_ONLY：SOC>=85 或 vbat>=4560 时接管但只降不升；首拍不抬 1200 地板。
-#   FAILSAFE：先压 910mA 地板，连续 FAILSAFE_HOLD_TICKS 拍不回落才释放退出。
+#   CV_ONLY：SOC>=85 或 vbat>=4560 时接管但只降不升；0mA 时给 300mA 维护地板。
+#   FAILSAFE：先压 910mA 地板；连续 FAILSAFE_HOLD_TICKS 拍后置 CHG_DISABLE 锁存，
+#             不 release/exit；vbat<WARN_ZONE 或拔线才恢复/释放。
 #   SVOOC 直接写目标；PPS/UFCS 走 PID ramp。
 #   v1.3.2：PPS 的 vbus 跟随 2×vbat（低 SOC 7–8V），高压门限按协议；
 #           伪插拔恢复只看 Charging；PPS 不做 180s 时间驱动 reset；
@@ -20,6 +21,10 @@
 #           不再 45C 停充；只在 vbat>=4560 时 CHG_DISABLE。
 #   v1.3.6：高温（temp>=44C）PPS 满充门限按 DTBO warm 档 4130mV 提前接管，
 #           入口阈值用 4100mV；常温仍 4460mV。
+#   v1.3.7：FAILSAFE 改 CHG_DISABLE 锁存（不再 release/exit）；CV_ONLY 0mA 给
+#           300mA 维护地板；SVOOC CV 只降不升；写后读回 + 缺节点 fail-closed；
+#           协议切换清旧 CURR；lcffix 未 armed 强制 UFCS_ENABLE=1；
+#           VOTABLE_DIV 先 cap 后 div；post-fs-data 启动清 12 节点。
 # =============================================================================
 
 SETPOINT=4560
@@ -110,6 +115,10 @@ cap_current=0
 cap_valid=0
 cv_only=0
 failsafe_hits=0
+failsafe_latched=0
+zero_ibat_hits=0
+write_fail=0
+last_chgtype=0
 ufcs_last=$UFCS_ENABLE
 preset_override=0
 
@@ -174,8 +183,21 @@ vset() {
     if [ "$DRY_RUN" = "1" ]; then log "DRY write $1 = $2"; return 0; fi
     [ -e "$1" ] || return 1
     chmod 0644 "$1" 2>/dev/null
-    echo "$2" >"$1" 2>/dev/null
+    echo "$2" >"$1" 2>/dev/null || { chmod 0444 "$1" 2>/dev/null; return 1; }
     chmod 0444 "$1" 2>/dev/null
+    local rv
+    rv=$(cat "$1" 2>/dev/null | tr -d ' \r\n')
+    [ "$rv" = "$2" ] || return 1
+    return 0
+}
+
+check_nodes() {
+    local v miss=0
+    for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
+        [ -e "$VOT/$v/force_active" ] || { log "NODE_MISSING $v/force_active"; miss=1; }
+        [ -e "$VOT/$v/force_val" ] || { log "NODE_MISSING $v/force_val"; miss=1; }
+    done
+    return $miss
 }
 
 cap_from_power() {
@@ -267,49 +289,66 @@ release_all() {
     cool_down_forced=0
     cv_only=0
     failsafe_hits=0
+    failsafe_latched=0
+    zero_ibat_hits=0
+    write_fail=0
+    last_chgtype=0
     pps_5v_mode=0
     active_proto=0
 }
 
 write_current() {
-    local val=$(( $1 / VOTABLE_DIV ))
+    local val=$1 ok=1
     [ "$val" -lt 0 ] && val=0
     if [ "$cap_current" -gt 0 ] && [ "$val" -gt "$cap_current" ]; then
         val=$cap_current
     fi
+    val=$(( val / VOTABLE_DIV ))
     case "$g_chgtype" in
         8)
-            vset $VOT/PPS_CURR/force_val "$val"
-            vset $VOT/PPS_CURR/force_active 1
+            vset $VOT/PPS_CURR/force_val "$val" || ok=0
+            vset $VOT/PPS_CURR/force_active 1 || ok=0
             ;;
         15)
-            vset $VOT/UFCS_CURR/force_val "$val"
-            vset $VOT/UFCS_CURR/force_active 1
+            vset $VOT/UFCS_CURR/force_val "$val" || ok=0
+            vset $VOT/UFCS_CURR/force_active 1 || ok=0
             ;;
         14)
-            vset $VOT/VOOC_CURR/force_val "$val"
-            vset $VOT/VOOC_CURR/force_active 1
-            vset $VOT/WIRED_FCC/force_val "$val"
-            vset $VOT/WIRED_FCC/force_active 1
-            vset $VOT/WIRED_ICL/force_val "$val"
-            vset $VOT/WIRED_ICL/force_active 1
+            vset $VOT/VOOC_CURR/force_val "$val" || ok=0
+            vset $VOT/VOOC_CURR/force_active 1 || ok=0
+            vset $VOT/WIRED_FCC/force_val "$val" || ok=0
+            vset $VOT/WIRED_FCC/force_active 1 || ok=0
+            vset $VOT/WIRED_ICL/force_val "$val" || ok=0
+            vset $VOT/WIRED_ICL/force_active 1 || ok=0
             ;;
         *)
             log "WRITE unsupported chgtype=$g_chgtype"
             return 1
             ;;
     esac
+    if [ "$ok" != "1" ]; then
+        log "WRITE_FAIL chgtype=$g_chgtype val=$val"
+        write_fail=1
+        return 1
+    fi
+    return 0
 }
 
 write_5v_current() {
-    local val=$1
+    local val=$(( $1 / VOTABLE_DIV )) ok=1
     [ "$val" -lt 0 ] && val=0
-    vset $VOT/PPS_CURR/force_active 0
-    vset $VOT/PPS_CURR/force_val 0
-    vset $VOT/WIRED_FCC/force_val "$val"
-    vset $VOT/WIRED_FCC/force_active 1
-    vset $VOT/WIRED_ICL/force_val "$val"
-    vset $VOT/WIRED_ICL/force_active 1
+    vset $VOT/PPS_CURR/force_active 0 || ok=0
+    vset $VOT/PPS_CURR/force_val 0 || ok=0
+    vset $VOT/WIRED_FCC/force_val "$val" || ok=0
+    vset $VOT/WIRED_FCC/force_active 1 || ok=0
+    vset $VOT/WIRED_ICL/force_val "$val" || ok=0
+    vset $VOT/WIRED_ICL/force_active 1 || ok=0
+    if [ "$ok" != "1" ]; then
+        log "WRITE_5V_FAIL val=$val"
+        write_fail=1
+        return 1
+    fi
+    return 0
 }
 
 derate_ceiling() {
@@ -355,6 +394,9 @@ set_cv_only() {
             if [ "$target_current" -gt "$cap_current" ]; then
                 target_current=$cap_current
             fi
+            if [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
+                target_current=300
+            fi
             write_current "$target_current"
         fi
         if [ "$engaged" = "1" ]; then
@@ -376,6 +418,9 @@ set_initial_target() {
         fi
         if [ "$cv_only" = "1" ]; then
             target_current=$g_ibat_ma
+            if [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
+                target_current=300
+            fi
             if [ "$target_current" -gt "$cap_current" ]; then
                 target_current=$cap_current
             fi
@@ -387,6 +432,9 @@ set_initial_target() {
         target_current=$g_ibat_ma
         if [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ]; then
             target_current=1200
+        fi
+        if [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
+            target_current=300
         fi
         if [ "$target_current" -gt "$cap_current" ]; then
             target_current=$cap_current
@@ -557,6 +605,12 @@ load_conf() {
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
     if [ "$PPS_FULL_VBAT" -lt 4400 ] || [ "$PPS_FULL_VBAT" -gt 4560 ]; then PPS_FULL_VBAT=4460; fi
     if [ "$PPS_5V_MA" -lt 300 ] || [ "$PPS_5V_MA" -gt 3000 ]; then PPS_5V_MA=3000; fi
+    if [ "$UFCS_ENABLE" = "0" ]; then
+        if ! grep -q '^lcffix ' /proc/modules 2>/dev/null || [ "$(cat /sys/module/lcffix/parameters/lcf_enable 2>/dev/null)" != "Y" ]; then
+            log "LCFFIX_MISSING fail-closed -> UFCS_ENABLE=1"
+            UFCS_ENABLE=1
+        fi
+    fi
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 9100 ]; then CAP_MAX=9100; fi
     if [ "$MAX_REENGAGE" -gt 10 ]; then MAX_REENGAGE=3; fi
     if [ "$RESET_INTERVAL" -lt 10 ]; then RESET_INTERVAL=180; fi
@@ -609,7 +663,12 @@ apply_temp_preset() {
 
 load_conf
 
-log "zwcv2 v1.3.6 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+if ! check_nodes; then
+    log "NODE_CHECK failed -> exit"
+    exit 1
+fi
+
+log "zwcv2 v1.3.7 start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -639,12 +698,60 @@ while true; do
     fetch_fail=0
     update_cap
 
+    if [ "$write_fail" = "1" ]; then
+        log "WRITE_FAIL -> release/exit"
+        release_all
+        exit 1
+    fi
+
     if [ "$g_online" != "1" ]; then
         if [ "$engaged" = "1" ]; then
             release_all
         fi
         log "unplugged, exit"
         exit 0
+    fi
+
+    if [ "$last_chgtype" = "0" ]; then
+        last_chgtype=$g_chgtype
+    elif [ "$g_chgtype" != "$last_chgtype" ]; then
+        case "$last_chgtype" in
+            8)
+                vset $VOT/PPS_CURR/force_active 0
+                vset $VOT/PPS_CURR/force_val 0
+                ;;
+            15)
+                vset $VOT/UFCS_CURR/force_active 0
+                vset $VOT/UFCS_CURR/force_val 0
+                ;;
+            14)
+                vset $VOT/VOOC_CURR/force_active 0
+                vset $VOT/VOOC_CURR/force_val 0
+                vset $VOT/WIRED_FCC/force_active 0
+                vset $VOT/WIRED_FCC/force_val 0
+                vset $VOT/WIRED_ICL/force_active 0
+                vset $VOT/WIRED_ICL/force_val 0
+                ;;
+        esac
+        log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
+        last_chgtype=$g_chgtype
+    fi
+
+    if [ "$failsafe_latched" = "1" ]; then
+        if [ "$g_vbat_mv" -lt "$WARN_ZONE" ]; then
+            vset $VOT/CHG_DISABLE/force_val 0
+            vset $VOT/CHG_DISABLE/force_active 0
+            failsafe_latched=0
+            failsafe_hits=0
+            freeze_raise=0
+            log "FAILSAFE recover vbat=$g_vbat_mv"
+        else
+            vset $VOT/CHG_DISABLE/force_val 1
+            vset $VOT/CHG_DISABLE/force_active 1
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE_HOLD"
+            sleep 1
+            continue
+        fi
     fi
 
     # PPS 满充 4.50V 退出后，适配器回落 5V；保持接管而不是 RELEASE_ALL。
@@ -766,6 +873,16 @@ while true; do
 
     set_cv_only
 
+    if [ "$cv_only" = "1" ] && [ "$g_ibat_ma" -le 10 ]; then
+        zero_ibat_hits=$((zero_ibat_hits + 1))
+        if [ "$zero_ibat_hits" -ge 10 ]; then
+            log "CV_ZERO ibat=$g_ibat_ma vbat=$g_vbat_mv target=$target_current"
+            zero_ibat_hits=0
+        fi
+    else
+        zero_ibat_hits=0
+    fi
+
     if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && v_high_ok && [ "$reset_count" -lt "$MAX_RESET" ]; then
         if [ $(( $(now_ms) - last_reset_ms )) -ge 30000 ]; then
             if [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * 85 / 100)) ]; then
@@ -799,10 +916,11 @@ while true; do
         freeze_raise=1
         log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
-        if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ]; then
-            log "FAILSAFE hold $failsafe_hits >= $FAILSAFE_HOLD_TICKS -> release/exit"
-            release_all
-            exit 1
+        if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ] && [ "$failsafe_latched" = "0" ]; then
+            failsafe_latched=1
+            vset $VOT/CHG_DISABLE/force_val 1
+            vset $VOT/CHG_DISABLE/force_active 1
+            log "FAILSAFE latch $failsafe_hits >= $FAILSAFE_HOLD_TICKS -> CHG_DISABLE (no release)"
         fi
         sleep 0.2
         continue
@@ -894,7 +1012,12 @@ while true; do
 
     if [ "$g_chgtype" = "14" ]; then
         if [ "$cv_only" = "1" ]; then
-            target_current=$g_ibat_ma
+            if [ "$g_ibat_ma" -lt "$target_current" ]; then
+                target_current=$g_ibat_ma
+            fi
+            if [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
+                target_current=300
+            fi
             if [ "$target_current" -gt "$cap_current" ]; then
                 target_current=$cap_current
             fi

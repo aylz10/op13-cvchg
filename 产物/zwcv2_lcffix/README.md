@@ -1,7 +1,17 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.6
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.7
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.3.7 调整：安全与 fail-closed
+
+- **FAILSAFE 不再 release/exit**：连续 3 拍 vbat>=4575 后置 `CHG_DISABLE=1` 锁存，保持 910mA 地板；vbat<4500 或拔线才恢复/释放；
+- **CV_ONLY 0mA**：cv=1 且 vbat<4560 时给 300mA 维护地板，避免 target 跟到 0 停摆；SVOOC CV 只降不升；
+- **写后读回 + 缺节点 fail-closed**：12 节点启动检查；`force_val/force_active` 写后读回；写失败 `WRITE_FAIL -> release/exit`；
+- **lcffix 未 armed**：服务/脚本强制 `UFCS_ENABLE=1` 并告警，不再无 LCF 跑 UFCS=0；
+- **协议切换清旧 CURR**：last_chgtype 变化时清旧协议节点；
+- **VOTABLE_DIV**：先 cap 后 div；
+- **post-fs-data.sh**：开机早期清 12 节点，覆盖 service 被 SIGKILL 的残留。
 
 ## v1.3.6 调整：高温 PPS 满充门限
 
