@@ -20,7 +20,7 @@ for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE
     chmod 0444 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
 done
 # v1.4.0-timer 安全：控制器若在 timer reset 的 mmi=0 窗口被 SIGKILL，恢复充电使能
-MMI=/sys/class/power_supply/battery/mmi_charging_enable
+MMI=/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable
 if [ -w "$MMI" ] || [ -e "$MMI" ]; then
     chmod 0644 "$MMI" 2>/dev/null
     echo 1 > "$MMI" 2>/dev/null
