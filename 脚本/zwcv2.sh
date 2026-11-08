@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.4.0-timer — 一加13 PJZ110 多协议用户态恒压控制器（timer reset 实验分支）
+# zwcv2.sh v1.4.1-timer — 一加13 PJZ110 多协议用户态恒压控制器（timer reset 实验分支）
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -26,17 +26,13 @@
 #           协议切换清旧 CURR；lcffix 未 armed 强制 UFCS_ENABLE=1；
 #           VOTABLE_DIV 先 cap 后 div；post-fs-data 启动清 12 节点。
 #   v1.3.8：仅 service 增加 runtime watchdog（SIGKILL 后清 12 节点）；控制器逻辑不变。
-#   v1.3.9：误把 pseudo-plug 当 anti-stall，阈值改成 <30% cap；已回滚。
-#   v1.3.10：恢复 pseudo-plug 85% 阶梯重置（target>=90% cap 且 ibat<85% cap）；
-#            它用于高功率 CC 阶梯掉级时重置阶梯，最多 MAX_RESET=4 次；
-#            ICL 稳定测量应设 RESET_ENABLE=0，而不是改生产判据。
 #   v1.3.11：FAILSAFE 锁存恢复阈值改为 FAILSAFE_RECOVER_MV=4200；
 #            不能用 WARN_ZONE=4500，否则 CHG_DISABLE 后 vbat 回落到 4.3–4.4V
 #            会立即 recover，锁存无法保持。
-#   v1.4.0-timer（实验分支 exp/timer-reset-pseudo）：
-#            PSEUDO_MODE=timer 默认；每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、
-#            仅 UFCS/SVOOC，单节点 mmi_charging_enable 0 -> 2s -> 1；不拆协议、不改 target。
-#            旧 ladder 逻辑保留在 PSEUDO_MODE=ladder 供 A/B。未真机安装。
+#   v1.4.1-timer（实验分支 exp/timer-reset-pseudo）：
+#            timer reset 是唯一 pseudo 机制；已移除旧 ladder/pseudo_plug/MAX_RESET。
+#            每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS/SVOOC，
+#            单节点 mmi_charging_enable 0 -> 2s -> 1；不拆协议、不改 target。
 # =============================================================================
 
 SETPOINT=4560
@@ -55,12 +51,8 @@ TEMP_DERATE_THI=520
 DERATE_I_STAR=4877
 DERATE_FLOOR_MA=910
 MAX_REENGAGE=3
-RESET_ENABLE=1
-RESET_INTERVAL=180
-MAX_RESET=4
-RESET_CC_MARGIN=50
-# v1.4.0-timer 实验：参考模块的 timer reset（默认替换 ladder）
-PSEUDO_MODE=timer
+TIMER_RESET_VBAT_MARGIN=50
+# v1.4.1-timer：timer reset 是唯一 pseudo 机制；旧 ladder 已移除
 TIMER_RESET_ENABLE=1
 TIMER_RESET_INTERVAL=180
 TIMER_RESET_SOC=80
@@ -129,9 +121,6 @@ saved_target=0
 done_full=0
 fetch_fail=0
 drop_count=0
-reset_count=0
-last_reset_ms=0
-backoff_cnt=0
 last_timer_reset_ms=0
 timer_reset_count=0
 cap_current=0
@@ -508,77 +497,6 @@ timer_reset() {
     return 0
 }
 
-pseudo_plug() {
-    saved_target=$target_current
-    log "PSEUDO_PLUG #$((reset_count+1)) start type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma vbus=$g_vbus_mv"
-    csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLUG_START"
-    for v in UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
-        vset $VOT/$v/force_val 1
-        vset $VOT/$v/force_active 1
-    done
-    t_plug=$(now_ms)
-    j=0
-    cur=""
-    while [ $j -lt 60 ]; do
-        sleep 0.1
-        cur=$(cat $PSB/status 2>/dev/null)
-        [ "$cur" != "Charging" ] && [ $(( $(now_ms) - t_plug )) -ge 3000 ] && break
-        j=$((j+1))
-    done
-    log "PSEUDO_PLUG disabled status=$cur hold=$(($(now_ms)-t_plug))ms j=$j"
-    for v in UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
-        vset $VOT/$v/force_val 0
-        vset $VOT/$v/force_active 0
-    done
-    j=0
-    cur=""
-    vb=0
-    while [ $j -lt 100 ]; do
-        sleep 0.1
-        cur=$(cat $PSB/status 2>/dev/null)
-        vb=$(cat $PSU/voltage_now 2>/dev/null)
-        case "$vb" in ''|*[!0-9]*) vb=0 ;; esac
-        [ "$cur" = "Charging" ] && break
-        j=$((j+1))
-    done
-    log "PSEUDO_PLUG recovered status=$cur vbus=$vb j=$j"
-    csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLUG_DONE"
-    reset_count=$((reset_count + 1))
-    last_reset_ms=$(now_ms)
-    backoff_cnt=0
-    release_all
-    if ! fetch; then
-        log "PSEUDO_PLUG fetch failed after replug"
-        return 1
-    fi
-    update_cap
-    case "$g_chgtype" in 8|14|15) ;; *) log "PSEUDO_PLUG unsupported type=$g_chgtype"; return 1 ;; esac
-    if [ "$cap_valid" != "1" ] || [ "$g_online" != "1" ] || ! v_high_ok; then
-        log "PSEUDO_PLUG no valid cap/highV type=$g_chgtype cap=$cap_current vbus=$g_vbus_mv"
-        return 1
-    fi
-    apply_forces
-    set_cv_only
-    set_initial_target
-    if [ "$saved_target" -gt "$target_current" ]; then
-        target_current=$saved_target
-        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-        ceiling=$(derate_ceiling "$g_temp")
-        [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
-    fi
-    pid_integral=0
-    pid_last_error=0
-    pid_last_ms=$(now_ms)
-    write_current "$target_current"
-    engaged=1
-    active_proto=$g_chgtype
-    cool_down_forced=1
-    saw_high_v=0
-    failsafe_hits=0
-    log "PSEUDO_PLUG re-engaged type=$g_chgtype cap=$cap_current cv=$cv_only target=$target_current count=$reset_count"
-    return 0
-}
-
 cleanup_done=0
 cleanup() {
     [ "$cleanup_done" = "1" ] && return 0
@@ -602,17 +520,10 @@ load_conf() {
                     *) log "CONF_IGNORE $k=$v" ;;
                 esac
                 ;;
-            PSEUDO_MODE)
-                case "$v" in
-                    timer|ladder|off) PSEUDO_MODE=$v ;;
-                    *) log "CONF_IGNORE $k=$v" ;;
-                esac
-                ;;
-            RESET_ENABLE|UFCS_ENABLE|TIMER_RESET_ENABLE)
+            UFCS_ENABLE|TIMER_RESET_ENABLE)
                 case "$v" in
                     0|1)
                         case "$k" in
-                            RESET_ENABLE) RESET_ENABLE=$v ;;
                             UFCS_ENABLE) UFCS_ENABLE=$v ;;
                             TIMER_RESET_ENABLE) TIMER_RESET_ENABLE=$v ;;
                         esac
@@ -620,7 +531,7 @@ load_conf() {
                     *) log "CONF_IGNORE $k=$v" ;;
                 esac
                 ;;
-            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|RESET_INTERVAL|MAX_RESET|RESET_CC_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX|FAILSAFE_RECOVER_MV|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS)
+            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|TIMER_RESET_VBAT_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX|FAILSAFE_RECOVER_MV|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS)
                 case "$v" in
                     ''|*[!0-9]*) log "CONF_IGNORE $k=$v" ;;
                     *)
@@ -639,9 +550,7 @@ load_conf() {
                             DERATE_I_STAR) DERATE_I_STAR=$v; preset_override=1 ;;
                             DERATE_FLOOR_MA) DERATE_FLOOR_MA=$v; preset_override=1 ;;
                             MAX_REENGAGE) MAX_REENGAGE=$v ;;
-                            RESET_INTERVAL) RESET_INTERVAL=$v ;;
-                            MAX_RESET) MAX_RESET=$v ;;
-                            RESET_CC_MARGIN) RESET_CC_MARGIN=$v ;;
+                            TIMER_RESET_VBAT_MARGIN) TIMER_RESET_VBAT_MARGIN=$v ;;
                             TIMER_RESET_INTERVAL) TIMER_RESET_INTERVAL=$v ;;
                             TIMER_RESET_SOC) TIMER_RESET_SOC=$v ;;
                             TIMER_RESET_MAX) TIMER_RESET_MAX=$v ;;
@@ -688,10 +597,7 @@ load_conf() {
     fi
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 9100 ]; then CAP_MAX=9100; fi
     if [ "$MAX_REENGAGE" -gt 10 ]; then MAX_REENGAGE=3; fi
-    if [ "$RESET_INTERVAL" -lt 10 ]; then RESET_INTERVAL=180; fi
-    if [ "$MAX_RESET" -gt 10 ]; then MAX_RESET=4; fi
-    if [ "$RESET_CC_MARGIN" -gt 200 ]; then RESET_CC_MARGIN=50; fi
-    case "$PSEUDO_MODE" in timer|ladder|off) ;; *) PSEUDO_MODE=timer ;; esac
+    if [ "$TIMER_RESET_VBAT_MARGIN" -lt 0 ] || [ "$TIMER_RESET_VBAT_MARGIN" -gt 200 ]; then TIMER_RESET_VBAT_MARGIN=50; fi
     if [ "$TIMER_RESET_INTERVAL" -lt 30 ] || [ "$TIMER_RESET_INTERVAL" -gt 3600 ]; then TIMER_RESET_INTERVAL=180; fi
     if [ "$TIMER_RESET_SOC" -lt 1 ] || [ "$TIMER_RESET_SOC" -gt 100 ]; then TIMER_RESET_SOC=80; fi
     if [ "$TIMER_RESET_MAX" -lt 0 ] || [ "$TIMER_RESET_MAX" -gt 20 ]; then TIMER_RESET_MAX=8; fi
@@ -748,7 +654,7 @@ if ! check_nodes; then
     exit 1
 fi
 
-log "zwcv2 v1.4.0-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.4.1-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -911,8 +817,6 @@ while true; do
         dropped_to_5v=0
         freeze_raise=0
         failsafe_hits=0
-        last_reset_ms=$(now_ms)
-        backoff_cnt=0
         last_timer_reset_ms=$(now_ms)
         timer_reset_count=0
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
@@ -947,9 +851,6 @@ while true; do
         saw_high_v=0
         freeze_raise=0
         failsafe_hits=0
-        last_reset_ms=$(now_ms)
-        reset_count=0
-        backoff_cnt=0
         last_timer_reset_ms=$(now_ms)
         timer_reset_count=0
         log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current cv=$cv_only target=$target_current"
@@ -967,39 +868,12 @@ while true; do
         zero_ibat_hits=0
     fi
 
-    if [ "$PSEUDO_MODE" = "timer" ]; then
-        # v1.4.0-timer 实验：参考自动伪插拔的 timer reset。
-        # 每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS/SVOOC，
-        # 单节点 mmi 0 -> 2s -> 1；不拆协议、不改 target、不做 status 伪装。
-        if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && v_high_ok && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" != "8" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ]; then
-            if [ $(( $(now_ms) - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
-                timer_reset
-            fi
-        fi
-    elif [ "$PSEUDO_MODE" = "ladder" ]; then
-        # 旧 ladder 逻辑：保留给 A/B 和回滚；默认 timer 模式不走这里。
-        # pseudo-plug 是高功率 CC 阶梯重置，不是 anti-stall：
-        # 充电器从一级掉到下一级（target 仍 >=90% cap，但 ibat <85% cap）时，
-        # 短暂 disable 协议让适配器重新协商/恢复阶梯；最多 MAX_RESET 次。
-        # 稳定 ICL 测量请设 RESET_ENABLE=0。
-        if [ "$RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$done_full" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - RESET_CC_MARGIN)) ] && v_high_ok && [ "$reset_count" -lt "$MAX_RESET" ]; then
-            if [ $(( $(now_ms) - last_reset_ms )) -ge 30000 ]; then
-                if [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ "$g_ibat_ma" -lt $((cap_current * 85 / 100)) ]; then
-                    backoff_cnt=$((backoff_cnt + 1))
-                else
-                    backoff_cnt=0
-                fi
-            else
-                backoff_cnt=0
-            fi
-            if [ "$backoff_cnt" -ge 3 ] || { [ "$g_chgtype" != "8" ] && [ "$target_current" -ge $((cap_current * 90 / 100)) ] && [ $(( $(now_ms) - last_reset_ms )) -ge $((RESET_INTERVAL * 1000)) ]; }; then
-                if pseudo_plug; then
-                    continue
-                fi
-                release_all
-                sleep 2
-                continue
-            fi
+    # v1.4.1-timer：timer reset 是唯一 pseudo 机制（旧 ladder 已移除）。
+    # 每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS/SVOOC，
+    # 单节点 mmi_charging_enable 0 -> 2s -> 1；不拆协议、不改 target。
+    if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" != "8" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ]; then
+        if [ $(( $(now_ms) - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
+            timer_reset
         fi
     fi
 

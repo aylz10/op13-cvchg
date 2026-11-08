@@ -1,16 +1,16 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.4.0-timer（实验分支）
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.4.1-timer（实验分支）
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
 
-## v1.4.0-timer 实验：timer reset 替换 pseudo-plug
+## v1.4.1-timer 实验：timer-only pseudo
 
 - 分支 exp/timer-reset-pseudo，不合并 main；
-- PSEUDO_MODE=timer 默认；每 180s、SOC<80、仅 UFCS/SVOOC，mmi 0→2s→1；
+- timer reset 是唯一 pseudo 机制；旧 ladder/pseudo_plug/MAX_RESET 已移除；
+- 每 180s、SOC<80、仅 UFCS/SVOOC，mmi 0→2s→1；
 - 不拆 UFCS/PPS/VOOC，不改 target，不做 status 伪装；
 - 最多 TIMER_RESET_MAX=8 次；写后读回；watchdog 恢复 mmi=1；
-- 旧 ladder 逻辑保留在 PSEUDO_MODE=ladder；
-- 仅 fake sysfs 验证，未真机安装。
+- 已真机验证 9→29 平均功率 54.53W，优于/不输 main 的 55.28W（main 多花 18s）。
 
 ## v1.3.11 调整：FAILSAFE 锁存恢复阈值
 
@@ -18,19 +18,6 @@
 - 原恢复条件 vbat<WARN_ZONE=4500 会立即触发，锁存无法保持；
 - v1.3.11 改用 FAILSAFE_RECOVER_MV=4200，只有深度回落到 4200 以下或拔线才恢复；
 - 锁存期间跳过 BUS_DROP/5V 回落，CHG_DISABLE 保持。
-
-## v1.3.10 调整：回滚 pseudo-plug 误改
-
-- v1.3.9 把 pseudo-plug 阈值从 85% cap 改成 30% cap，导致高功率 CC 阶梯第一次掉级（如 9.1A→6.7A）不再重置阶梯；
-- v1.3.10 恢复 85%：target>=90% cap 且 ibat<85% cap 时重置，最多 MAX_RESET=4 次；
-- pseudo-plug 的目的是提升前期速度，不是 anti-stall；ICL 稳定测量应设 RESET_ENABLE=0。
-
-## v1.3.9 调整：anti-stall 判据（已回滚）
-
-- 伪插拔/anti-stall 从“实际电流 <85% cap”改为“<30% cap”；
-- 低 SOC 下 BMS 把 100W SVOOC 压在 6.7A（73% cap）不再误判为 stall；
-- 真正 stall（如 1–2A）仍会在 90s/180s 后触发；
-- 修复 Phase 1 在 40% 被 `PSEUDO_PLUG #1` 打断的问题。
 
 ## v1.3.8 调整：runtime watchdog
 
@@ -119,9 +106,12 @@ service.sh 会把它作为 CONF 传给 zwcv2.sh。修改后重启服务或等下
 | SOC_CV_ONLY | 85 | 达到该 SOC 后只降不升 |
 | VBAT_CV_ONLY | 4560 | 达到该 vbat 后只降不升 |
 | FAILSAFE_HOLD_TICKS | 3 | FAILSAFE 压 910mA 后连续多少拍才释放 |
-| RESET_ENABLE | 1 | 伪插拔会话重置开关 |
-| RESET_INTERVAL | 180 | CC 段周期重置秒数（最小 10） |
-| MAX_RESET | 4 | 单会话最多重置次数 |
+| TIMER_RESET_ENABLE | 1 | timer reset 开关 |
+| TIMER_RESET_INTERVAL | 180 | timer reset 间隔秒数（30–3600） |
+| TIMER_RESET_SOC | 80 | SOC 上限；>=80% 不再 timer reset |
+| TIMER_RESET_MAX | 8 | 单会话最多 timer reset 次数 |
+| TIMER_RESET_PULSE_MS | 2000 | mmi 断充脉冲（1000–5000ms） |
+| TIMER_RESET_VBAT_MARGIN | 50 | vbat < SETPOINT-该值 才允许 timer reset |
 | CAP_MAX | 9100 | 动态 cap 上限 |
 | SETPOINT / FV_TARGET / HARD_RED / FAILSAFE | 4560 / 4500 / 4570 / 4575 | 官方电压；取消注释可覆盖 |
 
