@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=zwcv2恒压+LCF屏蔽
-version=v1.3.11
-versionCode=16
+version=v1.4.0-timer
+versionCode=17
 author=枫落1911
-description=一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍后置CHG_DISABLE锁存（不 release，vbat<4500/拔线恢复）；CV_ONLY 0mA给300mA维护地板；SVOOC CV只降不升；写后读回+缺节点fail-closed；lcffix未armed强制UFCS；12节点清理。v1.3.11：FAILSAFE 锁存恢复阈值 4200mV（不能再用 WARN_ZONE 4500，否则 CHG_DISABLE 后立即 recover）；v1.3.10：回滚 pseudo-plug 30% 改动，恢复 85% 阶梯重置；v1.3.9：错误改动（已回滚）；v1.3.8：runtime watchdog；v1.3.7：上述安全项；v1.3.6：高温 PPS 满充门限按 DTBO warm 4130mV 提前接管（入口 4100mV）；v1.3.5：5V 接管沿用 UFCS derate（53C->910mA），不再 45C 停充；v1.3.4：5V 默认 3000mA；v1.3.3：PPS 4.50V 满充退出后进入 5V 接管（WIRED_FCC/ICL 限流，vbat>=4560 或 temp>=45C 时 CHG_DISABLE），仅 type=8；v1.3.2：PPS 低 SOC 8.xV 门限（协议相关高压判据、伪插拔只看 Charging、PPS 不做 180s 时间 reset、BUS_DROP 对 PPS 用 5.5V、恢复 saved_target）；v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 未插电预置。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
+description=v1.4.0-timer 实验分支：默认 timer reset（mmi 0→2s→1，180s，SOC<80，仅 UFCS/SVOOC），旧 ladder 保留在 PSEUDO_MODE=ladder；一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍后置CHG_DISABLE锁存（不 release，vbat<4500/拔线恢复）；CV_ONLY 0mA给300mA维护地板；SVOOC CV只降不升；写后读回+缺节点fail-closed；lcffix未armed强制UFCS；12节点清理。v1.3.11：FAILSAFE 锁存恢复阈值 4200mV（不能再用 WARN_ZONE 4500，否则 CHG_DISABLE 后立即 recover）；v1.3.10：回滚 pseudo-plug 30% 改动，恢复 85% 阶梯重置；v1.3.9：错误改动（已回滚）；v1.3.8：runtime watchdog；v1.3.7：上述安全项；v1.3.6：高温 PPS 满充门限按 DTBO warm 4130mV 提前接管（入口 4100mV）；v1.3.5：5V 接管沿用 UFCS derate（53C->910mA），不再 45C 停充；v1.3.4：5V 默认 3000mA；v1.3.3：PPS 4.50V 满充退出后进入 5V 接管（WIRED_FCC/ICL 限流，vbat>=4560 或 temp>=45C 时 CHG_DISABLE），仅 type=8；v1.3.2：PPS 低 SOC 8.xV 门限（协议相关高压判据、伪插拔只看 Charging、PPS 不做 180s 时间 reset、BUS_DROP 对 PPS 用 5.5V、恢复 saved_target）；v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 未插电预置。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
 updateJson=

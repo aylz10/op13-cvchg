@@ -1,7 +1,16 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.3.11
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.4.0-timer（实验分支）
 
 > 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.4.0-timer 实验：timer reset 替换 pseudo-plug
+
+- 分支 exp/timer-reset-pseudo，不合并 main；
+- PSEUDO_MODE=timer 默认；每 180s、SOC<80、仅 UFCS/SVOOC，mmi 0→2s→1；
+- 不拆 UFCS/PPS/VOOC，不改 target，不做 status 伪装；
+- 最多 TIMER_RESET_MAX=8 次；写后读回；watchdog 恢复 mmi=1；
+- 旧 ladder 逻辑保留在 PSEUDO_MODE=ladder；
+- 仅 fake sysfs 验证，未真机安装。
 
 ## v1.3.11 调整：FAILSAFE 锁存恢复阈值
 
