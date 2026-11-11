@@ -215,7 +215,13 @@ void _start(void) {
     for (;;) {
         long n = sc(SYS_recvfrom, fd, (long)ubuf, (long)sizeof(ubuf), 0, 0, 0);
         if (n < 0) {
-            if (n == -EINTR || n == -EAGAIN || n == -ENOBUFS) continue;
+            if (n == -ENOBUFS) {
+                int v = read_online();
+                if (v < 0) { say("charger_wait: online unreadable after ENOBUFS\n"); die(4); }
+                if (v == CW_TARGET) die(0);
+                continue;
+            }
+            if (n == -EINTR || n == -EAGAIN) continue;
             if (++errs >= CW_MAX_ERRS) {
                 say("charger_wait: recvfrom() fatal error\n");
                 die(5);

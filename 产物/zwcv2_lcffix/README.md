@@ -1,7 +1,16 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.4.1-timer（实验分支）
+# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.4.2-timer（实验分支）
 
-> 一加13 PJZ110 / ColorOS 17 / 内核 6.6.118 / KernelSU
+> 一加13 PJZ110 / ColorOS 16 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+
+## v1.4.2-timer 审计加固与精简优化
+
+- **修复 `derate_ceiling` 在 `cap_current=0`（PPS 5V 接管）下返回 `0mA` 的缺陷**：PPS 满充退回 5V 时 `adapter_power` 常归零，现回退 `CAP_MAX` 作为插值上限，确保常温下 `PPS_5V` 维持 3000mA、高温下平滑降额至 910mA；
+- **修复 `PPS_5V` 分支 `CHG_DISABLE` 锁死与满充终止**：电压回落 `< SETPOINT` 时自动清零 `CHG_DISABLE`，并接入 `TERMINATE` 满充释放判定；
+- **消除 `TERMINATE` 内层循环穿透漏洞**：移除多余内层 `while true`，统一由外层循环 `done_full=1` 分支等待拔线；
+- **补齐 `mmi_charging_enable=1`（权限 `0644`）全链路恢复**：`service.sh:clear_forces`、`zwcv2.sh` 启动/退出、`post-fs-data.sh`、`uninstall.sh` 均恢复 `mmi_charging_enable=1` 并保持 `0644` 权限，防止控制器被单独 `SIGKILL` 时停充残留；
+- **修复 UFCS/PPS 在 `CV_ONLY` 下的 300mA 维护地板与整数截断死区**：与 SVOOC 对齐，并在 `FAILSAFE` 中仅单向压低电流；
+- **精简与零 fork 优化**：合并重复 `ENGAGE`/`RE-ENGAGE` 代码块、移除旧版残留死变量，PID 运算改用 POSIX 原生 `$(( ... ))` 整数算术（每拍减少 4 次子进程 fork），升级模块时自动保留已有 `zwcv1.conf`，`charger_wait` 在 `-ENOBUFS` 时复核 `online`。
 
 ## v1.4.1-timer 实验：timer-only pseudo
 

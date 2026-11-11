@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.4.1-timer — 一加13 PJZ110 多协议用户态恒压控制器（timer reset 实验分支）
+# zwcv2.sh v1.4.2-timer — 一加13 PJZ110 多协议用户态恒压控制器（timer reset 实验分支）
 #   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板保持。
 #   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
 #   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
@@ -33,6 +33,9 @@
 #            timer reset 是唯一 pseudo 机制；已移除旧 ladder/pseudo_plug/MAX_RESET。
 #            每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS/SVOOC，
 #            单节点 mmi_charging_enable 0 -> 2s -> 1；不拆协议、不改 target。
+#   v1.4.2-timer：修复 derate_ceiling 在 cap=0(PPS 5V) 返回 0mA、PPS_5V CHG_DISABLE
+#            解锁与满充终止、TERMINATE 内层循环穿透、UFCS/PPS CV_ONLY 300mA 地板、
+#            timer_reset 后刷新采样、mmi=1 恢复 0644 权限、PID 原生整数算术零 fork。
 # =============================================================================
 
 SETPOINT=4560
@@ -80,23 +83,19 @@ DRY_RUN=$DRY_RUN
 [ -n "$DRY_RUN" ] || DRY_RUN=0
 VOTABLE_DIV=$VOTABLE_DIV
 [ -n "$VOTABLE_DIV" ] || VOTABLE_DIV=1
+DEFAULT_VOTABLE_DIV=$VOTABLE_DIV
 
 CONF=$CONF
 [ -n "$CONF" ] || CONF=/data/local/tmp/zwcv1.conf
 VOT=$VOT
 [ -n "$VOT" ] || VOT=/proc/oplus-votable
-PSB=$PSB
-[ -n "$PSB" ] || PSB=/sys/class/power_supply/battery
-PSU=$PSU
-[ -n "$PSU" ] || PSU=/sys/class/power_supply/usb
+VOT_NODES="UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
 BATTDIR=$BATTDIR
 [ -n "$BATTDIR" ] || BATTDIR=/sys/devices/virtual/oplus_chg/battery
 ADP=$ADP
 [ -n "$ADP" ] || ADP=/sys/devices/virtual/oplus_chg/common/adapter_power
 CPA=$CPA
 [ -n "$CPA" ] || CPA=/sys/class/oplus_chg/common/cpa_power
-UIP=$UIP
-[ -n "$UIP" ] || UIP=/sys/devices/virtual/oplus_chg/common/ui_power
 HEADFILE=$BATTDIR/battery_log_head
 CONTENTFILE=$BATTDIR/battery_log_content
 LOG_DIR=$LOG_DIR
@@ -113,14 +112,13 @@ engaged=0
 pps_5v_mode=0
 active_proto=0
 term_hits=0
-cool_down_forced=0
 dropped_to_5v=0
 warn_tick=0
 saw_high_v=0
-saved_target=0
 done_full=0
 fetch_fail=0
 drop_count=0
+drop_limit_logged=0
 last_timer_reset_ms=0
 timer_reset_count=0
 cap_current=0
@@ -133,6 +131,7 @@ write_fail=0
 last_chgtype=0
 ufcs_last=$UFCS_ENABLE
 preset_override=0
+lcf_missing_logged=0
 
 now_ms() {
     local s
@@ -148,8 +147,10 @@ is_num() {
 }
 
 read_num_file() {
-    local v
-    v=$(cat "$1" 2>/dev/null)
+    local v=""
+    [ -r "$1" ] && read -r v < "$1" 2>/dev/null
+    v=${v#"${v%%[![:space:]]*}"}
+    v=${v%"${v##*[![:space:]]}"}
     case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
 }
 
@@ -175,8 +176,7 @@ $vals
 EOF
     g_adapter_power=$(read_num_file "$ADP")
     g_cpa_power=$(read_num_file "$CPA")
-    g_ui_power=$(read_num_file "$UIP")
-    case "$g_ibat_ma" in -*) g_ibat_ma=$(echo "$g_ibat_ma" | tr -d '-') ;; esac
+    g_ibat_ma=${g_ibat_ma#-}
     is_num "$g_vbat_mv" || return 1
     is_num "$g_ibat_ma" || return 1
     is_num "$g_soc" || return 1
@@ -197,15 +197,24 @@ vset() {
     chmod 0644 "$1" 2>/dev/null
     echo "$2" >"$1" 2>/dev/null || { chmod 0444 "$1" 2>/dev/null; return 1; }
     chmod 0444 "$1" 2>/dev/null
-    local rv
-    rv=$(cat "$1" 2>/dev/null | tr -d ' \r\n')
+    local rv=""
+    read -r rv < "$1" 2>/dev/null
+    rv=${rv#"${rv%%[![:space:]]*}"}
+    rv=${rv%"${rv##*[![:space:]]}"}
     [ "$rv" = "$2" ] || return 1
     return 0
 }
 
+mmi_restore() {
+    vset "$BATTDIR/mmi_charging_enable" 1
+    local rc=$?
+    chmod 0644 "$BATTDIR/mmi_charging_enable" 2>/dev/null
+    return $rc
+}
+
 check_nodes() {
     local v miss=0
-    for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
+    for v in $VOT_NODES; do
         [ -e "$VOT/$v/force_active" ] || { log "NODE_MISSING $v/force_active"; miss=1; }
         [ -e "$VOT/$v/force_val" ] || { log "NODE_MISSING $v/force_val"; miss=1; }
     done
@@ -293,12 +302,11 @@ apply_forces() {
 
 release_all() {
     log "RELEASE_ALL forces"
-    for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
+    for v in $VOT_NODES; do
         vset $VOT/$v/force_active 0
         vset $VOT/$v/force_val 0
     done
     engaged=0
-    cool_down_forced=0
     cv_only=0
     failsafe_hits=0
     failsafe_latched=0
@@ -307,6 +315,7 @@ release_all() {
     last_chgtype=0
     pps_5v_mode=0
     active_proto=0
+    drop_limit_logged=0
 }
 
 write_current() {
@@ -364,14 +373,15 @@ write_5v_current() {
 }
 
 derate_ceiling() {
-    local t=$1 istar=$DERATE_I_STAR
-    if [ "$istar" -gt "$cap_current" ]; then
-        istar=$cap_current
-    fi
+    local t=$1 cap=${2:-$cap_current} istar=$DERATE_I_STAR
+    [ "$cap" -le 0 ] && cap=$CAP_MAX
+    [ "$cap" -lt "$DERATE_FLOOR_MA" ] && { echo "$cap"; return; }
+    [ "$istar" -gt "$cap" ] && istar=$cap
+    [ "$istar" -lt "$DERATE_FLOOR_MA" ] && istar=$DERATE_FLOOR_MA
     if [ "$t" -le "$TEMP_DERATE_TLO" ]; then
-        echo "$cap_current"
+        echo "$cap"
     elif [ "$t" -le "$TEMP_DERATE_TMID" ]; then
-        echo $(( cap_current + (istar - cap_current) * (t - TEMP_DERATE_TLO) / (TEMP_DERATE_TMID - TEMP_DERATE_TLO) ))
+        echo $(( cap + (istar - cap) * (t - TEMP_DERATE_TLO) / (TEMP_DERATE_TMID - TEMP_DERATE_TLO) ))
     elif [ "$t" -le "$TEMP_DERATE_THI" ]; then
         echo $(( istar + (DERATE_FLOOR_MA - istar) * (t - TEMP_DERATE_TMID) / (TEMP_DERATE_THI - TEMP_DERATE_TMID) ))
     else
@@ -423,38 +433,15 @@ set_cv_only() {
 set_initial_target() {
     local ceiling
     ceiling=$(derate_ceiling "$g_temp")
-    if [ "$g_chgtype" = "14" ]; then
+    if [ "$g_chgtype" = "14" ] && [ "$cv_only" = "0" ]; then
         target_current=$ceiling
-        if [ "$target_current" -gt "$cap_current" ]; then
-            target_current=$cap_current
-        fi
-        if [ "$cv_only" = "1" ]; then
-            target_current=$g_ibat_ma
-            if [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
-                target_current=300
-            fi
-            if [ "$target_current" -gt "$cap_current" ]; then
-                target_current=$cap_current
-            fi
-            if [ "$target_current" -gt "$ceiling" ]; then
-                target_current=$ceiling
-            fi
-        fi
     else
         target_current=$g_ibat_ma
-        if [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ]; then
-            target_current=1200
-        fi
-        if [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
-            target_current=300
-        fi
-        if [ "$target_current" -gt "$cap_current" ]; then
-            target_current=$cap_current
-        fi
-        if [ "$target_current" -gt "$ceiling" ]; then
-            target_current=$ceiling
-        fi
+        [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ] && target_current=1200
+        [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ] && target_current=300
     fi
+    [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+    [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
     [ "$target_current" -lt 0 ] && target_current=0
 }
 
@@ -464,31 +451,19 @@ timer_reset() {
     if ! vset $BATTDIR/mmi_charging_enable 0; then
         log "TIMER_RESET write0 failed"
         last_timer_reset_ms=$(now_ms)
-        vset $BATTDIR/mmi_charging_enable 1
-        return 1
-    fi
-    rb=$(cat $BATTDIR/mmi_charging_enable 2>/dev/null)
-    if [ "$rb" != "0" ]; then
-        log "TIMER_RESET readback0=$rb"
-        last_timer_reset_ms=$(now_ms)
-        vset $BATTDIR/mmi_charging_enable 1
+        mmi_restore
         return 1
     fi
     pulse_s=$((TIMER_RESET_PULSE_MS / 1000))
     [ "$pulse_s" -lt 1 ] && pulse_s=2
     sleep $pulse_s
-    if ! vset $BATTDIR/mmi_charging_enable 1; then
-        log "TIMER_RESET write1 failed"
-        last_timer_reset_ms=$(now_ms)
-        vset $BATTDIR/mmi_charging_enable 1
-        return 1
-    fi
-    rb=$(cat $BATTDIR/mmi_charging_enable 2>/dev/null)
-    if [ "$rb" != "1" ]; then
-        log "TIMER_RESET readback1=$rb"
-        last_timer_reset_ms=$(now_ms)
-        vset $BATTDIR/mmi_charging_enable 1
-        return 1
+    if ! mmi_restore; then
+        log "TIMER_RESET write1 failed -> retry"
+        if ! mmi_restore; then
+            log "TIMER_RESET write1 retry failed -> write_fail"
+            write_fail=1
+            return 1
+        fi
     fi
     timer_reset_count=$((timer_reset_count + 1))
     last_timer_reset_ms=$(now_ms)
@@ -503,85 +478,163 @@ cleanup() {
     cleanup_done=1
     log "CLEANUP"
     release_all
-    vset $BATTDIR/mmi_charging_enable 1
+    mmi_restore
 }
 trap 'cleanup; exit 0' INT TERM HUP
 trap cleanup EXIT
 
+apply_temp_preset() {
+    case "$TEMP_PRESET" in
+        comfort)
+            TEMP_DERATE_TLO=380
+            TEMP_DERATE_TMID=400
+            TEMP_DERATE_THI=480
+            DERATE_I_STAR=4109
+            DERATE_FLOOR_MA=910
+            ;;
+        aggressive)
+            TEMP_DERATE_TLO=420
+            TEMP_DERATE_TMID=480
+            TEMP_DERATE_THI=550
+            DERATE_I_STAR=5453
+            DERATE_FLOOR_MA=910
+            ;;
+        balanced|*)
+            TEMP_DERATE_TLO=410
+            TEMP_DERATE_TMID=450
+            TEMP_DERATE_THI=520
+            DERATE_I_STAR=4877
+            DERATE_FLOOR_MA=910
+            ;;
+    esac
+}
+
 load_conf() {
-    [ -f "$CONF" ] || return 0
+    SETPOINT=4560
+    VOLT_MAX=4565
+    WARN_ZONE=4500
+    FAILSAFE_RECOVER_MV=4200
+    STOP_ZONE=4530
+    HARD_RED=4570
+    FAILSAFE=4575
+    FAILSAFE_HOLD_TICKS=3
+    TEMP_PRESET=balanced
+    MAX_REENGAGE=3
+    TIMER_RESET_VBAT_MARGIN=50
+    TIMER_RESET_ENABLE=1
+    TIMER_RESET_INTERVAL=180
+    TIMER_RESET_SOC=80
+    TIMER_RESET_MAX=8
+    TIMER_RESET_PULSE_MS=2000
+    KP=2
+    KI=1
+    KD=6
+    TERM_CURR=1100
+    TERM_SOC=100
+    TERM_COUNT=3
+    FV_TARGET=4500
+    GAUGE_RATE=1000
+    SOC_CV_ONLY=85
+    VBAT_CV_ONLY=4560
+    PPS_FULL_VBAT=4460
+    PPS_5V_MA=3000
+    UFCS_ENABLE=1
+    CAP_MAX=9100
+    VOTABLE_DIV=$DEFAULT_VOTABLE_DIV
     preset_override=0
-    local k v
-    while IFS='=' read -r k v; do
-        case "$k" in
-            TEMP_PRESET)
-                case "$v" in
-                    comfort|balanced|aggressive|custom) TEMP_PRESET=$v ;;
-                    *) log "CONF_IGNORE $k=$v" ;;
-                esac
-                ;;
-            UFCS_ENABLE|TIMER_RESET_ENABLE)
-                case "$v" in
-                    0|1)
-                        case "$k" in
-                            UFCS_ENABLE) UFCS_ENABLE=$v ;;
-                            TIMER_RESET_ENABLE) TIMER_RESET_ENABLE=$v ;;
-                        esac
-                        ;;
-                    *) log "CONF_IGNORE $k=$v" ;;
-                esac
-                ;;
-            SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|TIMER_RESET_VBAT_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX|FAILSAFE_RECOVER_MV|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS)
-                case "$v" in
-                    ''|*[!0-9]*) log "CONF_IGNORE $k=$v" ;;
-                    *)
-                        case "$k" in
-                            SETPOINT) SETPOINT=$v ;;
-                            VOLT_MAX) VOLT_MAX=$v ;;
-                            WARN_ZONE) WARN_ZONE=$v ;;
-                            FAILSAFE_RECOVER_MV) FAILSAFE_RECOVER_MV=$v ;;
-                            STOP_ZONE) STOP_ZONE=$v ;;
-                            HARD_RED) HARD_RED=$v ;;
-                            FAILSAFE) FAILSAFE=$v ;;
-                            FAILSAFE_HOLD_TICKS) FAILSAFE_HOLD_TICKS=$v ;;
-                            TEMP_DERATE_TLO) TEMP_DERATE_TLO=$v; preset_override=1 ;;
-                            TEMP_DERATE_TMID) TEMP_DERATE_TMID=$v; preset_override=1 ;;
-                            TEMP_DERATE_THI) TEMP_DERATE_THI=$v; preset_override=1 ;;
-                            DERATE_I_STAR) DERATE_I_STAR=$v; preset_override=1 ;;
-                            DERATE_FLOOR_MA) DERATE_FLOOR_MA=$v; preset_override=1 ;;
-                            MAX_REENGAGE) MAX_REENGAGE=$v ;;
-                            TIMER_RESET_VBAT_MARGIN) TIMER_RESET_VBAT_MARGIN=$v ;;
-                            TIMER_RESET_INTERVAL) TIMER_RESET_INTERVAL=$v ;;
-                            TIMER_RESET_SOC) TIMER_RESET_SOC=$v ;;
-                            TIMER_RESET_MAX) TIMER_RESET_MAX=$v ;;
-                            TIMER_RESET_PULSE_MS) TIMER_RESET_PULSE_MS=$v ;;
-                            KP) KP=$v ;;
-                            KI) KI=$v ;;
-                            KD) KD=$v ;;
-                            TERM_CURR) TERM_CURR=$v ;;
-                            TERM_SOC) TERM_SOC=$v ;;
-                            TERM_COUNT) TERM_COUNT=$v ;;
-                            FV_TARGET) FV_TARGET=$v ;;
-                            GAUGE_RATE) GAUGE_RATE=$v ;;
-                            VOTABLE_DIV) VOTABLE_DIV=$v ;;
-                            SOC_CV_ONLY) SOC_CV_ONLY=$v ;;
-                            VBAT_CV_ONLY) VBAT_CV_ONLY=$v ;;
-                            PPS_FULL_VBAT) PPS_FULL_VBAT=$v ;;
-                            PPS_5V_MA) PPS_5V_MA=$v ;;
-                            CAP_MAX) CAP_MAX=$v ;;
-                        esac
-                        ;;
-                esac
-                ;;
-            *) : ;;
-        esac
-    done < "$CONF"
-    if [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4600 ]; then SETPOINT=4560; fi
-    if [ "$VOLT_MAX" -lt 4400 ] || [ "$VOLT_MAX" -gt 4600 ]; then VOLT_MAX=4565; fi
+    local k v ov_tlo="" ov_tmid="" ov_thi="" ov_istar="" ov_floor=""
+    if [ -f "$CONF" ]; then
+        while IFS='=' read -r k v || [ -n "$k" ]; do
+            k=${k%%#*}
+            k=${k#"${k%%[![:space:]]*}"}
+            k=${k%"${k##*[![:space:]]}"}
+            [ -n "$k" ] || continue
+            v=${v%%#*}
+            v=${v#"${v%%[![:space:]]*}"}
+            v=${v%"${v##*[![:space:]]}"}
+            case "$k" in
+                TEMP_PRESET)
+                    case "$v" in
+                        comfort|balanced|aggressive|custom) TEMP_PRESET=$v ;;
+                        *) log "CONF_IGNORE $k=$v" ;;
+                    esac
+                    ;;
+                UFCS_ENABLE|TIMER_RESET_ENABLE)
+                    case "$v" in
+                        0|1)
+                            case "$k" in
+                                UFCS_ENABLE) UFCS_ENABLE=$v ;;
+                                TIMER_RESET_ENABLE) TIMER_RESET_ENABLE=$v ;;
+                            esac
+                            ;;
+                        *) log "CONF_IGNORE $k=$v" ;;
+                    esac
+                    ;;
+                SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|MAX_REENGAGE|TIMER_RESET_VBAT_MARGIN|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|FV_TARGET|GAUGE_RATE|VOTABLE_DIV|SOC_CV_ONLY|VBAT_CV_ONLY|PPS_FULL_VBAT|PPS_5V_MA|CAP_MAX|FAILSAFE_RECOVER_MV|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS)
+                    case "$v" in
+                        ''|*[!0-9]*) log "CONF_IGNORE $k=$v" ;;
+                        *)
+                            case "$k" in
+                                SETPOINT) SETPOINT=$v ;;
+                                VOLT_MAX) VOLT_MAX=$v ;;
+                                WARN_ZONE) WARN_ZONE=$v ;;
+                                FAILSAFE_RECOVER_MV) FAILSAFE_RECOVER_MV=$v ;;
+                                STOP_ZONE) STOP_ZONE=$v ;;
+                                HARD_RED) HARD_RED=$v ;;
+                                FAILSAFE) FAILSAFE=$v ;;
+                                FAILSAFE_HOLD_TICKS) FAILSAFE_HOLD_TICKS=$v ;;
+                                TEMP_DERATE_TLO) ov_tlo=$v; preset_override=1 ;;
+                                TEMP_DERATE_TMID) ov_tmid=$v; preset_override=1 ;;
+                                TEMP_DERATE_THI) ov_thi=$v; preset_override=1 ;;
+                                DERATE_I_STAR) ov_istar=$v; preset_override=1 ;;
+                                DERATE_FLOOR_MA) ov_floor=$v; preset_override=1 ;;
+                                MAX_REENGAGE) MAX_REENGAGE=$v ;;
+                                TIMER_RESET_VBAT_MARGIN) TIMER_RESET_VBAT_MARGIN=$v ;;
+                                TIMER_RESET_INTERVAL) TIMER_RESET_INTERVAL=$v ;;
+                                TIMER_RESET_SOC) TIMER_RESET_SOC=$v ;;
+                                TIMER_RESET_MAX) TIMER_RESET_MAX=$v ;;
+                                TIMER_RESET_PULSE_MS) TIMER_RESET_PULSE_MS=$v ;;
+                                KP) KP=$v ;;
+                                KI) KI=$v ;;
+                                KD) KD=$v ;;
+                                TERM_CURR) TERM_CURR=$v ;;
+                                TERM_SOC) TERM_SOC=$v ;;
+                                TERM_COUNT) TERM_COUNT=$v ;;
+                                FV_TARGET) FV_TARGET=$v ;;
+                                GAUGE_RATE) GAUGE_RATE=$v ;;
+                                VOTABLE_DIV) VOTABLE_DIV=$v ;;
+                                SOC_CV_ONLY) SOC_CV_ONLY=$v ;;
+                                VBAT_CV_ONLY) VBAT_CV_ONLY=$v ;;
+                                PPS_FULL_VBAT) PPS_FULL_VBAT=$v ;;
+                                PPS_5V_MA) PPS_5V_MA=$v ;;
+                                CAP_MAX) CAP_MAX=$v ;;
+                            esac
+                            ;;
+                    esac
+                    ;;
+                *) : ;;
+            esac
+        done < "$CONF"
+    fi
+    apply_temp_preset
+    [ -n "$ov_tlo" ] && TEMP_DERATE_TLO=$ov_tlo
+    [ -n "$ov_tmid" ] && TEMP_DERATE_TMID=$ov_tmid
+    [ -n "$ov_thi" ] && TEMP_DERATE_THI=$ov_thi
+    [ -n "$ov_istar" ] && DERATE_I_STAR=$ov_istar
+    [ -n "$ov_floor" ] && DERATE_FLOOR_MA=$ov_floor
+    if [ "$TEMP_DERATE_TLO" -ge "$TEMP_DERATE_TMID" ] || [ "$TEMP_DERATE_TMID" -ge "$TEMP_DERATE_THI" ]; then
+        TEMP_PRESET=balanced
+        preset_override=0
+        apply_temp_preset
+    fi
+    if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then DERATE_FLOOR_MA=910; fi
+    if [ "$DERATE_I_STAR" -lt "$DERATE_FLOOR_MA" ]; then DERATE_I_STAR=$DERATE_FLOOR_MA; fi
+    if [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4585 ]; then SETPOINT=4560; fi
+    if [ "$VOLT_MAX" -lt "$SETPOINT" ] || [ "$VOLT_MAX" -gt 4600 ]; then VOLT_MAX=$((SETPOINT + 5)); fi
     if [ "$STOP_ZONE" -lt 4300 ] || [ "$STOP_ZONE" -ge "$SETPOINT" ]; then STOP_ZONE=$((SETPOINT - 30)); fi
     if [ "$WARN_ZONE" -lt 4300 ] || [ "$WARN_ZONE" -ge "$STOP_ZONE" ]; then WARN_ZONE=$((STOP_ZONE - 30)); fi
     if [ "$FAILSAFE_RECOVER_MV" -lt 3800 ] || [ "$FAILSAFE_RECOVER_MV" -gt "$WARN_ZONE" ]; then FAILSAFE_RECOVER_MV=4200; fi
-    if [ "$HARD_RED" -le "$SETPOINT" ] || [ "$HARD_RED" -gt 4600 ]; then HARD_RED=$((SETPOINT + 10)); fi
+    if [ "$HARD_RED" -le "$SETPOINT" ] || [ "$HARD_RED" -gt 4595 ]; then HARD_RED=$((SETPOINT + 10)); fi
     if [ "$FAILSAFE" -le "$HARD_RED" ] || [ "$FAILSAFE" -gt 4600 ]; then FAILSAFE=$((HARD_RED + 5)); fi
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
     if [ "$VOTABLE_DIV" -lt 1 ] || [ "$VOTABLE_DIV" -gt 10 ]; then VOTABLE_DIV=1; fi
@@ -591,9 +644,16 @@ load_conf() {
     if [ "$PPS_5V_MA" -lt 300 ] || [ "$PPS_5V_MA" -gt 3000 ]; then PPS_5V_MA=3000; fi
     if [ "$UFCS_ENABLE" = "0" ]; then
         if ! grep -q '^lcffix ' /proc/modules 2>/dev/null || [ "$(cat /sys/module/lcffix/parameters/lcf_enable 2>/dev/null)" != "Y" ]; then
-            log "LCFFIX_MISSING fail-closed -> UFCS_ENABLE=1"
+            if [ "$lcf_missing_logged" = "0" ]; then
+                log "LCFFIX_MISSING fail-closed -> UFCS_ENABLE=1"
+                lcf_missing_logged=1
+            fi
             UFCS_ENABLE=1
+        else
+            lcf_missing_logged=0
         fi
+    else
+        lcf_missing_logged=0
     fi
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 9100 ]; then CAP_MAX=9100; fi
     if [ "$MAX_REENGAGE" -gt 10 ]; then MAX_REENGAGE=3; fi
@@ -606,60 +666,23 @@ load_conf() {
     if [ "$TERM_COUNT" -lt 1 ] || [ "$TERM_COUNT" -gt 10 ]; then TERM_COUNT=3; fi
     if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=4500; fi
     if [ "$GAUGE_RATE" -lt 100 ] || [ "$GAUGE_RATE" -gt 1000 ]; then GAUGE_RATE=1000; fi
-    if [ "$TEMP_DERATE_TLO" -ge "$TEMP_DERATE_TMID" ] || [ "$TEMP_DERATE_TMID" -ge "$TEMP_DERATE_THI" ]; then
-        TEMP_PRESET=balanced
-        preset_override=0
-    fi
-    if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then DERATE_FLOOR_MA=910; fi
-    if [ "$DERATE_I_STAR" -lt "$DERATE_FLOOR_MA" ]; then DERATE_I_STAR=$DERATE_FLOOR_MA; fi
-    apply_temp_preset
-}
-
-apply_temp_preset() {
-    if [ "$TEMP_PRESET" = "custom" ]; then
-        return 0
-    fi
-    if [ "$preset_override" = "1" ]; then
-        return 0
-    fi
-    case "$TEMP_PRESET" in
-        comfort)
-            TEMP_DERATE_TLO=380
-            TEMP_DERATE_TMID=400
-            TEMP_DERATE_THI=480
-            DERATE_I_STAR=4109
-            DERATE_FLOOR_MA=910
-            ;;
-        balanced)
-            TEMP_DERATE_TLO=410
-            TEMP_DERATE_TMID=450
-            TEMP_DERATE_THI=520
-            DERATE_I_STAR=4877
-            DERATE_FLOOR_MA=910
-            ;;
-        aggressive)
-            TEMP_DERATE_TLO=420
-            TEMP_DERATE_TMID=480
-            TEMP_DERATE_THI=550
-            DERATE_I_STAR=5453
-            DERATE_FLOOR_MA=910
-            ;;
-    esac
 }
 
 load_conf
+ufcs_last=$UFCS_ENABLE
 
 if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
 
-log "zwcv2 v1.4.1-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
+log "zwcv2 v1.4.2-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
 log "STARTUP_CLEANUP stale forces"
 release_all
+mmi_restore
 apply_ufcs_switch
 log "UFCS_ENABLE=$UFCS_ENABLE (replug required after change)"
 
@@ -691,11 +714,16 @@ while true; do
     fi
 
     if [ "$g_online" != "1" ]; then
-        if [ "$engaged" = "1" ]; then
+        if [ "$engaged" = "1" ] || [ "$pps_5v_mode" = "1" ]; then
             release_all
         fi
         log "unplugged, exit"
         exit 0
+    fi
+
+    if [ "$done_full" = "1" ]; then
+        sleep 5
+        continue
     fi
 
     if [ "$last_chgtype" = "0" ]; then
@@ -721,6 +749,12 @@ while true; do
         esac
         log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
         last_chgtype=$g_chgtype
+        if [ "$engaged" = "1" ]; then
+            active_proto=$g_chgtype
+            case "$g_chgtype" in
+                8|14|15) write_current "$target_current" || continue ;;
+            esac
+        fi
     fi
 
     if [ "$failsafe_latched" = "1" ]; then
@@ -730,6 +764,7 @@ while true; do
             failsafe_latched=0
             failsafe_hits=0
             freeze_raise=0
+            pid_last_ms=$(now_ms)
             log "FAILSAFE recover vbat=$g_vbat_mv"
         else
             vset $VOT/CHG_DISABLE/force_val 1
@@ -745,20 +780,36 @@ while true; do
         if [ "$g_vbus_mv" -gt 6000 ]; then
             log "PPS_5V vbus=$g_vbus_mv renegotiated -> normal"
             release_all
+            apply_ufcs_switch
             sleep 1
             continue
         fi
-        if [ "$g_vbat_mv" -ge 4560 ]; then
+        if [ "$g_soc" -ge "$TERM_SOC" ] && [ "$g_ibat_ma" -le "$TERM_CURR" ]; then
+            term_hits=$((term_hits + 1))
+            if [ "$term_hits" -ge "$TERM_COUNT" ]; then
+                log "PPS_5V TERMINATE soc=$g_soc ibat=$g_ibat_ma -> release all"
+                done_full=1
+                release_all
+                apply_ufcs_switch
+                continue
+            fi
+        else
+            term_hits=0
+        fi
+        if [ "$g_vbat_mv" -ge "$SETPOINT" ]; then
+            v5_target=0
             vset $VOT/CHG_DISABLE/force_val 1
             vset $VOT/CHG_DISABLE/force_active 1
             log "PPS_5V full vbat=$g_vbat_mv -> CHG_DISABLE"
         else
+            vset $VOT/CHG_DISABLE/force_active 0
+            vset $VOT/CHG_DISABLE/force_val 0
             v5_target=$PPS_5V_MA
             v5_ceiling=$(derate_ceiling "$g_temp")
             [ "$v5_target" -gt "$v5_ceiling" ] && v5_target=$v5_ceiling
-            write_5v_current "$v5_target"
+            write_5v_current "$v5_target" || continue
         fi
-        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$PPS_5V_MA,PPS_5V"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$v5_target,PPS_5V"
         sleep 1
         continue
     fi
@@ -773,10 +824,11 @@ while true; do
         v5_ceiling=$(derate_ceiling "$g_temp")
         [ "$v5_target" -gt "$v5_ceiling" ] && v5_target=$v5_ceiling
         pps_5v_mode=1
+        term_hits=0
         log "PPS_5V_TAKEOVER soc=$g_soc vbat=$g_vbat_mv vbus=$g_vbus_mv ibat=$g_ibat_ma target=$v5_target full=$pps_full_eff"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$v5_target,PPS_5V_ENTER"
         apply_forces
-        write_5v_current "$v5_target"
+        write_5v_current "$v5_target" || continue
         sleep 1
         continue
     fi
@@ -787,6 +839,7 @@ while true; do
             if [ "$engaged" = "1" ]; then
                 log "unsupported protocol type=$g_chgtype -> release"
                 release_all
+                apply_ufcs_switch
             fi
             sleep 5
             continue
@@ -797,42 +850,22 @@ while true; do
         if [ "$engaged" = "1" ]; then
             log "cap invalid -> release"
             release_all
+            apply_ufcs_switch
         fi
         sleep 1
         continue
     fi
 
-    if [ "$engaged" = "0" ] && [ "$dropped_to_5v" = "1" ] && v_high_ok && [ "$drop_count" -lt "$MAX_REENGAGE" ]; then
-        log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv"
-        apply_forces
-        set_cv_only
-        set_initial_target
-        pid_integral=0
-        pid_last_error=0
-        pid_last_ms=$(now_ms)
-        write_current "$target_current"
-        engaged=1
-        active_proto=$g_chgtype
-        cool_down_forced=1
-        dropped_to_5v=0
-        freeze_raise=0
-        failsafe_hits=0
-        last_timer_reset_ms=$(now_ms)
-        timer_reset_count=0
-        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
-    fi
-
     if [ "$engaged" = "0" ]; then
-        if [ "$done_full" = "1" ]; then
-            sleep 5
-            continue
-        fi
         if ! v_high_ok; then
             sleep 2
             continue
         fi
         if [ "$drop_count" -ge "$MAX_REENGAGE" ]; then
-            log "drop limit reached $drop_count >= $MAX_REENGAGE, no engage"
+            if [ "$drop_limit_logged" = "0" ]; then
+                log "drop limit reached $drop_count >= $MAX_REENGAGE, no engage"
+                drop_limit_logged=1
+            fi
             sleep 5
             continue
         fi
@@ -842,18 +875,22 @@ while true; do
         pid_integral=0
         pid_last_error=0
         pid_last_ms=$(now_ms)
-        write_current "$target_current"
+        write_current "$target_current" || continue
         engaged=1
         active_proto=$g_chgtype
-        cool_down_forced=1
         term_hits=0
-        dropped_to_5v=0
         saw_high_v=0
         freeze_raise=0
         failsafe_hits=0
         last_timer_reset_ms=$(now_ms)
-        timer_reset_count=0
-        log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current cv=$cv_only target=$target_current"
+        if [ "$dropped_to_5v" = "1" ]; then
+            dropped_to_5v=0
+            log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv target=$target_current"
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
+        else
+            timer_reset_count=0
+            log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current cv=$cv_only target=$target_current"
+        fi
     fi
 
     set_cv_only
@@ -874,6 +911,8 @@ while true; do
     if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] && [ "$g_vbat_mv" -lt $((SETPOINT - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" != "8" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ]; then
         if [ $(( $(now_ms) - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
             timer_reset
+            pid_last_ms=$(now_ms)
+            continue
         fi
     fi
 
@@ -881,11 +920,9 @@ while true; do
 
     if [ "$g_vbat_mv" -ge "$FAILSAFE" ]; then
         failsafe_hits=$((failsafe_hits + 1))
-        target_current=$DERATE_FLOOR_MA
-        if [ "$target_current" -gt "$cap_current" ]; then
-            target_current=$cap_current
-        fi
-        write_current "$target_current"
+        [ "$target_current" -gt "$DERATE_FLOOR_MA" ] && target_current=$DERATE_FLOOR_MA
+        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        write_current "$target_current" || continue
         pid_integral=0
         freeze_raise=1
         log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
@@ -902,9 +939,16 @@ while true; do
         failsafe_hits=0
     fi
 
+    ceiling=$(derate_ceiling "$g_temp")
+
     if [ "$g_vbat_mv" -ge "$HARD_RED" ]; then
-        target_current=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
-        write_current "$target_current"
+        next_curr=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
+        [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
+        target_current=$next_curr
+        [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
+        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        [ "$target_current" -lt 0 ] && target_current=0
+        write_current "$target_current" || continue
         pid_integral=0
         freeze_raise=1
         log "HARD_RED vbat=$g_vbat_mv -> target=$target_current (raise frozen)"
@@ -930,6 +974,7 @@ while true; do
         log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc -> RELEASE_ALL"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,BUS_DROP"
         release_all
+        apply_ufcs_switch
         sleep 2
         continue
     fi
@@ -940,27 +985,17 @@ while true; do
             log "TERMINATE soc=$g_soc ibat=$g_ibat_ma -> release all"
             done_full=1
             release_all
-            while true; do
-                sleep 5
-                fetch || break
-                [ "$g_online" != "1" ] && { log "unplugged, exit"; exit 0; }
-            done
+            apply_ufcs_switch
+            continue
         fi
     else
         term_hits=0
     fi
 
-    ceiling=$(derate_ceiling "$g_temp")
     if [ "$target_current" -gt "$ceiling" ]; then
         target_current=$ceiling
-        write_current "$target_current"
+        write_current "$target_current" || continue
         log "TEMP_DERATE t=$g_temp -> ceiling=$ceiling mA target=$target_current"
-    fi
-
-    if [ "$engaged" = "1" ] && [ "$cool_down_forced" = "0" ]; then
-        cool_down_forced=1
-        vset $VOT/COOL_DOWN/force_val 0
-        vset $VOT/COOL_DOWN/force_active 1
     fi
 
     now=$(now_ms)
@@ -974,10 +1009,13 @@ while true; do
         step_pct=$(( 1 + exceed / 3 ))
         [ "$step_pct" -lt 1 ] && step_pct=1
         [ "$step_pct" -gt 8 ] && step_pct=8
-        target_current=$(( target_current * (100 - step_pct) / 100 ))
+        next_curr=$(( target_current * (100 - step_pct) / 100 ))
+        [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
+        target_current=$next_curr
+        [ "$target_current" -lt 0 ] && target_current=0
         pid_integral=0
         freeze_raise=1
-        write_current "$target_current"
+        write_current "$target_current" || continue
         log "EMERG vbat=$g_vbat_mv exceed=$exceed mV step=$step_pct percent -> $target_current"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,EMERG"
         sleep 0.5
@@ -1006,17 +1044,20 @@ while true; do
                 target_current=$cap_current
             fi
         fi
-        write_current "$target_current"
+        write_current "$target_current" || continue
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,SVOOC_DIRECT"
     else
         if [ "$error" -gt 0 ] && [ "$freeze_raise" = "0" ]; then
-            pid_integral=$(awk -v i="$pid_integral" -v e="$error" -v dt="$dt_ms" 'BEGIN{printf "%d", i + e*dt/1000}')
-            [ "$pid_integral" -gt $INTEGRAL_CLAMP ] && pid_integral=$INTEGRAL_CLAMP
-            [ "$pid_integral" -lt -$INTEGRAL_CLAMP ] && pid_integral=-$INTEGRAL_CLAMP
+            pid_integral=$(( pid_integral + error * dt_ms / 1000 ))
+            [ "$pid_integral" -gt "$INTEGRAL_CLAMP" ] && pid_integral=$INTEGRAL_CLAMP
+            [ "$pid_integral" -lt "-$INTEGRAL_CLAMP" ] && pid_integral=-$INTEGRAL_CLAMP
         fi
-        deriv=$(awk -v e="$error" -v l="$pid_last_error" -v dt="$dt_ms" 'BEGIN{printf "%d", (e-l)*10000/dt}')
+        deriv=$(( (error - pid_last_error) * 10000 / dt_ms ))
         pid_last_error=$error
-        adjust=$(awk -v kp="$KP" -v ki="$KI" -v kd="$KD" -v e="$error" -v i="$pid_integral" -v d="$deriv" 'BEGIN{p = kp*e + ki*i + kd*d; if (p > 1) p = 1; if (p < -1) p = -1; printf "%d", p}')
+        p=$(( KP * error + KI * pid_integral + KD * deriv ))
+        adjust=0
+        [ "$p" -gt 0 ] && adjust=1
+        [ "$p" -lt 0 ] && adjust=-1
         [ "$g_vbat_mv" -gt "$SETPOINT" ] && [ "$adjust" -gt 0 ] && adjust=0
         [ "$g_vbat_mv" -lt "$SETPOINT" ] && [ "$adjust" -lt 0 ] && adjust=0
         if [ "$adjust" -gt 0 ]; then
@@ -1028,10 +1069,20 @@ while true; do
             [ "$freeze_raise" = "1" ] && adjust=0
             [ "$cv_only" = "1" ] && adjust=0
         fi
-        if [ "$adjust" != "0" ]; then
-            target_current=$(( target_current * (100 + adjust) / 100 ))
+        if [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ] && [ "$adjust" = "0" ]; then
+            target_current=300
+            [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
+            [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+            write_current "$target_current" || continue
+        elif [ "$adjust" != "0" ]; then
+            next_curr=$(( target_current * (100 + adjust) / 100 ))
+            [ "$adjust" -gt 0 ] && [ "$next_curr" -le "$target_current" ] && next_curr=$((target_current + 1))
+            [ "$adjust" -lt 0 ] && [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
+            target_current=$next_curr
             if [ "$cv_only" = "0" ] && [ "$target_current" -lt 500 ]; then
                 target_current=500
+            elif [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$SETPOINT" ]; then
+                target_current=300
             fi
             if [ "$target_current" -gt "$ceiling" ]; then
                 target_current=$ceiling
@@ -1040,7 +1091,7 @@ while true; do
                 target_current=$cap_current
             fi
             [ "$target_current" -lt 0 ] && target_current=0
-            write_current "$target_current"
+            write_current "$target_current" || continue
         fi
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,adj=$adjust err=$error int=$pid_integral"
     fi

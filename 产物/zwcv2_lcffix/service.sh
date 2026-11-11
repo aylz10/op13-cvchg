@@ -1,13 +1,15 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务 v1.4.1-timer（实验分支；timer-only；UFCS/PPS/SVOOC + PPS 5V + watchdog）
+# zwcv2 + lcffix 开机自启服务 v1.4.2-timer（实验分支；timer-only；UFCS/PPS/SVOOC + PPS 5V + watchdog）
 # v1.3.1：UFCS_ENABLE=0 的 UFCS_DISABLE 必须在“未插电”时预置，否则插上后已经握手 UFCS，
 #         再置 disable 只会掉 5V，充电器不会重新选 SVOOC/PPS。
 # v1.3：启动前/子进程退出后清全部 12 个 force（3 CURR + 2 SVOOC 附加 + 4 DISABLE + 3 公共）。
-# v1.3.2：仅控制器 zwcv2.sh 变更（PPS 8.xV 门限/伪插拔恢复/PPS reset），service 逻辑不变。
+# v1.4.2-timer：clear_forces 同步恢复 mmi_charging_enable=1 (0644)，防止控制器被单独 SIGKILL 时停充残留。
 MODDIR=$(dirname "$0")
 LOGDIR=$MODDIR/logs
 KEEP_CSV=10
 KEEP_LOG=2
+VOT_NODES="UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
+MMI=/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable
 mkdir -p "$LOGDIR" 2>/dev/null
 LOG=$LOGDIR/zwcv2_lcffix.log
 
@@ -23,33 +25,34 @@ fi
 
 echo "[$(date '+%F %T')] service start MODDIR=$MODDIR" >> $LOG
 
-# runtime watchdog: if this service is SIGKILLed, clear the 12 force nodes
+# runtime watchdog: if this service is SIGKILLed, clear the 12 force nodes + restore mmi=1
 LOG="$LOG" setsid sh "$MODDIR/bin/watchdog.sh" $$ "$MODDIR" >> "$LOG" 2>&1 &
 
 clear_forces() {
-    for v in UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE; do
-        chmod 0644 /proc/oplus-votable/$v/force_active 2>/dev/null
+    local v
+    for v in $VOT_NODES; do
+        chmod 0644 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null
         echo 0 > /proc/oplus-votable/$v/force_active 2>/dev/null
-        chmod 0644 /proc/oplus-votable/$v/force_val 2>/dev/null
         echo 0 > /proc/oplus-votable/$v/force_val 2>/dev/null
-        chmod 0444 /proc/oplus-votable/$v/force_active 2>/dev/null
-        chmod 0444 /proc/oplus-votable/$v/force_val 2>/dev/null
+        chmod 0444 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null
     done
+    if [ -e "$MMI" ]; then
+        chmod 0644 "$MMI" 2>/dev/null
+        echo 1 > "$MMI" 2>/dev/null
+    fi
 }
 
 set_disable() {
     local n=$1 v=$2
-    chmod 0644 /proc/oplus-votable/$n/force_active 2>/dev/null
+    chmod 0644 /proc/oplus-votable/$n/force_active /proc/oplus-votable/$n/force_val 2>/dev/null
     echo 0 > /proc/oplus-votable/$n/force_active 2>/dev/null
-    chmod 0644 /proc/oplus-votable/$n/force_val 2>/dev/null
     echo "$v" > /proc/oplus-votable/$n/force_val 2>/dev/null
     if [ "$v" = "1" ]; then
         echo 1 > /proc/oplus-votable/$n/force_active 2>/dev/null
     else
         echo 0 > /proc/oplus-votable/$n/force_active 2>/dev/null
     fi
-    chmod 0444 /proc/oplus-votable/$n/force_active 2>/dev/null
-    chmod 0444 /proc/oplus-votable/$n/force_val 2>/dev/null
+    chmod 0444 /proc/oplus-votable/$n/force_active /proc/oplus-votable/$n/force_val 2>/dev/null
 }
 
 lcffix_ok() {
@@ -59,12 +62,20 @@ lcffix_ok() {
 }
 
 apply_ufcs_mode() {
-    local e
-    e=$(grep '^UFCS_ENABLE=' "$MODDIR/zwcv1.conf" 2>/dev/null | tail -1 | cut -d= -f2)
-    case "$e" in
-        0|1) : ;;
-        *) e=1 ;;
-    esac
+    local e k v
+    e=1
+    if [ -f "$MODDIR/zwcv1.conf" ]; then
+        while IFS='=' read -r k v || [ -n "$k" ]; do
+            k=${k%%#*}
+            k=${k#"${k%%[![:space:]]*}"}
+            k=${k%"${k##*[![:space:]]}"}
+            [ "$k" = "UFCS_ENABLE" ] || continue
+            v=${v%%#*}
+            v=${v#"${v%%[![:space:]]*}"}
+            v=${v%"${v##*[![:space:]]}"}
+            case "$v" in 0|1) e=$v ;; esac
+        done < "$MODDIR/zwcv1.conf"
+    fi
     if [ "$e" = "0" ] && ! lcffix_ok; then
         echo "[$(date '+%F %T')] lcffix not armed -> fail-closed force UFCS_ENABLE=1" >> $LOG
         e=1
