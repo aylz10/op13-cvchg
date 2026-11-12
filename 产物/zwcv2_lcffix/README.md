@@ -1,4 +1,4 @@
-# zwcv2 恒压 + LCF 屏蔽（KSU/Magisk 模块）v1.4.2-timer（实验分支）
+# 恒压充电模块（KSU/Magisk 模块）v1.4.2-timer（实验分支）
 
 > 一加13 PJZ110 / ColorOS 16 / 内核 6.6.118 / KernelSU
 > 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
@@ -97,6 +97,13 @@
 - 12 节点清理：3 个 CURR + 2 个 SVOOC 附加 + 4 个 DISABLE + COOL_DOWN/FV_MAX/GAUGE_UPDATE；
 - 电压统一官方：SETPOINT 4560 / FV_MAX 4500 / VOLT_MAX 4565 / HARD_RED 4570 / FAILSAFE 4575，不再按协议降 4490/4500；
 - 配置不再 eval：白名单 + 数字/范围校验；注入串会被忽略并记 CONF_IGNORE。
+
+## KSU WebUI（MIUIX 风格）
+
+- 入口：`webroot/index.html` + `webroot/style.css` + `webroot/app.js` + `bin/webui.sh`；
+- **总览**：实时 2S 包功率、SOC 环、vbat/ibat/温度/VBUS/动态 cap/目标电流/Timer Reset 计数、4 档温控预设切换与 SVG 曲线预览、`UFCS_ENABLE` 与 `TIMER_RESET_ENABLE` 开关、重启服务/停用并释放 12 节点/恢复默认配置；
+- **调参**：`custom` 温控曲线、`CAP_MAX`/`CV_ONLY`、PPS 5V 接管、Timer Reset 参数、以及需二次确认解锁的高压保护阈值；
+- **诊断**：守护 PID 与 `lcffix` 统计（`seen/forced/nmissed`）及 `lcf_enable`/`lcf_debug` 开关、12 个 votable + `mmi` 实时监视、CSV 趋势图预览/导出到 `/sdcard/Download/zwcv2/`、日志过滤/导出。
 
 ## 安装
 

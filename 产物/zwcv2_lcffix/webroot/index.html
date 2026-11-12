@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>恒压充电模块 · MIUIX WebUI</title>
+  <link rel="stylesheet" href="style.css?v=2">
+</head>
+<body>
+  <div class="busybar" id="busyBar" hidden><span></span></div>
+
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="app-icon" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <rect x="3" y="3" width="30" height="30" rx="9" fill="currentColor" fill-opacity="0.12"/>
+            <path d="M19.8 8.5L12.5 19.2H18L16.2 27.5L23.5 16.8H18L19.8 8.5Z" fill="currentColor"/>
+          </svg>
+        </div>
+        <div class="title-wrap">
+          <h1>恒压充电模块</h1>
+          <p class="subtitle">PJZ110 <span class="dot">·</span> <span id="verText">—</span></p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button class="icon-btn" id="themeBtn" type="button" title="切换亮色/暗色" aria-label="切换主题">
+          <svg id="themeIconSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"></path>
+          </svg>
+        </button>
+        <button class="icon-btn" id="refreshBtn" type="button" title="刷新状态" aria-label="刷新状态">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+        </button>
+        <div class="status-pill offline" id="phasePill">
+          <span class="pulse"></span>
+          <span id="phaseText">连接中</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="notices" id="notices" aria-live="polite"></div>
+
+    <!-- TAB 1: 总览控制 -->
+    <main class="tab-panel active" id="tab-overview">
+      <section class="miuix-card hero-card">
+        <div class="hero-top">
+          <div class="hero-metric">
+            <span class="hero-kicker" id="heroKicker">2S 实时包功率</span>
+            <div class="hero-num-line">
+              <span class="hero-num" id="heroPower">0.0</span>
+              <span class="hero-unit">W</span>
+            </div>
+            <div class="hero-tags">
+              <span class="chip accent" id="protoChip">协议 —</span>
+              <span class="chip" id="socChip">SOC —%</span>
+              <span class="chip" id="lcfChip">LCF —</span>
+            </div>
+          </div>
+          <div class="hero-ring-wrap">
+            <div class="soc-ring" id="socRing" style="--soc:0">
+              <div class="soc-ring-inner">
+                <b id="socRingVal">—</b>
+                <small>UI%</small>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tele-grid">
+          <div class="tele-item">
+            <span>单芯电压</span>
+            <b class="tele-val"><span id="vbatVal">—</span> <small>mV</small></b>
+          </div>
+          <div class="tele-item">
+            <span>电池电流</span>
+            <b class="tele-val"><span id="ibatVal">—</span> <small>mA</small></b>
+          </div>
+          <div class="tele-item">
+            <span>电池 / 壳温</span>
+            <b class="tele-val"><span id="tempVal">—</span> <small>°C</small></b>
+          </div>
+          <div class="tele-item">
+            <span>VBUS / 适配器</span>
+            <b class="tele-val"><span id="vbusVal">—</span> <small id="vbusUnit">mV</small></b>
+          </div>
+          <div class="tele-item">
+            <span>动态 Cap / 温限</span>
+            <b class="tele-val"><span id="capVal">—</span> <small>mA</small></b>
+          </div>
+          <div class="tele-item">
+            <span>目标电流 / Reset</span>
+            <b class="tele-val"><span id="targetVal">—</span> <small id="targetUnit">mA</small></b>
+          </div>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>温控曲线与模式</h2>
+            <p id="curveSummary">选择温控预设，下一拍自动生效</p>
+          </div>
+          <span class="badge" id="curveCeilBadge">当前上限 —</span>
+        </div>
+
+        <div class="segmented" id="presetSeg" role="tablist" aria-label="温控预设">
+          <button type="button" class="seg-btn" data-preset="comfort">舒适</button>
+          <button type="button" class="seg-btn" data-preset="balanced">均衡</button>
+          <button type="button" class="seg-btn" data-preset="aggressive">激进</button>
+          <button type="button" class="seg-btn" data-preset="custom">自定义</button>
+        </div>
+
+        <div class="curve-preview">
+          <svg id="curveSvg" viewBox="0 0 320 116" preserveAspectRatio="none" aria-label="温控降流曲线图"></svg>
+          <div class="curve-points" id="curvePoints">
+            <span>TLO —</span>
+            <span>TMID —</span>
+            <span>THI —</span>
+            <span>地板 —</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="miuix-card list-card">
+        <div class="card-head">
+          <div>
+            <h2>协议与实验策略</h2>
+            <p>控制协议握手倾向与分支伪插拔策略</p>
+          </div>
+        </div>
+
+        <div class="miuix-row">
+          <div class="row-text">
+            <b>UFCS 协议优先 (UFCS_ENABLE)</b>
+            <span id="ufcsHint">开：优先 UFCS 100W/33W；关：禁 UFCS，走 SVOOC/PPS（需拔插）</span>
+          </div>
+          <button class="miuix-switch" id="ufcsSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+
+        <div class="miuix-row">
+          <div class="row-text">
+            <b>Timer Reset 周期伪插拔</b>
+            <span id="timerResetHint">实验分支：仅 UFCS/SVOOC，低电压下周期 mmi 脉冲重置阶梯</span>
+          </div>
+          <button class="miuix-switch" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>服务与安全运维</h2>
+            <p id="svcSummary">服务状态检测中…</p>
+          </div>
+        </div>
+        <div class="action-grid">
+          <button class="miuix-btn tinted" id="restartSvcBtn" type="button">重启控制服务</button>
+          <button class="miuix-btn danger-tinted" id="stopClearBtn" type="button">停用并释放节点</button>
+          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">仅清 12 节点/MMI</button>
+          <button class="miuix-btn neutral" id="resetConfBtn" type="button">恢复默认配置</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: 参数调优 -->
+    <main class="tab-panel" id="tab-tuning">
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>自定义温控曲线</h2>
+            <p id="customCurveDesc">当前使用预设曲线；切换至“自定义”可自由修改</p>
+          </div>
+          <button class="text-btn" id="switchCustomBtn" type="button">切到自定义</button>
+        </div>
+        <div class="form-grid" id="customCurveFields">
+          <label class="field">
+            <span>起降温度 TLO (°C)</span>
+            <input id="inTlo" type="number" step="0.1" min="20" max="65">
+          </label>
+          <label class="field">
+            <span>中段拐点 TMID (°C)</span>
+            <input id="inTmid" type="number" step="0.1" min="25" max="68">
+          </label>
+          <label class="field">
+            <span>地板温度 THI (°C)</span>
+            <input id="inThi" type="number" step="0.1" min="30" max="70">
+          </label>
+          <label class="field">
+            <span>拐点电流 I* (mA)</span>
+            <input id="inIstar" type="number" step="50" min="300" max="9100">
+          </label>
+          <label class="field">
+            <span>最低地板 (mA)</span>
+            <input id="inFloor" type="number" step="10" min="300" max="2000">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>恒压限制与 CV_ONLY</h2>
+            <p>控制总功率封顶与尾段只降不升入口</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>全局电流封顶 CAP_MAX (mA)</span>
+            <input id="inCapMax" type="number" step="100" min="500" max="9100">
+          </label>
+          <label class="field">
+            <span>CV_ONLY SOC 门限 (%)</span>
+            <input id="inSocCv" type="number" step="1" min="0" max="100">
+          </label>
+          <label class="field">
+            <span>CV_ONLY 电压门限 (mV)</span>
+            <input id="inVbatCv" type="number" step="5" min="4000" max="4600">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>PPS 5V 尾段接管</h2>
+            <p>PPS 满充退出回落 5V 后持续限流补满（≥44°C 自动切 4100mV warm 门限）</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>5V 接管电流 PPS_5V_MA (mA)</span>
+            <input id="inPps5vMa" type="number" step="100" min="300" max="3000">
+          </label>
+          <label class="field">
+            <span>常温入口电压 PPS_FULL_VBAT (mV)</span>
+            <input id="inPpsFullVbat" type="number" step="10" min="4400" max="4560">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>Timer Reset 实验参数</h2>
+            <p>仅 UFCS / SVOOC 且低于 SETPOINT 余量时触发</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>触发间隔 (s, 30–3600)</span>
+            <input id="inTrInterval" type="number" step="10" min="30" max="3600">
+          </label>
+          <label class="field">
+            <span>SOC 上限 (%, 1–100)</span>
+            <input id="inTrSoc" type="number" step="1" min="1" max="100">
+          </label>
+          <label class="field">
+            <span>单次会话最大次数 (0–20)</span>
+            <input id="inTrMax" type="number" step="1" min="0" max="20">
+          </label>
+          <label class="field">
+            <span>断充脉冲 (ms, 1000–5000)</span>
+            <input id="inTrPulse" type="number" step="500" min="1000" max="5000">
+          </label>
+          <label class="field">
+            <span>距 SETPOINT 余量 (mV, 0–200)</span>
+            <input id="inTrMargin" type="number" step="5" min="0" max="200">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card danger-outline">
+        <div class="card-head">
+          <div>
+            <h2>高压与过压保护阈值</h2>
+            <p>默认锁定官方安全基线，解锁后可修改</p>
+          </div>
+          <button class="miuix-switch" id="unlockHvSwitch" type="button" role="switch" aria-checked="false" aria-label="解锁高压参数"><span></span></button>
+        </div>
+        <div class="form-grid" id="hvFields">
+          <label class="field">
+            <span>恒压目标 SETPOINT (mV)</span>
+            <input id="inSetpoint" type="number" step="5" min="4300" max="4585" disabled>
+          </label>
+          <label class="field">
+            <span>慢升区 WARN_ZONE (mV)</span>
+            <input id="inWarnZone" type="number" step="5" min="4300" max="4580" disabled>
+          </label>
+          <label class="field">
+            <span>停升区 STOP_ZONE (mV)</span>
+            <input id="inStopZone" type="number" step="5" min="4300" max="4584" disabled>
+          </label>
+          <label class="field">
+            <span>急降阈值 VOLT_MAX (mV)</span>
+            <input id="inVoltMax" type="number" step="5" min="4300" max="4600" disabled>
+          </label>
+          <label class="field">
+            <span>硬红线 HARD_RED (mV)</span>
+            <input id="inHardRed" type="number" step="5" min="4305" max="4595" disabled>
+          </label>
+          <label class="field">
+            <span>锁存线 FAILSAFE (mV)</span>
+            <input id="inFailsafe" type="number" step="5" min="4310" max="4600" disabled>
+          </label>
+          <label class="field">
+            <span>锁存拍数 HOLD_TICKS (1–10)</span>
+            <input id="inFsHold" type="number" step="1" min="1" max="10" disabled>
+          </label>
+        </div>
+      </section>
+
+      <div class="save-bar" id="saveBar">
+        <span id="dirtyText">参数已同步</span>
+        <div class="save-bar-btns">
+          <button class="miuix-btn neutral small" id="discardBtn" type="button" disabled>撤销</button>
+          <button class="miuix-btn primary small" id="saveConfBtn" type="button" disabled>应用参数</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 3: 节点与日志 -->
+    <main class="tab-panel" id="tab-diag">
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>进程与内核模块 (lcffix)</h2>
+            <p>运行守护与 kretprobe 拦截计数</p>
+          </div>
+        </div>
+        <div class="kv-grid">
+          <div class="kv-cell"><span>service.sh PID</span><b id="pidSvc">—</b></div>
+          <div class="kv-cell"><span>zwcv2.sh PID</span><b id="pidZw">—</b></div>
+          <div class="kv-cell"><span>watchdog PID</span><b id="pidWd">—</b></div>
+          <div class="kv-cell"><span>charger_wait PID</span><b id="pidCw">—</b></div>
+          <div class="kv-cell"><span>LCF 命中 seen</span><b id="lcfSeen">—</b></div>
+          <div class="kv-cell"><span>LCF 拦截 forced</span><b id="lcfForced">—</b></div>
+          <div class="kv-cell"><span>漏挡 nmissed</span><b id="lcfNmissed">—</b></div>
+          <div class="kv-cell"><span>电池健康 / 容量</span><b id="battInfo">—</b></div>
+        </div>
+
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <b>启用 LCF 屏蔽 (lcf_enable)</b>
+            <span>关闭时会联动恢复 UFCS_ENABLE=1（fail-closed）</span>
+          </div>
+          <button class="miuix-switch" id="lcfEnableSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <b>内核调试日志 (lcf_debug)</b>
+            <span>在 dmesg 打印每次 *ret_val 归零详情</span>
+          </div>
+          <button class="miuix-switch" id="lcfDebugSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>Votable 节点与 MMI 监视</h2>
+            <p>12 个核心强控节点实时状态</p>
+          </div>
+          <button class="text-btn" id="reloadNodesBtn" type="button">刷新节点</button>
+        </div>
+        <div class="nodes-list" id="nodesList">
+          <div class="empty-tip">加载中…</div>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>充电会话 CSV 曲线</h2>
+            <p>最近 10 份会话的离线趋势预览与导出</p>
+          </div>
+          <button class="text-btn" id="exportCsvBtn" type="button">导出到 Download</button>
+        </div>
+        <div class="csv-toolbar">
+          <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话"></select>
+        </div>
+        <div class="csv-stats" id="csvStats">
+          <span>点数 —</span>
+          <span>峰值功率 —</span>
+          <span>峰值温度 —</span>
+          <span>Reset —</span>
+        </div>
+        <div class="csv-chart-wrap">
+          <svg id="csvSvg" viewBox="0 0 340 150" preserveAspectRatio="none"></svg>
+          <div class="chart-legend">
+            <i class="lg-pwr"></i><span>功率 (W)</span>
+            <i class="lg-vbat"></i><span>电压 (V)</span>
+            <i class="lg-temp"></i><span>温度 (°C)</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>运行日志</h2>
+            <p>zwcv2_lcffix.log</p>
+          </div>
+          <div class="head-btns">
+            <button class="text-btn" id="exportLogBtn" type="button">导出</button>
+            <button class="text-btn" id="reloadLogBtn" type="button">刷新</button>
+          </div>
+        </div>
+        <div class="log-filters" id="logFilters">
+          <button type="button" class="chip-btn active" data-filter="all">全部</button>
+          <button type="button" class="chip-btn" data-filter="events">关键事件</button>
+          <button type="button" class="chip-btn" data-filter="warn">告警/保护</button>
+        </div>
+        <pre class="log-pre" id="logPre">加载中…</pre>
+      </section>
+    </main>
+  </div>
+
+  <!-- MIUIX 悬浮底部胶囊导航栏 -->
+  <nav class="floating-nav" aria-label="主导航">
+    <button type="button" class="nav-item active" data-tab="overview">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
+      </svg>
+      <span>总览</span>
+    </button>
+    <button type="button" class="nav-item" data-tab="tuning">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="4" y1="21" x2="4" y2="14"></line>
+        <line x1="4" y1="10" x2="4" y2="3"></line>
+        <line x1="12" y1="21" x2="12" y2="12"></line>
+        <line x1="12" y1="8" x2="12" y2="3"></line>
+        <line x1="20" y1="21" x2="20" y2="16"></line>
+        <line x1="20" y1="12" x2="20" y2="3"></line>
+        <line x1="1" y1="14" x2="7" y2="14"></line>
+        <line x1="9" y1="8" x2="15" y2="8"></line>
+        <line x1="17" y1="16" x2="23" y2="16"></line>
+      </svg>
+      <span>调参</span>
+    </button>
+    <button type="button" class="nav-item" data-tab="diag">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+      </svg>
+      <span>诊断</span>
+    </button>
+  </nav>
+
+  <!-- MIUIX 确认弹窗 -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="miuix-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <h3 id="modalTitle">确认操作</h3>
+      <p id="modalBody"></p>
+      <div class="dialog-actions">
+        <button class="miuix-btn neutral" id="modalCancel" type="button">取消</button>
+        <button class="miuix-btn primary" id="modalConfirm" type="button">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js?v=2"></script>
+</body>
+</html>
