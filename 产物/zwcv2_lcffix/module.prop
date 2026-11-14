@@ -3,5 +3,5 @@ name=恒压充电模块
 version=v1.4.2-timer
 versionCode=19
 author=枫落1911
-description=v1.4.2-timer 实验分支：仅 timer reset（旧 ladder 已移除）；mmi 0→2s→1，180s，SOC<80，仅 UFCS/SVOOC；修复 PPS 5V cap=0 时 derate_ceiling 返回 0mA、PPS_5V CHG_DISABLE 解锁与满充终止、TERMINATE 内部循环穿透、UFCS/PPS CV_ONLY 300mA 地板、timer_reset 后刷新采样、mmi=1 恢复 0644 权限、PID 原生整数算术零 fork。一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + LCF 屏蔽。UFCS_ENABLE=1: 原厂100W UFCS 9100 / 33W UFCS 3000；=0: 禁UFCS，原厂100W走SVOOC 9100、vivo 120W走PPS 55W 5000；动态cap按adapter/cpa功率，未知/0不接管；SOC>=85或vbat>=4560进入CV_ONLY只降不升；FAILSAFE先压910mA地板3拍后置CHG_DISABLE锁存（不 release，vbat<4200/拔线恢复）；CV_ONLY 0mA给300mA维护地板；写后读回+缺节点fail-closed；lcffix未armed强制UFCS；12节点+mmi清理。切换协议需物理拔插。不改原厂满充/安全阈值，可随时回滚。
+description=v1.4.2-timer：一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + lcffix.ko 内核辅助 + 43 项 WebUI 调参及会话曲线详查弹窗。功率自适应全局上限 CAP_MAX=12500(500..13700)，叠加协议封顶(UFCS<=9100/PPS<=5000/SVOOC<=SVOOC_MAX_MA)；UFCS/SVOOC 目标 4560mV，PPS 目标 4480mV(<4500mV DT 回落点)。<=50°C 走可定制折线；>=50°C 释放全部节点并置 lcf_enable=0 完整交还原厂，<=48°C 恢复。SVOOC 支持曲线解锁、cool_down 限流及软启动；电芯红线 FAILSAFE=4575mV；lib/common.sh 统一公共函数与安全释放。
 updateJson=

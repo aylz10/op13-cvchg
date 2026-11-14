@@ -1,183 +1,89 @@
-# 恒压充电模块（KSU/Magisk 模块）v1.4.2-timer（实验分支）
+# 恒压充电模块（KernelSU / Magisk）v1.4.2-timer
 
-> 一加13 PJZ110 / ColorOS 16 / 内核 6.6.118 / KernelSU
-> 用户态 votable 控制器，不刷分区、不改 dtbo、不执行目标进程代码。
+> 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
+> 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
 
-## v1.4.2-timer 审计加固与精简优化
+---
 
-- **修复 `derate_ceiling` 在 `cap_current=0`（PPS 5V 接管）下返回 `0mA` 的缺陷**：PPS 满充退回 5V 时 `adapter_power` 常归零，现回退 `CAP_MAX` 作为插值上限，确保常温下 `PPS_5V` 维持 3000mA、高温下平滑降额至 910mA；
-- **修复 `PPS_5V` 分支 `CHG_DISABLE` 锁死与满充终止**：电压回落 `< SETPOINT` 时自动清零 `CHG_DISABLE`，并接入 `TERMINATE` 满充释放判定；
-- **消除 `TERMINATE` 内层循环穿透漏洞**：移除多余内层 `while true`，统一由外层循环 `done_full=1` 分支等待拔线；
-- **补齐 `mmi_charging_enable=1`（权限 `0644`）全链路恢复**：`service.sh:clear_forces`、`zwcv2.sh` 启动/退出、`post-fs-data.sh`、`uninstall.sh` 均恢复 `mmi_charging_enable=1` 并保持 `0644` 权限，防止控制器被单独 `SIGKILL` 时停充残留；
-- **修复 UFCS/PPS 在 `CV_ONLY` 下的 300mA 维护地板与整数截断死区**：与 SVOOC 对齐，并在 `FAILSAFE` 中仅单向压低电流；
-- **精简与零 fork 优化**：合并重复 `ENGAGE`/`RE-ENGAGE` 代码块、移除旧版残留死变量，PID 运算改用 POSIX 原生 `$(( ... ))` 整数算术（每拍减少 4 次子进程 fork），升级模块时自动保留已有 `zwcv1.conf`，`charger_wait` 在 `-ENOBUFS` 时复核 `online`。
+## 核心特性
 
-## v1.4.1-timer 实验：timer-only pseudo
+1. **三协议统一恒压控制与协议上限**
+   - **UFCS (`charge_type=15`)**：主目标 `SETPOINT=4560 mV`，动态 cap 查表上限 `min(CAP_MAX, 9100 mA)`，`FV_TARGET=4500 mV`（默认）。
+   - **PPS (`charge_type=8`)**：专用目标 `PPS_SETPOINT=4480 mV`（低于原厂约 4500 mV 设备树退出/回落点，避免尾段跳回 5V），电流上限 `min(CAP_MAX, PPS_CAP_MAX=5000 mA)`；**已移除 PPS 5V 尾段接管路径**。
+   - **SVOOC (`charge_type=14`)**：支持基于 `lcffix.ko` 的 `cool_down` 直控 + 6s 步进恒压 PID + 曲线区段解锁（`SVOOC_CURVE_UNLOCK=1`）、软启动（按当前 `ibat` 起步而非直接跳满上限）及 `SVOOC_MAX_MA=9500 mA`（可调至 `12500 mA`）协议上限；全局 `CAP_MAX=12500 mA`（可调 `500..13700`，覆盖 120W/150W 档位）；`SVOOC_CV_ENABLE=0` 时可回退 `SVOOC_DIRECT` 直写。
+   - **PD (`charge_type=6`) / 未知功率**：直接旁路交还原厂（fail-closed）。
 
-- 分支 exp/timer-reset-pseudo，不合并 main；
-- timer reset 是唯一 pseudo 机制；旧 ladder/pseudo_plug/MAX_RESET 已移除；
-- 每 180s、SOC<80、仅 UFCS/SVOOC，mmi 0→2s→1；
-- 不拆 UFCS/PPS/VOOC，不改 target，不做 status 伪装；
-- 最多 TIMER_RESET_MAX=8 次；写后读回；watchdog 恢复 mmi=1；
-- 已真机验证 9→29 平均功率 54.53W，优于/不输 main 的 55.28W（main 多花 18s）。
+2. **50°C 温控曲线与完整高温退回原厂**
+   - `<= 50.0°C` 运行可定制三点折线限流（三档预设均满足 `TLO < TMID < THI <= 500`）：
+     - `comfort`（舒适）：`38.0 / 40.0 / 48.0 °C`，`I*=4109 mA`，地板 `910 mA`
+     - `balanced`（均衡，默认）：`41.0 / 45.0 / 50.0 °C`，`I*=4877 mA`，地板 `910 mA`
+     - `aggressive`（激进）：`42.0 / 46.0 / 50.0 °C`，`I*=5453 mA`，地板 `910 mA`
+     - `custom`（自定义）：手动配置 `TEMP_DERATE_TLO / TMID / THI / DERATE_I_STAR / DERATE_FLOOR_MA`
+   - `>= ENGAGE_MAX_TEMP`（默认 `500` = `50.0°C`）触发 **`HIGH_TEMP_RELEASE` / `HIGH_TEMP_HOLD`**：释放全部 12 个 votable 节点 + `mmi_charging_enable=1`，并置 `lcf_enable=0` 完整交还原厂策略；降至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = `48.0°C`）后自动恢复 `lcf_enable=1` 并重新接管。
 
-## v1.3.11 调整：FAILSAFE 锁存恢复阈值
+3. **电芯过压红线与状态安全**
+   - `FAILSAFE=4575 mV` 对全协议保持一致（不会因 PPS 的 `4480 mV` 目标降低锁存门限）。连续 `FAILSAFE_HOLD_TICKS=3` 拍达标后置 `CHG_DISABLE=1` 锁存，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`）或物理拔线恢复；**锁存优先级高于高温退出**。
+   - `CV_ONLY`：`SOC >= 85%` 或单芯 `>= 4560 mV`（PPS 按 `4480 mV`）起只降不升。
+   - `TIMER_RESET`（仅 UFCS/SVOOC，不对 PPS 触发）：按 `TIMER_RESET_INTERVAL=180s` 触发 `mmi` 脉冲（默认 `2000ms`），复位后含 `renegotiate_until_ms` 宽限检测，避免重协商瞬间被误判为 `BUS_DROP`。
+   - **Fail-Closed**：`lcffix.ko` 未加载或非高温退回场景下 `lcf_enable=0` 时，自动强制恢复 `UFCS_ENABLE=1`，防止无 LCF 屏蔽时关闭 UFCS 造成断充。
 
-- FAILSAFE 锁存后，CHG_DISABLE 会让 vbat 从 4.52V 快速回落到 4.3–4.4V；
-- 原恢复条件 vbat<WARN_ZONE=4500 会立即触发，锁存无法保持；
-- v1.3.11 改用 FAILSAFE_RECOVER_MV=4200，只有深度回落到 4200 以下或拔线才恢复；
-- 锁存期间跳过 BUS_DROP/5V 回落，CHG_DISABLE 保持。
+4. **公共库与 MIUIX WebUI（全部 43 项参数）**
+   - `lib/common.sh` 统一封装 `VOT_NODES` 清理、sysfs 读值、协议功率查表 `cap_from_power`、折线限流 `derate_ceiling_calc`、`read_battery_log` 与 43 项配置解析。
+   - WebUI 支持总览（实时功率/协议/温度/动态温限、4 档预设 + SVG 50°C 截断预览、`UFCS` / `SVOOC 步进` / `SVOOC 曲线解锁` / `Timer Reset` 开关）、调参（全 43 项持久化，原子 `awk` 就地更新 `zwcv1.conf`，不丢失注释、未知键与未修改项）及诊断（PID / `lcffix` & SVOOC 统计 / 12 节点实时状态 / CSV 预览卡片及 MIUIX 详细交互分析弹窗 / 日志过滤与导出）。
 
-## v1.3.8 调整：runtime watchdog
+---
 
-- service 启动 `bin/watchdog.sh`，监控 service PID；service 被 SIGKILL 后 2–5s 内杀掉残留控制器并清 12 个 force 节点；
-- 开机早期仍由 `post-fs-data.sh` 清一次，二者互补；
-- 控制器逻辑不变（v1.3.7）。
+## 模块结构
 
-## v1.3.7 调整：安全与 fail-closed
+```text
+zwcv2_lcffix/
+├── module.prop         # 模块元信息 (v1.4.2-timer, versionCode=19)
+├── customize.sh        # 安装权限设置与已有 zwcv1.conf 保留
+├── service.sh          # 开机延迟后预设 UFCS_DISABLE 并循环启动 charger_wait -> zwcv2.sh
+├── post-fs-data.sh     # 启动早期清理残留强制节点与 mmi=1
+├── uninstall.sh        # 卸载前按 PID 停服并释放全部强制节点
+├── zwcv1.conf          # 主配置文件（43 项，默认保留可选覆盖注释）
+├── lib/common.sh       # 公共函数库（votable / sysfs / 曲线 / 配置解析 / 安全释放）
+├── bin/
+│   ├── charger_wait    # Netlink uevent 零轮询阻塞等插电
+│   ├── lcffix.ko       # 内核 kretprobe 模块（lcf / svooc_cool_down / svooc_curve）
+│   ├── watchdog.sh     # 守护监控（service 异常退出时清场）
+│   ├── webui.sh        # KSU WebUI 后端 CLI
+│   └── zwcv2.sh        # 主充电控制器
+└── webroot/            # MIUIX WebUI 前端 (index.html, style.css, app.js)
+```
 
-- **FAILSAFE 不再 release/exit**：连续 3 拍 vbat>=4575 后置 `CHG_DISABLE=1` 锁存，保持 910mA 地板；vbat<4500 或拔线才恢复/释放；
-- **CV_ONLY 0mA**：cv=1 且 vbat<4560 时给 300mA 维护地板，避免 target 跟到 0 停摆；SVOOC CV 只降不升；
-- **写后读回 + 缺节点 fail-closed**：12 节点启动检查；`force_val/force_active` 写后读回；写失败 `WRITE_FAIL -> release/exit`；
-- **lcffix 未 armed**：服务/脚本强制 `UFCS_ENABLE=1` 并告警，不再无 LCF 跑 UFCS=0；
-- **协议切换清旧 CURR**：last_chgtype 变化时清旧协议节点；
-- **VOTABLE_DIV**：先 cap 后 div；
-- **post-fs-data.sh**：开机早期清 12 节点，覆盖 service 被 SIGKILL 的残留。
+---
 
-## v1.3.6 调整：高温 PPS 满充门限
+## 配置说明（`模块目录/zwcv1.conf`，共 43 项）
 
-- DTBO warm 档 `pps_full_warm_vbat=4130mV`；53C 时 PPS 可能在 4.13V 就退出，而不是 4.50V；
-- 入口阈值：`temp>=44C` 用 4100mV，常温仍 4460mV；
-- 53C、vbat 4.13V 的模拟：ENGAGE target=910，PPS_5V_TAKEOVER target=910，写 WIRED_FCC/ICL=910。
+通过 WebUI 保存或在 `zwcv1.conf` 手动取消注释即可生效（除 `UFCS_ENABLE` 需物理重新拔插外，其余通常在 2~5s 内热重载生效）：
 
-## v1.3.5 调整：5V 接管沿用 UFCS 温控曲线
+| 分组 | 键名 | 默认值 | 说明与校验范围 |
+|---|---|---:|---|
+| 基础预设 | `TEMP_PRESET` | `balanced` | `comfort` / `balanced` / `aggressive` / `custom` |
+| 基础开关 | `UFCS_ENABLE` | `1` | `1`=优先 UFCS；`0`=禁 UFCS（需 `lcffix` 激活，切后拔插） |
+| 曲线拐点 | `TEMP_DERATE_TLO` / `TMID` / `THI` | `410` / `450` / `500` | 单位 `0.1°C`；`200<=TLO<TMID<THI<=500`（`<=50°C`） |
+| 曲线电流 | `DERATE_I_STAR` / `DERATE_FLOOR_MA` | `4877` / `910` | `FLOOR` `300..2000`，`I*` `FLOOR..13700` |
+| 高温交还 | `ENGAGE_MAX_TEMP` / `ENGAGE_RESUME_TEMP` | `500` / `480` | 退回门限 `350..500`，恢复门限 `300..<MAX` |
+| 电流上限 | `CAP_MAX` / `PPS_CAP_MAX` | `12500` / `5000` | `CAP_MAX` `500..13700`（叠加 `UFCS<=9100`/`PPS<=PPS_CAP_MAX`/`SVOOC<=SVOOC_MAX_MA`），`PPS_CAP_MAX` `500..5000` |
+| CV_ONLY | `SOC_CV_ONLY` / `VBAT_CV_ONLY` | `85` / `4560` | `0..100` / `4000..4600 mV` |
+| 恒压目标 | `SETPOINT` / `PPS_SETPOINT` / `FV_TARGET` | `4560` / `4480` / `4500` | `4300..4585` / `4200..4495` / `4000..4600` |
+| 过压保护 | `WARN_ZONE` / `STOP_ZONE` / `VOLT_MAX` | `4500` / `4530` / `4565` | `4200<=WARN<STOP<SETPOINT<=VOLT_MAX<=4600` |
+| 红线锁存 | `HARD_RED` / `FAILSAFE` / `HOLD_TICKS` / `RECOVER` | `4570` / `4575` / `3` / `4200` | `SETPOINT<HARD_RED<FAILSAFE<=4600`，`1..10`，`3800..<=WARN` |
+| SVOOC | `SVOOC_CV_ENABLE` / `SVOOC_CURVE_UNLOCK` | `1` / `1` | 步进恒压开关 / 高 SOC 曲线解锁 |
+| SVOOC 步进 | `SVOOC_PID_INTERVAL_MS` / `STEP_MA` / `MAX_MA` | `6000` / `100` / `9500` | `2000..15000` / `50..500` / `300..12500` |
+| Timer Reset | `TIMER_RESET_ENABLE` / `INTERVAL` / `SOC` / `MAX` / `PULSE_MS` / `VBAT_MARGIN` | `1` / `180` / `80` / `8` / `2000` / `50` | 间隔 `30..3600`s，SOC `1..100`，次数 `0..20`，脉冲 `1000..5000`ms，余量 `0..200`mV |
+| 重接管 | `MAX_REENGAGE` | `3` | 单会话掉 5V 后最大重接管次数（`0..10`） |
+| 进阶 PID | `KP` / `KI` / `KD` | `2` / `1` / `6` | 各 `0..100` |
+| 满充终止 | `TERM_CURR` / `TERM_SOC` / `TERM_COUNT` | `1100` / `100` / `3` | `100..3000` / `90..100` / `1..10` |
+| 底层分频 | `GAUGE_RATE` / `VOTABLE_DIV` | `1000` / `1` | `100..1000` / `1..10` |
 
-- 5V 接管不再 45C 硬停充；改用与 UFCS 相同的 `derate_ceiling`；
-- 53C 时 5V 目标 = min(3000, 910) = **910mA**，仍保持接管；
-- 只在 vbat>=4560mV 时 `CHG_DISABLE=1`；
-- 45C/48C/50C/52C 分别约 4877/3177/2043/910mA（与 UFCS balanced 曲线一致）。
+---
 
-## v1.3.4 调整：5V 接管默认 3000mA
+## 安装与日志
 
-- 实测 500mA 目标净充 0、1000mA 净充 0.46A、2000mA 净充 1.0A、3000mA 净充 1.47A；
-- 1000mA 会把 80→100% 拖慢约 2–3 倍，默认改为 **3000mA**；
-- temp>=43.0C 自动降到 2000mA，temp>=45.0C 仍 CHG_DISABLE。
-
-## v1.3.3 新增：PPS 5V 接管
-
-- PPS 在 vbat≈4.50V 触发 DTBO 满充退出、适配器回落 5V 时，不再 `RELEASE_ALL`；
-- 进入 5V 接管：清 PPS_CURR，写 `WIRED_FCC/WIRED_ICL = PPS_5V_MA`（默认 1000mA）；
-- vbat>=4560mV 或 temp>=45.0C 时置 `CHG_DISABLE=1`；拔线/重新协商 9V 时清理并退出；
-- 仅 `active_proto=8` 生效，UFCS/SVOOC 路径不变；
-- 可配置：`PPS_FULL_VBAT`（默认 4460）、`PPS_5V_MA`（默认 1000，范围 300–3000）。
-
-## v1.3.2 修复
-
-- PPS 的 vbus 跟随 2×vbat：低 SOC 只有 7–8V，不再用固定 8V 门限；
-- 高压判据按协议：PPS 5.5V，UFCS/SVOOC 8V；
-- 伪插拔恢复只看 `status=Charging`，不再要求回 9V；
-- PPS 不做 180s 时间驱动 reset，避免 8.xV 下周期性掉流；
-- 伪插拔后恢复 `saved_target`，不再砸回 1200mA；
-- BUS_DROP：PPS 用 <5.5V，UFCS/SVOOC 用 <6V + saw_high_v；
-- 启动日志改到 `load_conf` 之后，`cv_soc/ufcs` 不再显示默认值。
-
-## v1.3.1 修复
-
-- v1.3 的 UFCS_ENABLE=0 是 zwcv2 启动后才置 UFCS_DISABLE；但 service 是在插电后才启动 zwcv2，此时充电器已经握手 UFCS，再置 disable 只会掉到 5V，不会重新选 SVOOC/PPS。
-- v1.3.1 让 service 在 **charger_wait 之前（未插电）** 读取 zwcv1.conf 并预置 UFCS_DISABLE；插上时充电器直接看到 UFCS 禁用，才会选 SVOOC/PPS。
-- 实测：v1.3 的第一次 SVOOC 重插失败（停在 UFCS 15/5V）；v1.3.1 修复后重测。
-
-## v1.3 做了什么
-
-- 多协议：UFCS（charge_type=15）、PPS（8）、SVOOC（14）三条控制路径；
-- 动态 cap：按 adapter_power / cpa_power 的较小值查表，未知或 0 时 fail-closed，不接管；
-- UFCS_ENABLE 开关：1=UFCS 优先；0=UFCS_DISABLE=1，PPS/SVOOC 由充电器自己选；
-- 主动 CV_ONLY：SOC>=85% 或 vbat>=4560mV 时接管但只降不升，首拍不抬 1200mA 地板；
-- FAILSAFE：vbat>=4575mV 时先压 910mA 地板，连续 3 拍不回落才释放退出；
-- 12 节点清理：3 个 CURR + 2 个 SVOOC 附加 + 4 个 DISABLE + COOL_DOWN/FV_MAX/GAUGE_UPDATE；
-- 电压统一官方：SETPOINT 4560 / FV_MAX 4500 / VOLT_MAX 4565 / HARD_RED 4570 / FAILSAFE 4575，不再按协议降 4490/4500；
-- 配置不再 eval：白名单 + 数字/范围校验；注入串会被忽略并记 CONF_IGNORE。
-
-## KSU WebUI（MIUIX 风格）
-
-- 入口：`webroot/index.html` + `webroot/style.css` + `webroot/app.js` + `bin/webui.sh`；
-- **总览**：实时 2S 包功率、SOC 环、vbat/ibat/温度/VBUS/动态 cap/目标电流/Timer Reset 计数、4 档温控预设切换与 SVG 曲线预览、`UFCS_ENABLE` 与 `TIMER_RESET_ENABLE` 开关、重启服务/停用并释放 12 节点/恢复默认配置；
-- **调参**：`custom` 温控曲线、`CAP_MAX`/`CV_ONLY`、PPS 5V 接管、Timer Reset 参数、以及需二次确认解锁的高压保护阈值；
-- **诊断**：守护 PID 与 `lcffix` 统计（`seen/forced/nmissed`）及 `lcf_enable`/`lcf_debug` 开关、12 个 votable + `mmi` 实时监视、CSV 趋势图预览/导出到 `/sdcard/Download/zwcv2/`、日志过滤/导出。
-
-## 安装
-
-1. KSU/Magisk 刷入 zwcv2_lcffix-v1.3.zip；
-2. 重启；
-3. 看日志 /data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log。
-
-## 配置：模块目录/zwcv1.conf
-
-service.sh 会把它作为 CONF 传给 zwcv2.sh。修改后重启服务或等下一轮 load_conf；UFCS_ENABLE 切换必须物理拔插一次。
-
-| 键 | 默认 | 作用 |
-|---|---|---|
-| UFCS_ENABLE | 1 | 1=UFCS 优先；0=禁 UFCS，PPS/SVOOC 由充电器选 |
-| TEMP_PRESET | balanced | comfort / balanced / aggressive / custom |
-| SOC_CV_ONLY | 85 | 达到该 SOC 后只降不升 |
-| VBAT_CV_ONLY | 4560 | 达到该 vbat 后只降不升 |
-| FAILSAFE_HOLD_TICKS | 3 | FAILSAFE 压 910mA 后连续多少拍才释放 |
-| TIMER_RESET_ENABLE | 1 | timer reset 开关 |
-| TIMER_RESET_INTERVAL | 180 | timer reset 间隔秒数（30–3600） |
-| TIMER_RESET_SOC | 80 | SOC 上限；>=80% 不再 timer reset |
-| TIMER_RESET_MAX | 8 | 单会话最多 timer reset 次数 |
-| TIMER_RESET_PULSE_MS | 2000 | mmi 断充脉冲（1000–5000ms） |
-| TIMER_RESET_VBAT_MARGIN | 50 | vbat < SETPOINT-该值 才允许 timer reset |
-| CAP_MAX | 9100 | 动态 cap 上限 |
-| SETPOINT / FV_TARGET / HARD_RED / FAILSAFE | 4560 / 4500 / 4570 / 4575 | 官方电压；取消注释可覆盖 |
-
-显式写 TEMP_DERATE_TLO/TMID/THI/DERATE_I_STAR/DERATE_FLOOR_MA 会关闭预设覆盖；TEMP_PRESET=custom 使用显式值。
-
-## 协议与 cap
-
-| 协议 | charge_type | 控制节点 | 典型 cap |
-|---|---:|---|---:|
-| UFCS | 15 | UFCS_CURR | 100W→9100；vivo 33W→3000 |
-| PPS | 8 | PPS_CURR | 55W→5000 |
-| SVOOC | 14 | VOOC_CURR + WIRED_FCC + WIRED_ICL | 100W→9100 |
-
-- 动态 cap 用 min(adapter_power, cpa_power)；已知功率查表，未知功率用 mW/11，上限 9100；
-- adapter_power 或 cpa_power 为 0/读不到：不接管；
-- SVOOC 直接写目标，不走 PID ramp；PPS/UFCS 走 PID；
-- Xiaomi 67W 是 PD（charge_type=6），不在本模块范围，直接拒绝。
-
-## UFCS_ENABLE 的实际效果
-
-| 适配器 | UFCS_ENABLE=1 | UFCS_ENABLE=0 |
-|---|---|---|
-| 原厂 100W | UFCS 100W，cap 9100 | SVOOC 100W，cap 9100 |
-| vivo 120W | UFCS 33W，cap 3000 | PPS 55W，cap 5000 |
-| Xiaomi 67W | PD 6，拒绝 | PD 6，拒绝 |
-
-关闭 UFCS 后，模块只置 UFCS_DISABLE=1，PPS_DISABLE/VOOC_DISABLE 保持 0；充电器自己选 PPS 还是 SVOOC。模块不能替用户拔线；切换后必须物理拔插，日志会写 replug required。
-
-## 安全与清理
-
-- CV_ONLY：85% / 4560mV 起只降不升；高 SOC 新插枪不会先抬 1200mA；
-- FAILSAFE：4575mV 先压 910mA，3 拍不回落才释放退出；
-- HARD_RED：4570mV 降 8% 并冻结升流，回落到 WARN_ZONE 以下解冻；
-- 温度降速带：单调下降 + 910mA 绝对地板；56℃ 以上仍接管，不交还原厂；
-- 清理：release_all 清 12 个节点；启动、service 启动前、子进程退出后都清；SIGTERM 由 trap 清；SIGKILL 由下一次启动清；
-- 伪插拔窗口内被杀不会留下 DISABLE=1。
-
-## 日志
-
-- /data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log：服务事件 + 控制器 stdout；
-- zwcv2-run-<epoch>.csv：逐拍采样，保留最近 10 份；
-- 关键行：CAP、ENGAGE、CV_ONLY、SVOOC_DIRECT、FAILSAFE、HARD_RED、PSEUDO_PLUG、CLEANUP。
-
-## 已验证 / 未验证
-
-- 协议节点与真机握手已实测：原厂 100W UFCS 100W、SVOOC 100W；vivo 120W UFCS 33W、PPS 55W；Xiaomi 67W PD 被拒绝；
-- v1.3 控制逻辑已用宿主假 sysfs 覆盖：UFCS/PPS/SVOOC、动态 cap、CV_ONLY、FAILSAFE、12 节点清理、配置注入、UFCS_ENABLE；
-- v1.3 尚未做完整 0→100 真机满充验收；首次刷入建议先看日志和温度，保留 v1.2.1 ZIP 回滚。
-
-## 回滚
-
-- 卸载 v1.3，重刷 zwcv2_lcffix-v1.2.1.zip（v1.2 + 8-force 清理热修）；
-- 或 git checkout v1.2.1 -- 脚本/zwcv2.sh 产物/zwcv2_lcffix/。
+1. 在 KernelSU / Magisk 中刷入 `zwcv2_lcffix-v1.4.2-timer.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
+2. 主日志路径：`/data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log`；每次会话采样保存于 `logs/zwcv2-run-<epoch>.csv`（保留最近 10 份）。
+3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_RESUME`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`CLEANUP`。
+4. 如需回滚或停用，可在 WebUI 点击「停用并释放节点」立即恢复原厂，或直接在 KSU 管理器禁用/卸载模块（卸载脚本会自动停止进程并清零强控节点）。

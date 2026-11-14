@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -145,8 +145,24 @@
 
         <div class="miuix-row">
           <div class="row-text">
+            <b>SVOOC 恒压步进 PID (SVOOC_CV_ENABLE)</b>
+            <span id="svoocCvHint">开：6s 步进恒压+lcffix 直控，平滑退流防撞停；关：原厂或直写</span>
+          </div>
+          <button class="miuix-switch" id="svoocCvSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+
+        <div class="miuix-row">
+          <div class="row-text">
+            <b>SVOOC 高 SOC 曲线解锁 (SVOOC_CURVE_UNLOCK)</b>
+            <span id="svoocUnlockHint">通过 lcffix 解锁高 SOC 原厂阶梯限流，延长大电流窗口</span>
+          </div>
+          <button class="miuix-switch" id="svoocUnlockSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+
+        <div class="miuix-row">
+          <div class="row-text">
             <b>Timer Reset 周期伪插拔</b>
-            <span id="timerResetHint">实验分支：仅 UFCS/SVOOC，低电压下周期 mmi 脉冲重置阶梯</span>
+            <span id="timerResetHint">仅 UFCS / SVOOC 生效：周期短脉冲防止 270min 超时断充</span>
           </div>
           <button class="miuix-switch" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
@@ -173,30 +189,30 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>自定义温控曲线</h2>
+            <h2>自定义温控曲线 (≤50°C)</h2>
             <p id="customCurveDesc">当前使用预设曲线；切换至“自定义”可自由修改</p>
           </div>
           <button class="text-btn" id="switchCustomBtn" type="button">切到自定义</button>
         </div>
         <div class="form-grid" id="customCurveFields">
           <label class="field">
-            <span>起降温度 TLO (°C)</span>
-            <input id="inTlo" type="number" step="0.1" min="20" max="65">
+            <span>起降温度 TLO (°C, 20–48)</span>
+            <input id="inTlo" type="number" step="0.1" min="20" max="48">
           </label>
           <label class="field">
-            <span>中段拐点 TMID (°C)</span>
-            <input id="inTmid" type="number" step="0.1" min="25" max="68">
+            <span>中段拐点 TMID (°C, 21–49)</span>
+            <input id="inTmid" type="number" step="0.1" min="21" max="49">
           </label>
           <label class="field">
-            <span>地板温度 THI (°C)</span>
-            <input id="inThi" type="number" step="0.1" min="30" max="70">
+            <span>地板温度 THI (°C, 22–50)</span>
+            <input id="inThi" type="number" step="0.1" min="22" max="50">
           </label>
           <label class="field">
-            <span>拐点电流 I* (mA)</span>
-            <input id="inIstar" type="number" step="50" min="300" max="9100">
+            <span>拐点电流 I* (mA, ≤13700)</span>
+            <input id="inIstar" type="number" step="50" min="300" max="13700">
           </label>
           <label class="field">
-            <span>最低地板 (mA)</span>
+            <span>最低地板 (mA, 300–2000)</span>
             <input id="inFloor" type="number" step="10" min="300" max="2000">
           </label>
         </div>
@@ -205,14 +221,37 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>恒压限制与 CV_ONLY</h2>
-            <p>控制总功率封顶与尾段只降不升入口</p>
+            <h2>高温退回原厂 (滞回保护)</h2>
+            <p>达到上限即清零节点并关闭 lcffix，完全交还原厂接管</p>
           </div>
         </div>
         <div class="form-grid">
           <label class="field">
-            <span>全局电流封顶 CAP_MAX (mA)</span>
-            <input id="inCapMax" type="number" step="100" min="500" max="9100">
+            <span>退回阈值 MAX_TEMP (°C, ≤50)</span>
+            <input id="inEngageMaxTemp" type="number" step="0.5" min="35" max="50">
+          </label>
+          <label class="field">
+            <span>恢复阈值 RESUME_TEMP (°C, 30–49.5)</span>
+            <input id="inEngageResumeTemp" type="number" step="0.5" min="30" max="49.5">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>电流封顶、CV_ONLY 与重接管</h2>
+            <p>CAP_MAX 为全局上限，运行中另叠加 UFCS≤9100 / PPS≤PPS_CAP_MAX / SVOOC≤SVOOC_MAX_MA 与协议功率查表封顶</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>全局封顶 CAP_MAX (mA, 500–13700)</span>
+            <input id="inCapMax" type="number" step="100" min="500" max="13700">
+          </label>
+          <label class="field">
+            <span>PPS 电流封顶 PPS_CAP_MAX (mA)</span>
+            <input id="inPpsCapMax" type="number" step="100" min="500" max="5000">
           </label>
           <label class="field">
             <span>CV_ONLY SOC 门限 (%)</span>
@@ -222,24 +261,32 @@
             <span>CV_ONLY 电压门限 (mV)</span>
             <input id="inVbatCv" type="number" step="5" min="4000" max="4600">
           </label>
+          <label class="field">
+            <span>重接管次数 MAX_REENGAGE (0–10)</span>
+            <input id="inMaxReengage" type="number" step="1" min="0" max="10">
+          </label>
         </div>
       </section>
 
       <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>PPS 5V 尾段接管</h2>
-            <p>PPS 满充退出回落 5V 后持续限流补满（≥44°C 自动切 4100mV warm 门限）</p>
+            <h2>SVOOC 恒压步进参数</h2>
+            <p>控制 lcffix 内核直控步长、节拍与最大直控电流</p>
           </div>
         </div>
         <div class="form-grid">
           <label class="field">
-            <span>5V 接管电流 PPS_5V_MA (mA)</span>
-            <input id="inPps5vMa" type="number" step="100" min="300" max="3000">
+            <span>PID 间隔 INTERVAL (ms, 2000–15000)</span>
+            <input id="inSvoocInterval" type="number" step="500" min="2000" max="15000">
           </label>
           <label class="field">
-            <span>常温入口电压 PPS_FULL_VBAT (mV)</span>
-            <input id="inPpsFullVbat" type="number" step="10" min="4400" max="4560">
+            <span>步进量 STEP_MA (mA, 50–500)</span>
+            <input id="inSvoocStep" type="number" step="10" min="50" max="500">
+          </label>
+          <label class="field">
+            <span>直控上限 MAX_MA (mA, 300–12500)</span>
+            <input id="inSvoocMaxMa" type="number" step="100" min="300" max="12500">
           </label>
         </div>
       </section>
@@ -248,7 +295,7 @@
         <div class="card-head">
           <div>
             <h2>Timer Reset 实验参数</h2>
-            <p>仅 UFCS / SVOOC 且低于 SETPOINT 余量时触发</p>
+            <p>仅 UFCS / SVOOC 且低于目标电压余量时触发（含重协商宽限防误判）</p>
           </div>
         </div>
         <div class="form-grid">
@@ -275,26 +322,78 @@
         </div>
       </section>
 
+      <details class="miuix-card collapsible">
+        <summary class="card-head accordion-head">
+          <div>
+            <h2>进阶控制参数</h2>
+            <p>PID 增益 (KP/KI/KD)、满充终止判据与底层刷新分频</p>
+          </div>
+          <span class="accordion-chev" aria-hidden="true">▾</span>
+        </summary>
+        <div class="form-grid accordion-body">
+          <label class="field">
+            <span>比例增益 KP (0–100)</span>
+            <input id="inKp" type="number" step="1" min="0" max="100">
+          </label>
+          <label class="field">
+            <span>积分增益 KI (0–100)</span>
+            <input id="inKi" type="number" step="1" min="0" max="100">
+          </label>
+          <label class="field">
+            <span>微分增益 KD (0–100)</span>
+            <input id="inKd" type="number" step="1" min="0" max="100">
+          </label>
+          <label class="field">
+            <span>截止电流 TERM_CURR (mA)</span>
+            <input id="inTermCurr" type="number" step="50" min="100" max="3000">
+          </label>
+          <label class="field">
+            <span>截止 SOC TERM_SOC (%)</span>
+            <input id="inTermSoc" type="number" step="1" min="90" max="100">
+          </label>
+          <label class="field">
+            <span>连续确认次数 TERM_COUNT (1–10)</span>
+            <input id="inTermCount" type="number" step="1" min="1" max="10">
+          </label>
+          <label class="field">
+            <span>电量计刷新 GAUGE_RATE (ms)</span>
+            <input id="inGaugeRate" type="number" step="100" min="100" max="1000">
+          </label>
+          <label class="field">
+            <span>Votable 写入分频 VOTABLE_DIV (1–10)</span>
+            <input id="inVotableDiv" type="number" step="1" min="1" max="10">
+          </label>
+        </div>
+      </details>
+
       <section class="miuix-card danger-outline">
         <div class="card-head">
           <div>
             <h2>高压与过压保护阈值</h2>
-            <p>默认锁定官方安全基线，解锁后可修改</p>
+            <p>默认锁定安全基线（含 PPS 4480mV 与 Failsafe 4575mV），解锁后可修改</p>
           </div>
           <button class="miuix-switch" id="unlockHvSwitch" type="button" role="switch" aria-checked="false" aria-label="解锁高压参数"><span></span></button>
         </div>
         <div class="form-grid" id="hvFields">
           <label class="field">
-            <span>恒压目标 SETPOINT (mV)</span>
+            <span>UFCS/SVOOC 目标 SETPOINT (mV)</span>
             <input id="inSetpoint" type="number" step="5" min="4300" max="4585" disabled>
           </label>
           <label class="field">
+            <span>PPS 恒压目标 PPS_SETPOINT (mV)</span>
+            <input id="inPpsSetpoint" type="number" step="5" min="4200" max="4495" disabled>
+          </label>
+          <label class="field">
+            <span>FV 节点上限 FV_TARGET (mV)</span>
+            <input id="inFvTarget" type="number" step="5" min="4000" max="4600" disabled>
+          </label>
+          <label class="field">
             <span>慢升区 WARN_ZONE (mV)</span>
-            <input id="inWarnZone" type="number" step="5" min="4300" max="4580" disabled>
+            <input id="inWarnZone" type="number" step="5" min="4200" max="4580" disabled>
           </label>
           <label class="field">
             <span>停升区 STOP_ZONE (mV)</span>
-            <input id="inStopZone" type="number" step="5" min="4300" max="4584" disabled>
+            <input id="inStopZone" type="number" step="5" min="4200" max="4584" disabled>
           </label>
           <label class="field">
             <span>急降阈值 VOLT_MAX (mV)</span>
@@ -311,6 +410,10 @@
           <label class="field">
             <span>锁存拍数 HOLD_TICKS (1–10)</span>
             <input id="inFsHold" type="number" step="1" min="1" max="10" disabled>
+          </label>
+          <label class="field">
+            <span>解锁电压 FAILSAFE_RECOVER (mV)</span>
+            <input id="inFsRecover" type="number" step="10" min="3800" max="4580" disabled>
           </label>
         </div>
       </section>
@@ -342,12 +445,14 @@
           <div class="kv-cell"><span>LCF 拦截 forced</span><b id="lcfForced">—</b></div>
           <div class="kv-cell"><span>漏挡 nmissed</span><b id="lcfNmissed">—</b></div>
           <div class="kv-cell"><span>电池健康 / 容量</span><b id="battInfo">—</b></div>
+          <div class="kv-cell"><span>SVOOC 直控 (curr / max)</span><b id="svoocCurrMax">—</b></div>
+          <div class="kv-cell"><span>SVOOC 曲线 / 拦截</span><b id="svoocStatInfo">—</b></div>
         </div>
 
         <div class="miuix-row compact">
           <div class="row-text">
             <b>启用 LCF 屏蔽 (lcf_enable)</b>
-            <span>关闭时会联动恢复 UFCS_ENABLE=1（fail-closed）</span>
+            <span>手动关闭会联动恢复 UFCS_ENABLE=1；50°C 交还原厂时自动关闭</span>
           </div>
           <button class="miuix-switch" id="lcfEnableSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
@@ -377,9 +482,12 @@
         <div class="card-head">
           <div>
             <h2>充电会话 CSV 曲线</h2>
-            <p>最近 10 份会话的离线趋势预览与导出</p>
+            <p>最近 10 份会话的离线趋势预览、交互分析与导出</p>
           </div>
-          <button class="text-btn" id="exportCsvBtn" type="button">导出到 Download</button>
+          <div class="head-btns">
+            <button class="text-btn" id="openCsvDetailBtn" type="button">详细分析</button>
+            <button class="text-btn" id="exportCsvBtn" type="button">导出到 Download</button>
+          </div>
         </div>
         <div class="csv-toolbar">
           <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话"></select>
@@ -390,12 +498,13 @@
           <span>峰值温度 —</span>
           <span>Reset —</span>
         </div>
-        <div class="csv-chart-wrap">
+        <div class="csv-chart-wrap csv-chart-clickable" id="csvChartTrigger" role="button" tabindex="0" aria-label="打开充电会话曲线详细分析">
           <svg id="csvSvg" viewBox="0 0 340 150" preserveAspectRatio="none"></svg>
           <div class="chart-legend">
             <i class="lg-pwr"></i><span>功率 (W)</span>
             <i class="lg-vbat"></i><span>电压 (V)</span>
             <i class="lg-temp"></i><span>温度 (°C)</span>
+            <span class="chart-tap-hint">点击详细分析 ›</span>
           </div>
         </div>
       </section>
@@ -451,6 +560,43 @@
     </button>
   </nav>
 
+  <!-- MIUIX CSV 会话曲线详细分析弹窗 -->
+  <div class="modal-backdrop csv-modal-backdrop" id="csvModalBackdrop" hidden>
+    <div class="miuix-dialog csv-modal-sheet" role="dialog" aria-modal="true" aria-labelledby="csvModalTitle">
+      <div class="csv-modal-head">
+        <div class="csv-modal-head-text">
+          <span class="csv-modal-kicker" id="csvModalKicker">会话分析</span>
+          <h3 id="csvModalTitle">充电曲线详情</h3>
+          <p class="csv-modal-sub" id="csvModalSub">—</p>
+        </div>
+        <button class="icon-btn csv-modal-close" id="csvModalClose" type="button" aria-label="关闭弹窗">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="csv-series-bar" id="csvSeriesBar" role="group" aria-label="曲线指标筛选">
+        <button type="button" class="chip-btn series-chip active" data-series="power"><i class="lg-dot lg-pwr"></i><span>功率 W</span></button>
+        <button type="button" class="chip-btn series-chip active" data-series="current"><i class="lg-dot lg-curr"></i><span>电流 mA</span></button>
+        <button type="button" class="chip-btn series-chip active" data-series="temp"><i class="lg-dot lg-temp"></i><span>温度 °C</span></button>
+        <button type="button" class="chip-btn series-chip" data-series="soc"><i class="lg-dot lg-soc"></i><span>SOC %</span></button>
+        <button type="button" class="chip-btn series-chip" data-series="vbat"><i class="lg-dot lg-vbat"></i><span>电压 V</span></button>
+      </div>
+
+      <div class="csv-detail-chart-wrap">
+        <svg id="csvDetailSvg" viewBox="0 0 360 198" preserveAspectRatio="none" aria-label="多维充电交互曲线"></svg>
+      </div>
+
+      <div class="csv-detail-readout" id="csvDetailReadout">触摸图表查看详细数据</div>
+
+      <div class="kv-grid csv-kpi-grid" id="csvDetailGrid"></div>
+
+      <p class="csv-detail-note" id="csvDetailNote">注：充入容量与能量基于采样间隔梯形积分（自动跳过 &gt;60s 异常间隔），等效容量需满足 ≥20 采样且 ΔSOC ≥ 20%，受后台负载及库仑计误差影响仅供参考。</p>
+    </div>
+  </div>
+
   <!-- MIUIX 确认弹窗 -->
   <div class="modal-backdrop" id="modalBackdrop" hidden>
     <div class="miuix-dialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
@@ -464,6 +610,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=2"></script>
+  <script src="app.js?v=4"></script>
 </body>
 </html>
