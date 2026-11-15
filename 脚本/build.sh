@@ -15,10 +15,11 @@
 set -eo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-KB=${KB:-/path/to/kernel_build}
-KT="$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13"
-OUT=${REPO_ROOT:-.}/产物
-MODPKG="$OUT/zwcv2_lcffix"
+REPO_ROOT="$(cd "$HERE/.." && pwd)"
+: "${KB:=${KB:-/path/to/kernel_build}}"
+: "${KT:=$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13}"
+: "${OUT:=$REPO_ROOT/产物}"
+: "${MODPKG:=$OUT/zwcv2_lcffix}"
 
 DO_BUILD=1
 DO_PACK=0
@@ -50,25 +51,32 @@ if [ "$DO_BUILD" = "1" ]; then
     [ -f "$KT/Module.symvers" ] || { echo "内核树缺 Module.symvers（手工 CRC 表）" >&2; exit 2; }
     [ -x "$KT/scripts/mod/modpost" ] || echo "警告: scripts/mod/modpost 未预编译"
 
-    if [ -z "$EXTRA_SYMVERS" ] && [ -f "$HERE/$MODNAME.symvers" ]; then
+    if [ -n "$EXTRA_SYMVERS" ]; then
+        if [ "${EXTRA_SYMVERS#/}" = "$EXTRA_SYMVERS" ]; then
+            EXTRA_SYMVERS="$(cd "$(dirname "$EXTRA_SYMVERS")" && pwd)/$(basename "$EXTRA_SYMVERS")"
+        fi
+        [ -f "$EXTRA_SYMVERS" ] || { echo "找不到 EXTRA_SYMVERS: $EXTRA_SYMVERS" >&2; exit 2; }
+    elif [ -f "$HERE/$MODNAME.symvers" ]; then
         EXTRA_SYMVERS="$HERE/$MODNAME.symvers"
     fi
 
+    rm -rf "$BUILD"
     mkdir -p "$BUILD" "$OUT"
     cp -f "$HERE/$SRC_FILE" "$BUILD/$SRC_FILE"
     printf 'obj-m := %s.o\n' "$MODNAME" > "$BUILD/Makefile"
 
     echo "== 构建 $MODNAME =="
     echo "   内核树 : $KT"
+    echo "   输出   : $OUT"
     echo "   源码   : $BUILD/$SRC_FILE  ($(stat -c%s "$BUILD/$SRC_FILE") B)"
 
-    export PATH=/usr/lib/llvm-18/bin:$PATH
+    export PATH="/usr/lib/llvm-18/bin:$PATH:/usr/sbin:/sbin"
     cd "$KT"
-    if [ -n "$EXTRA_SYMVERS" ] && [ -f "$EXTRA_SYMVERS" ]; then
+    if [ -n "$EXTRA_SYMVERS" ]; then
         echo "   额外CRC: $EXTRA_SYMVERS"
-        make ARCH=arm64 LLVM=1 M="$BUILD" KBUILD_EXTRA_SYMBOLS="$EXTRA_SYMVERS" modules 2>&1 | tail -20
+        make ARCH=arm64 LLVM=1 M="$BUILD" KBUILD_EXTRA_SYMBOLS="$EXTRA_SYMVERS" modules 2>&1
     else
-        make ARCH=arm64 LLVM=1 M="$BUILD" modules 2>&1 | tail -20
+        make ARCH=arm64 LLVM=1 M="$BUILD" modules 2>&1
     fi
 
     KO="$BUILD/$MODNAME.ko"
@@ -80,24 +88,32 @@ if [ "$DO_BUILD" = "1" ]; then
     /usr/lib/llvm-18/bin/llvm-nm -u "$KO" | sed 's/^/   /'
 
     echo "-- 模块自带 CRC 表（__versions）--"
-    ${PYTHON_ELF:-python3} - "$KO" <<'PY' || echo "   (python3/elftools 不可用，跳过)"
+    ${PYTHON_ELF:-python3} - "$KO" <<'PY'
 import struct, sys
 from elftools.elf.elffile import ELFFile
 with open(sys.argv[1], 'rb') as f:
     d = ELFFile(f).get_section_by_name('__versions').data()
+zero_syms = []
 for i in range(len(d) // 64):
-    print('   crc=%#010x  %s' % (struct.unpack_from('<Q', d, i * 64)[0],
-                                 d[i * 64 + 8:i * 64 + 64].split(b'\0')[0].decode()))
+    crc = struct.unpack_from('<Q', d, i * 64)[0]
+    name = d[i * 64 + 8:i * 64 + 64].split(b'\0')[0].decode()
+    print('   crc=%#010x  %s' % (crc, name))
+    if crc == 0:
+        zero_syms.append(name)
+if zero_syms:
+    sys.stderr.write('错误: 存在 0 CRC 符号: %s\n' % ', '.join(zero_syms))
+    sys.exit(1)
 PY
 
     echo "-- vermagic / this_module（基线: this_module=000600）--"
     VM="$(modinfo "$KO" | awk '/^vermagic/{print $2}')"
     TM="$(readelf -S -W "$KO" | awk '$2==".gnu.linkonce.this_module"{print $6}')"
     echo "   vermagic=$VM  this_module=$TM"
-    [ "$TM" = "000600" ] || echo "   警告: this_module 不是 0x600，可能 insmod 失败"
+    [ "$TM" = "000600" ] || { echo "错误: this_module 不是 0x600，可能 insmod 失败" >&2; exit 1; }
 
     llvm-strip --strip-debug "$KO"
     cp -f "$KO" "$OUT/$MODNAME.ko"
+    chmod 0644 "$OUT/$MODNAME.ko"
     echo ""
     echo "== 产物 =="
     echo "   $OUT/$MODNAME.ko  ($(stat -c%s "$OUT/$MODNAME.ko") B)"
