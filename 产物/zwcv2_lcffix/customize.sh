@@ -1,8 +1,8 @@
 #!/system/bin/sh
 SKIPUNZIP=0
-ui_print "- 恒压充电模块 v1.4.2-timer 多协议恒压 (一加13 PJZ110)"
-ui_print "- 内核模块: bin/lcffix.ko (kretprobe @ LCF + SVOOC, 受 lcf_enable 门控)"
-ui_print "- 控制器  : bin/zwcv2.sh (UFCS/SVOOC 4560mV / PPS 4480mV<=5000mA)"
+ui_print "- 恒压充电模块 v1.4.2-timer 非 SVOOC 多协议恒压 (一加13 PJZ110)"
+ui_print "- 内核模块: bin/lcffix.ko (kretprobe @ LCF, 受 lcf_enable 门控)"
+ui_print "- 控制器  : bin/zwcv2.sh (UFCS 4560mV / PPS 4480mV<=5000mA; SVOOC 交还原厂)"
 ui_print "- 温控交接: <=50°C 折线调流; >=50°C 释放全部控制与 hooks 交还原厂"
 ui_print "- 回滚    : echo 0 > /sys/module/lcffix/parameters/lcf_enable 或 WebUI 停止"
 if [ -f /data/adb/modules/zwcv2_lcffix/zwcv1.conf ]; then

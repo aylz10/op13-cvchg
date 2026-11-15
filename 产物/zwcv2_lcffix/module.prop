@@ -3,5 +3,5 @@ name=恒压充电模块
 version=v1.4.2-timer
 versionCode=19
 author=枫落1911
-description=v1.4.2-timer：一加13(PJZ110) UFCS/PPS/SVOOC 多协议恒压 + lcffix.ko 内核辅助 + 43 项 WebUI 调参及会话曲线详查弹窗。功率自适应全局上限 CAP_MAX=12500(500..13700)，叠加协议封顶(UFCS<=9100/PPS<=5000/SVOOC<=SVOOC_MAX_MA)；UFCS/SVOOC 目标 4560mV，PPS 目标 4480mV(<4500mV DT 回落点)。<=50°C 走可定制折线；>=50°C 释放全部节点并置 lcf_enable=0 完整交还原厂，<=48°C 恢复。SVOOC 支持曲线解锁、cool_down 限流及软启动；电芯红线 FAILSAFE=4575mV；lib/common.sh 统一公共函数与安全释放。
+description=v1.4.2-timer：一加13(PJZ110) UFCS/PPS 多协议恒压（已移除 SVOOC 控制，SVOOC 由原厂固件接管）+ lcffix.ko LCF 内核辅助 + 38 项 WebUI 调参及会话曲线详查弹窗。功率自适应全局上限 CAP_MAX=12500(500..13700)，叠加协议封顶(UFCS<=9100/PPS<=5000)；UFCS 目标 4560mV，PPS 目标 4480mV(<4500mV DT 回落点)。<=50°C 走可定制折线；>=50°C 释放全部节点并置 lcf_enable=0 完整交还原厂，<=48°C 恢复。电芯红线 FAILSAFE=4575mV；lib/common.sh 统一公共函数与安全释放。
 updateJson=

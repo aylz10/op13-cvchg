@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# zwcv2 + lcffix 开机自启服务 v1.4.2-timer（UFCS/PPS/SVOOC 多协议恒压 + >=50°C 交还原厂 + watchdog）
+# zwcv2 + lcffix 开机自启服务 v1.4.2-timer（UFCS/PPS 非 SVOOC 多协议恒压 + >=50°C 交还原厂 + watchdog）
 case "$0" in
     */*) _sdir=${0%/*} ;;
     *)   _sdir=. ;;
@@ -36,15 +36,7 @@ apply_protocol_modes() {
         echo "[$(log_ts)] lcffix not armed -> fail-closed force UFCS_ENABLE=1" >> "$LOG"
         UFCS_ENABLE=1
     fi
-    if [ "$UFCS_ENABLE" = "0" ]; then
-        set_disable_node UFCS_DISABLE 1 || true
-    else
-        set_disable_node UFCS_DISABLE 0 || true
-    fi
-    set_disable_node PPS_DISABLE 0 || true
-    set_disable_node VOOC_DISABLE 0 || true
-    lcf_set svooc_curve_soc0 "$SVOOC_CURVE_UNLOCK" || true
-    lcf_set svooc_max_ma "$SVOOC_MAX_MA" || true
+    sync_protocol_disables "$UFCS_ENABLE"
 }
 
 i=0
@@ -66,15 +58,14 @@ if [ -w "$LCF_PARAM_DIR/lcf_enable" ]; then
     lcf_set lcf_enable 1 || true
     read_val "$LCF_PARAM_DIR/lcf_enable"; _en=$_rv
     read_val "$LCF_PARAM_DIR/lcf_stat"; _st=$_rv
-    read_val "$LCF_PARAM_DIR/svooc_stat"; _sv=$_rv
-    echo "[$(log_ts)] armed: enable=$_en stat=$_st svooc=$_sv" >> "$LOG"
+    echo "[$(log_ts)] armed: enable=$_en stat=$_st" >> "$LOG"
 else
-    echo "[$(log_ts)] ERROR: lcf_enable 不可写，LCF/SVOOC hooks 未生效" >> "$LOG"
+    echo "[$(log_ts)] ERROR: lcf_enable 不可写，LCF hook 未生效" >> "$LOG"
 fi
 
 clear_all_forces
 apply_protocol_modes
-echo "[$(log_ts)] pre-wait UFCS+SVOOC mode applied (max_ma=$SVOOC_MAX_MA)" >> "$LOG"
+echo "[$(log_ts)] pre-wait protocol mode applied (UFCS_ENABLE=$UFCS_ENABLE)" >> "$LOG"
 
 export MODDIR
 export LOG_DIR="$LOGDIR"
@@ -100,7 +91,7 @@ while true; do
     sleep 3
     clear_all_forces
     apply_protocol_modes
-    echo "[$(log_ts)] pre-start clear 12 forces + UFCS+SVOOC mode" >> "$LOG"
+    echo "[$(log_ts)] pre-start clear forces + protocol mode (UFCS_ENABLE=$UFCS_ENABLE)" >> "$LOG"
     echo "[$(log_ts)] charger online -> start zwcv2" >> "$LOG"
     sh "$MODDIR/bin/zwcv2.sh" >> "$LOG" 2>&1
     rc=$?

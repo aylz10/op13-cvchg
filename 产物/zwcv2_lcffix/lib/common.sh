@@ -11,7 +11,12 @@
 : "${HEADFILE:=$BATTDIR/battery_log_head}"
 : "${CONTENTFILE:=$BATTDIR/battery_log_content}"
 : "${LCF_PARAM_DIR:=/sys/module/lcffix/parameters}"
-: "${VOT_NODES:=UFCS_CURR PPS_CURR VOOC_CURR WIRED_FCC WIRED_ICL COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE}"
+: "${UFCS_CAP_MAX:=9100}"
+# Active non-SVOOC module control votables (8 nodes)
+: "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE PPS_DISABLE CHG_DISABLE}"
+# Legacy/stock SVOOC & wired votables: NEVER controlled or activated by this module;
+# cleared defensively in clear_all_forces() only so handover/upgrade never leaves stock throttled or disabled.
+: "${STOCK_HANDOVER_NODES:=VOOC_CURR WIRED_FCC WIRED_ICL VOOC_DISABLE}"
 : "${DRY_RUN:=0}"
 
 log_ts() {
@@ -100,10 +105,12 @@ mmi_restore() {
     return $rc
 }
 
+# Clear active module votables AND defensively clear legacy/stock handover votables
+# so neither in-place upgrades nor external overrides leave stock charging blocked.
 clear_all_forces() {
     local v
     [ "$DRY_RUN" = "1" ] && return 0
-    for v in $VOT_NODES; do
+    for v in $VOT_NODES $STOCK_HANDOVER_NODES; do
         if [ -e "$VOT/$v/force_val" ] || [ -e "$VOT/$v/force_active" ]; then
             chmod 0644 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
             echo 0 > "$VOT/$v/force_active" 2>/dev/null
@@ -111,12 +118,54 @@ clear_all_forces() {
             chmod 0444 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
         fi
     done
-    if [ -e "$MMI" ]; then
-        chmod 0644 "$MMI" 2>/dev/null
-        echo 1 > "$MMI" 2>/dev/null
+    mmi_restore || true
+}
+
+# Usage: sync_protocol_disables <ufcs_enable>
+# Controls UFCS_DISABLE (0|1) and keeps PPS_DISABLE=0; never forces VOOC_DISABLE.
+sync_protocol_disables() {
+    local ufcs_en=${1:-1}
+    if [ "$ufcs_en" = "0" ]; then
+        set_disable_node UFCS_DISABLE 1 || true
+    else
+        set_disable_node UFCS_DISABLE 0 || true
     fi
-    lcf_set svooc_curr_ma 0 || true
-    lcf_set svooc_curve_soc0 0 || true
+    set_disable_node PPS_DISABLE 0 || true
+}
+
+# Usage: proto_max_cap <chgtype> [cap_max] [pps_cap_max] -> sets $_proto_max_cap
+proto_max_cap() {
+    local chgtype=$1 cap_max=${2:-$CAP_MAX} pps_cap_max=${3:-$PPS_CAP_MAX}
+    is_num "$cap_max" || cap_max=12500
+    is_num "$pps_cap_max" || pps_cap_max=5000
+    _proto_max_cap=$cap_max
+    case "$chgtype" in
+        8)
+            [ "$pps_cap_max" -lt "$_proto_max_cap" ] && _proto_max_cap=$pps_cap_max
+            ;;
+        15)
+            [ "$_proto_max_cap" -gt "$UFCS_CAP_MAX" ] && _proto_max_cap=$UFCS_CAP_MAX
+            ;;
+    esac
+}
+
+# Usage: cap_for_proto <chgtype> <adp_mw> <cpa_mw> [cap_max] [pps_cap_max]
+# Sets $_proto_max_cap, $_proto_pow, $_proto_cap; returns 0 if power>0 & cap>0 else 1.
+cap_for_proto() {
+    local chgtype=$1 a=$2 c=$3 cap_max=${4:-$CAP_MAX} pps_cap_max=${5:-$PPS_CAP_MAX} p cap
+    proto_max_cap "$chgtype" "$cap_max" "$pps_cap_max"
+    _proto_pow=0
+    _proto_cap=0
+    is_num "$a" && is_num "$c" || return 1
+    [ "$a" -gt 0 ] && [ "$c" -gt 0 ] || return 1
+    p=$a
+    [ "$c" -lt "$p" ] && p=$c
+    cap_from_power "$p"
+    cap=$_cap
+    [ "$cap" -gt "$_proto_max_cap" ] && cap=$_proto_max_cap
+    _proto_pow=$p
+    _proto_cap=$cap
+    [ "$cap" -gt 0 ]
 }
 
 # Power (mW) -> strictly monotonic 11V-bus current cap (mA) into global $_cap
@@ -257,11 +306,6 @@ conf_set_defaults() {
     FAILSAFE_HOLD_TICKS=3
     FAILSAFE_RECOVER_MV=4200
     FV_TARGET=4500
-    SVOOC_CV_ENABLE=1
-    SVOOC_CURVE_UNLOCK=1
-    SVOOC_PID_INTERVAL_MS=6000
-    SVOOC_STEP_MA=100
-    SVOOC_MAX_MA=9500
     TIMER_RESET_ENABLE=1
     TIMER_RESET_INTERVAL=180
     TIMER_RESET_SOC=80
@@ -279,6 +323,46 @@ conf_set_defaults() {
     VOTABLE_DIV=${DEFAULT_VOTABLE_DIV:-1}
 }
 
+# Assign one of the 38 supported zwcv1.conf keys after type validation.
+# Sets _conf_is_curve=1 for curve overrides; on error sets _conf_err_code & _conf_err_detail.
+conf_set_var() {
+    local k=$1 v=$2
+    _conf_is_curve=0
+    _conf_err_code=""
+    _conf_err_detail=""
+    case "$k" in
+        TEMP_PRESET)
+            case "$v" in
+                comfort|balanced|aggressive|custom) TEMP_PRESET=$v; return 0 ;;
+                *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
+            esac
+            ;;
+        UFCS_ENABLE|TIMER_RESET_ENABLE)
+            case "$v" in
+                0) eval "$k=0"; return 0 ;;
+                1) eval "$k=1"; return 0 ;;
+                *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
+            esac
+            ;;
+        TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA)
+            is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
+            eval "$k=$v"
+            _conf_is_curve=1
+            return 0
+            ;;
+        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+            is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
+            eval "$k=$v"
+            return 0
+            ;;
+        *)
+            _conf_err_code=unknown_key
+            _conf_err_detail=$k
+            return 1
+            ;;
+    esac
+}
+
 conf_parse_file() {
     local f=$1 k v ov_tlo="" ov_tmid="" ov_thi="" ov_istar="" ov_floor=""
     conf_set_defaults
@@ -290,65 +374,12 @@ conf_parse_file() {
             v=${v%%#*}
             trim_str "$v"; v=$_ts
             case "$k" in
-                TEMP_PRESET)
-                    case "$v" in comfort|balanced|aggressive|custom) TEMP_PRESET=$v ;; esac
-                    ;;
-                UFCS_ENABLE|TIMER_RESET_ENABLE|SVOOC_CV_ENABLE|SVOOC_CURVE_UNLOCK)
-                    case "$v" in
-                        0|1)
-                            case "$k" in
-                                UFCS_ENABLE) UFCS_ENABLE=$v ;;
-                                TIMER_RESET_ENABLE) TIMER_RESET_ENABLE=$v ;;
-                                SVOOC_CV_ENABLE) SVOOC_CV_ENABLE=$v ;;
-                                SVOOC_CURVE_UNLOCK) SVOOC_CURVE_UNLOCK=$v ;;
-                            esac
-                            ;;
-                    esac
-                    ;;
-                TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA|ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|SVOOC_PID_INTERVAL_MS|SVOOC_STEP_MA|SVOOC_MAX_MA|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
-                    if is_num "$v"; then
-                        case "$k" in
-                            TEMP_DERATE_TLO) ov_tlo=$v; PRESET_OVERRIDE=1 ;;
-                            TEMP_DERATE_TMID) ov_tmid=$v; PRESET_OVERRIDE=1 ;;
-                            TEMP_DERATE_THI) ov_thi=$v; PRESET_OVERRIDE=1 ;;
-                            DERATE_I_STAR) ov_istar=$v; PRESET_OVERRIDE=1 ;;
-                            DERATE_FLOOR_MA) ov_floor=$v; PRESET_OVERRIDE=1 ;;
-                            ENGAGE_MAX_TEMP) ENGAGE_MAX_TEMP=$v ;;
-                            ENGAGE_RESUME_TEMP) ENGAGE_RESUME_TEMP=$v ;;
-                            CAP_MAX) CAP_MAX=$v ;;
-                            PPS_CAP_MAX) PPS_CAP_MAX=$v ;;
-                            SOC_CV_ONLY) SOC_CV_ONLY=$v ;;
-                            VBAT_CV_ONLY) VBAT_CV_ONLY=$v ;;
-                            SETPOINT) SETPOINT=$v ;;
-                            PPS_SETPOINT) PPS_SETPOINT=$v ;;
-                            VOLT_MAX) VOLT_MAX=$v ;;
-                            WARN_ZONE) WARN_ZONE=$v ;;
-                            STOP_ZONE) STOP_ZONE=$v ;;
-                            HARD_RED) HARD_RED=$v ;;
-                            FAILSAFE) FAILSAFE=$v ;;
-                            FAILSAFE_HOLD_TICKS) FAILSAFE_HOLD_TICKS=$v ;;
-                            FAILSAFE_RECOVER_MV) FAILSAFE_RECOVER_MV=$v ;;
-                            FV_TARGET) FV_TARGET=$v ;;
-                            SVOOC_PID_INTERVAL_MS) SVOOC_PID_INTERVAL_MS=$v ;;
-                            SVOOC_STEP_MA) SVOOC_STEP_MA=$v ;;
-                            SVOOC_MAX_MA) SVOOC_MAX_MA=$v ;;
-                            TIMER_RESET_INTERVAL) TIMER_RESET_INTERVAL=$v ;;
-                            TIMER_RESET_SOC) TIMER_RESET_SOC=$v ;;
-                            TIMER_RESET_MAX) TIMER_RESET_MAX=$v ;;
-                            TIMER_RESET_PULSE_MS) TIMER_RESET_PULSE_MS=$v ;;
-                            TIMER_RESET_VBAT_MARGIN) TIMER_RESET_VBAT_MARGIN=$v ;;
-                            MAX_REENGAGE) MAX_REENGAGE=$v ;;
-                            KP) KP=$v ;;
-                            KI) KI=$v ;;
-                            KD) KD=$v ;;
-                            TERM_CURR) TERM_CURR=$v ;;
-                            TERM_SOC) TERM_SOC=$v ;;
-                            TERM_COUNT) TERM_COUNT=$v ;;
-                            GAUGE_RATE) GAUGE_RATE=$v ;;
-                            VOTABLE_DIV) VOTABLE_DIV=$v ;;
-                        esac
-                    fi
-                    ;;
+                TEMP_DERATE_TLO)   if is_num "$v"; then ov_tlo=$v; PRESET_OVERRIDE=1; fi ;;
+                TEMP_DERATE_TMID)  if is_num "$v"; then ov_tmid=$v; PRESET_OVERRIDE=1; fi ;;
+                TEMP_DERATE_THI)   if is_num "$v"; then ov_thi=$v; PRESET_OVERRIDE=1; fi ;;
+                DERATE_I_STAR)     if is_num "$v"; then ov_istar=$v; PRESET_OVERRIDE=1; fi ;;
+                DERATE_FLOOR_MA)   if is_num "$v"; then ov_floor=$v; PRESET_OVERRIDE=1; fi ;;
+                *) conf_set_var "$k" "$v" || true ;;
             esac
         done < "$f"
     fi
@@ -401,10 +432,6 @@ conf_parse_file() {
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
     if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=4500; fi
 
-    if [ "$SVOOC_PID_INTERVAL_MS" -lt 2000 ] || [ "$SVOOC_PID_INTERVAL_MS" -gt 15000 ]; then SVOOC_PID_INTERVAL_MS=6000; fi
-    if [ "$SVOOC_STEP_MA" -lt 50 ] || [ "$SVOOC_STEP_MA" -gt 500 ]; then SVOOC_STEP_MA=100; fi
-    if [ "$SVOOC_MAX_MA" -lt 300 ] || [ "$SVOOC_MAX_MA" -gt 12500 ]; then SVOOC_MAX_MA=9500; fi
-
     if [ "$TIMER_RESET_INTERVAL" -lt 30 ] || [ "$TIMER_RESET_INTERVAL" -gt 3600 ]; then TIMER_RESET_INTERVAL=180; fi
     if [ "$TIMER_RESET_SOC" -lt 1 ] || [ "$TIMER_RESET_SOC" -gt 100 ]; then TIMER_RESET_SOC=80; fi
     if [ "$TIMER_RESET_MAX" -lt 0 ] || [ "$TIMER_RESET_MAX" -gt 20 ]; then TIMER_RESET_MAX=8; fi
@@ -420,4 +447,354 @@ conf_parse_file() {
     if [ "$TERM_COUNT" -lt 1 ] || [ "$TERM_COUNT" -gt 10 ]; then TERM_COUNT=3; fi
     if [ "$GAUGE_RATE" -lt 100 ] || [ "$GAUGE_RATE" -gt 1000 ]; then GAUGE_RATE=1000; fi
     if [ "$VOTABLE_DIV" -lt 1 ] || [ "$VOTABLE_DIV" -gt 10 ]; then VOTABLE_DIV=${DEFAULT_VOTABLE_DIV:-1}; fi
+    return 0
+}
+
+# Strictly validate loaded 38 config variables without mutating them.
+# Returns 0 on success; on failure returns 1 and sets $_conf_err_code / $_conf_err_detail.
+conf_validate_vars() {
+    _conf_err_code=""
+    _conf_err_detail=""
+    case "$TEMP_PRESET" in
+        comfort|balanced|aggressive|custom) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=TEMP_PRESET; return 1 ;;
+    esac
+    case "$UFCS_ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=UFCS_ENABLE; return 1 ;;
+    esac
+    case "$TIMER_RESET_ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=TIMER_RESET; return 1 ;;
+    esac
+
+    if ! is_num "$TEMP_DERATE_TLO" || ! is_num "$TEMP_DERATE_TMID" || ! is_num "$TEMP_DERATE_THI" || \
+       [ "$TEMP_DERATE_TLO" -lt 200 ] || [ "$TEMP_DERATE_TLO" -gt 480 ] || \
+       [ "$TEMP_DERATE_TLO" -ge "$TEMP_DERATE_TMID" ] || \
+       [ "$TEMP_DERATE_TMID" -ge "$TEMP_DERATE_THI" ] || \
+       [ "$TEMP_DERATE_THI" -gt 500 ]; then
+        _conf_err_code=invalid_curve; _conf_err_detail=TLO_TMID_THI; return 1
+    fi
+    if ! is_num "$DERATE_FLOOR_MA" || ! is_num "$DERATE_I_STAR" || \
+       [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ] || \
+       [ "$DERATE_I_STAR" -lt "$DERATE_FLOOR_MA" ] || [ "$DERATE_I_STAR" -gt 13700 ]; then
+        _conf_err_code=invalid_curve; _conf_err_detail=ISTAR_FLOOR; return 1
+    fi
+    if ! is_num "$ENGAGE_MAX_TEMP" || ! is_num "$ENGAGE_RESUME_TEMP" || \
+       [ "$ENGAGE_MAX_TEMP" -lt 350 ] || [ "$ENGAGE_MAX_TEMP" -gt 500 ] || \
+       [ "$ENGAGE_RESUME_TEMP" -lt 300 ] || [ "$ENGAGE_RESUME_TEMP" -ge "$ENGAGE_MAX_TEMP" ]; then
+        _conf_err_code=invalid_temp_bounds; _conf_err_detail=ENGAGE_TEMP; return 1
+    fi
+
+    if ! is_num "$CAP_MAX" || [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 13700 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=CAP_MAX; return 1
+    fi
+    if ! is_num "$PPS_CAP_MAX" || [ "$PPS_CAP_MAX" -lt 500 ] || [ "$PPS_CAP_MAX" -gt 5000 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=PPS_CAP_MAX; return 1
+    fi
+    if ! is_num "$SOC_CV_ONLY" || ! is_num "$VBAT_CV_ONLY" || \
+       [ "$SOC_CV_ONLY" -gt 100 ] || [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=CV_ONLY; return 1
+    fi
+    if ! is_num "$SETPOINT" || [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4585 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=SETPOINT; return 1
+    fi
+    if ! is_num "$PPS_SETPOINT" || [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4495 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=PPS_SETPOINT; return 1
+    fi
+    if ! is_num "$VOLT_MAX" || [ "$VOLT_MAX" -lt "$SETPOINT" ] || [ "$VOLT_MAX" -gt 4600 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=VOLT_MAX; return 1
+    fi
+    if ! is_num "$STOP_ZONE" || [ "$STOP_ZONE" -lt 4201 ] || [ "$STOP_ZONE" -ge "$SETPOINT" ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=STOP_ZONE; return 1
+    fi
+    if ! is_num "$WARN_ZONE" || [ "$WARN_ZONE" -lt 4200 ] || [ "$WARN_ZONE" -ge "$STOP_ZONE" ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=WARN_ZONE; return 1
+    fi
+    if ! is_num "$HARD_RED" || [ "$HARD_RED" -le "$SETPOINT" ] || [ "$HARD_RED" -gt 4595 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=HARD_RED; return 1
+    fi
+    if ! is_num "$FAILSAFE" || [ "$FAILSAFE" -le "$HARD_RED" ] || [ "$FAILSAFE" -gt 4600 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=FAILSAFE; return 1
+    fi
+    if ! is_num "$FAILSAFE_HOLD_TICKS" || [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=FAILSAFE_HOLD_TICKS; return 1
+    fi
+    if ! is_num "$FAILSAFE_RECOVER_MV" || [ "$FAILSAFE_RECOVER_MV" -lt 3800 ] || [ "$FAILSAFE_RECOVER_MV" -gt "$WARN_ZONE" ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=FAILSAFE_RECOVER_MV; return 1
+    fi
+    if ! is_num "$FV_TARGET" || [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=FV_TARGET; return 1
+    fi
+    if ! is_num "$TIMER_RESET_INTERVAL" || ! is_num "$TIMER_RESET_SOC" || ! is_num "$TIMER_RESET_MAX" || \
+       ! is_num "$TIMER_RESET_PULSE_MS" || ! is_num "$TIMER_RESET_VBAT_MARGIN" || \
+       [ "$TIMER_RESET_INTERVAL" -lt 30 ] || [ "$TIMER_RESET_INTERVAL" -gt 3600 ] || \
+       [ "$TIMER_RESET_SOC" -lt 1 ] || [ "$TIMER_RESET_SOC" -gt 100 ] || \
+       [ "$TIMER_RESET_MAX" -lt 0 ] || [ "$TIMER_RESET_MAX" -gt 20 ] || \
+       [ "$TIMER_RESET_PULSE_MS" -lt 1000 ] || [ "$TIMER_RESET_PULSE_MS" -gt 5000 ] || \
+       [ "$TIMER_RESET_VBAT_MARGIN" -lt 0 ] || [ "$TIMER_RESET_VBAT_MARGIN" -gt 200 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=TIMER_RESET; return 1
+    fi
+    if ! is_num "$MAX_REENGAGE" || [ "$MAX_REENGAGE" -gt 10 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=MAX_REENGAGE; return 1
+    fi
+    if ! is_num "$KP" || ! is_num "$KI" || ! is_num "$KD" || \
+       [ "$KP" -gt 100 ] || [ "$KI" -gt 100 ] || [ "$KD" -gt 100 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=PID; return 1
+    fi
+    if ! is_num "$TERM_CURR" || ! is_num "$TERM_SOC" || ! is_num "$TERM_COUNT" || \
+       [ "$TERM_CURR" -lt 100 ] || [ "$TERM_CURR" -gt 3000 ] || \
+       [ "$TERM_SOC" -lt 90 ] || [ "$TERM_SOC" -gt 100 ] || \
+       [ "$TERM_COUNT" -lt 1 ] || [ "$TERM_COUNT" -gt 10 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=TERM; return 1
+    fi
+    if ! is_num "$GAUGE_RATE" || ! is_num "$VOTABLE_DIV" || \
+       [ "$GAUGE_RATE" -lt 100 ] || [ "$GAUGE_RATE" -gt 1000 ] || \
+       [ "$VOTABLE_DIV" -lt 1 ] || [ "$VOTABLE_DIV" -gt 10 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=LOWLEVEL; return 1
+    fi
+    return 0
+}
+
+# Atomic in-place updater for zwcv1.conf: preserves comments, blank lines,
+# formatting, unknown keys, and untouched keys.
+# Args: "KEY=VAL" sets active line; "!KEY=VAL" comments out line as "# KEY=VAL".
+conf_update_keys() {
+    [ $# -gt 0 ] || return 0
+    local dst=${CONF:-$MODDIR/zwcv1.conf} src tmp arg payload=""
+    src=$dst
+    tmp="$dst.tmp.$$"
+    [ -f "$src" ] || src="/dev/null"
+    for arg in "$@"; do
+        case "$arg" in
+            !*) payload="${payload}${arg}
+" ;;
+            *)  payload="${payload}+${arg}
+" ;;
+        esac
+    done
+    _CONF_PATCH="$payload" awk '
+function ltrim(s) {
+    sub(/^[[:space:]]+/, "", s)
+    return s
+}
+function trim(s) {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+    return s
+}
+BEGIN {
+    n_upd = 0
+    n_raw = split(ENVIRON["_CONF_PATCH"], raw_args, "\n")
+    for (a = 1; a <= n_raw; a++) {
+        arg = raw_args[a]
+        if (arg == "") continue
+        if (substr(arg, 1, 1) == "!") {
+            spec = substr(arg, 2)
+            eq = index(spec, "=")
+            if (eq > 0) {
+                k = substr(spec, 1, eq - 1)
+                cmt[k] = substr(spec, eq + 1)
+                delete upd[k]
+            }
+        } else if (substr(arg, 1, 1) == "+") {
+            spec = substr(arg, 2)
+            eq = index(spec, "=")
+            if (eq > 0) {
+                k = substr(spec, 1, eq - 1)
+                if (!(k in upd)) {
+                    order[++n_upd] = k
+                }
+                upd[k] = substr(spec, eq + 1)
+                delete cmt[k]
+            }
+        }
+    }
+    n_lines = 0
+}
+{
+    raw = $0
+    sub(/\r$/, "", raw)
+    n_lines++
+    lines[n_lines] = raw
+    s = ltrim(raw)
+    if (substr(s, 1, 1) == "#") {
+        rest = ltrim(substr(s, 2))
+        eq = index(rest, "=")
+        if (eq > 0) {
+            k = trim(substr(rest, 1, eq - 1))
+            if (k ~ /^[A-Z][A-Z0-9_]*$/) {
+                line_key[n_lines] = k
+                line_act[n_lines] = 0
+                if (!(k in cmt_idx)) cmt_idx[k] = n_lines
+            }
+        }
+    } else {
+        eq = index(s, "=")
+        if (eq > 0) {
+            k = trim(substr(s, 1, eq - 1))
+            if (k ~ /^[A-Z][A-Z0-9_]*$/) {
+                line_key[n_lines] = k
+                line_act[n_lines] = 1
+                act_idx[k] = n_lines
+            }
+        }
+    }
+}
+END {
+    for (k in upd) {
+        if (k in act_idx) target[k] = act_idx[k]
+        else if (k in cmt_idx) target[k] = cmt_idx[k]
+    }
+    for (k in cmt) {
+        if (k in act_idx) target[k] = act_idx[k]
+        else if (k in cmt_idx) target[k] = cmt_idx[k]
+    }
+    for (i = 1; i <= n_lines; i++) {
+        k = (i in line_key) ? line_key[i] : ""
+        if (k != "" && (k in upd)) {
+            if (i == target[k]) {
+                print k "=" upd[k]
+                emitted[k] = 1
+            } else if (line_act[i]) {
+                print "# " lines[i]
+            } else {
+                print lines[i]
+            }
+        } else if (k != "" && (k in cmt)) {
+            if (i == target[k] || line_act[i]) {
+                print "# " k "=" cmt[k]
+            } else {
+                print lines[i]
+            }
+        } else {
+            print lines[i]
+        }
+    }
+    for (j = 1; j <= n_upd; j++) {
+        k = order[j]
+        if ((k in upd) && !(k in emitted)) {
+            print k "=" upd[k]
+        }
+    }
+}
+' "$src" > "$tmp" || { rm -f "$tmp"; return 1; }
+    [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+    chmod 0644 "$tmp" 2>/dev/null
+    mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# Write the canonical 38-key default zwcv1.conf atomically to [file].
+conf_write_default() {
+    local dst=${1:-${CONF:-$MODDIR/zwcv1.conf}} tmp
+    tmp="$dst.tmp.$$"
+    cat <<'EOF' > "$tmp" || { rm -f "$tmp"; return 1; }
+# zwcv2 v1.4.2-timer 配置（service.sh 会把它作为 CONF 传给 zwcv2.sh）
+# 说明：仅支持 UFCS(15) 与 PPS(8) 恒压/折线调流；SVOOC(14) 由原厂固件接管。
+# 修改后通常 2~5s 热重载生效（通过 WebUI 保存也会自动通知或更新）；
+# 仅在物理插拔时读取一次的 UFCS_ENABLE，切换后需物理重新拔插充电器。
+
+TEMP_PRESET=balanced
+UFCS_ENABLE=1
+SOC_CV_ONLY=85
+VBAT_CV_ONLY=4560
+FAILSAFE_HOLD_TICKS=3
+
+# ---- 温度降流曲线（仅 TEMP_PRESET=custom 时以下 5 项生效；<=50°C，I*<=13700）----
+# 预设：comfort(380/400/480,4109/910) | balanced(410/450/500,4877/910) | aggressive(420/460/500,5453/910)
+# TEMP_DERATE_TLO=410
+# TEMP_DERATE_TMID=450
+# TEMP_DERATE_THI=500
+# DERATE_I_STAR=4877
+# DERATE_FLOOR_MA=910
+
+# ---- 50°C 高温退回原厂（滞回窗口；单位 0.1°C）----
+# ENGAGE_MAX_TEMP=500
+# ENGAGE_RESUME_TEMP=480
+
+# ---- 协议电流上限 & 重接管（CAP_MAX 全局 500..13700；UFCS<=9100，PPS<=PPS_CAP_MAX）----
+# CAP_MAX=12500
+# PPS_CAP_MAX=5000
+# MAX_REENGAGE=3
+
+# ---- 恒压目标与过压保护（mV；PPS 专用目标 4480，Failsafe 维持 4575）----
+# SETPOINT=4560
+# PPS_SETPOINT=4480
+# VOLT_MAX=4565
+# WARN_ZONE=4500
+# STOP_ZONE=4530
+# HARD_RED=4570
+# FAILSAFE=4575
+# FAILSAFE_RECOVER_MV=4200
+# FV_TARGET=4500
+
+# ---- Timer Reset 防 270min 超时断充（仅 UFCS 有效，禁止对 PPS 触发）----
+# TIMER_RESET_ENABLE=1
+# TIMER_RESET_INTERVAL=180
+# TIMER_RESET_SOC=80
+# TIMER_RESET_MAX=8
+# TIMER_RESET_PULSE_MS=2000
+# TIMER_RESET_VBAT_MARGIN=50
+
+# ---- 进阶控制参数（PID / 满充终止 / 底层频率）----
+# KP=2
+# KI=1
+# KD=6
+# TERM_CURR=1100
+# TERM_SOC=100
+# TERM_COUNT=3
+# GAUGE_RATE=1000
+# VOTABLE_DIV=1
+EOF
+    chmod 0644 "$tmp" 2>/dev/null
+    mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+    return 0
+}
+
+# Usage: find_module_pids [moddir] -> sets SVC_PID ZW_PID WD_PID CW_PID (0 if absent)
+find_module_pids() {
+    local md=${1:-$MODDIR} pvals
+    SVC_PID=0; ZW_PID=0; WD_PID=0; CW_PID=0
+    pvals=$(ps -A -o pid,args 2>/dev/null | awk -v md="$md" '
+        BEGIN { s=0; z=0; w=0; c=0 }
+        index($0, md "/service.sh")       && s==0 { s=$1 }
+        index($0, md "/bin/zwcv2.sh")     && z==0 { z=$1 }
+        index($0, md "/bin/watchdog.sh")  && w==0 { w=$1 }
+        index($0, md "/bin/charger_wait") && c==0 { c=$1 }
+        END { printf "%s|%s|%s|%s\n", s, z, w, c }
+    ')
+    IFS='|' read -r SVC_PID ZW_PID WD_PID CW_PID <<EOF
+$pvals
+EOF
+    is_num "$SVC_PID" || SVC_PID=0
+    is_num "$ZW_PID" || ZW_PID=0
+    is_num "$WD_PID" || WD_PID=0
+    is_num "$CW_PID" || CW_PID=0
+}
+
+# Usage: kill_module_procs <all|children> [moddir]
+# Signals matching module processes (TERM -> wait up to 3s -> KILL), excluding $$.
+kill_module_procs() {
+    local scope=${1:-all} md=${2:-$MODDIR} pids sig i=0
+    for sig in TERM KILL; do
+        pids=$(ps -A -o pid,args 2>/dev/null | awk -v md="$md" -v sc="$scope" -v self="$$" '
+            $1 == self { next }
+            index($0, md "/bin/zwcv2.sh") || index($0, md "/bin/charger_wait") { print $1; next }
+            sc == "all" && (index($0, md "/service.sh") || index($0, md "/bin/watchdog.sh")) { print $1 }
+        ')
+        [ -n "$pids" ] || return 0
+        kill -"$sig" $pids 2>/dev/null
+        [ "$sig" = "KILL" ] && break
+        i=0
+        while [ "$i" -lt 15 ]; do
+            find_module_pids "$md"
+            if [ "$scope" = "children" ]; then
+                [ "$ZW_PID" = "0" ] && [ "$CW_PID" = "0" ] && return 0
+            else
+                [ "$SVC_PID" = "0" ] && [ "$ZW_PID" = "0" ] && [ "$WD_PID" = "0" ] && [ "$CW_PID" = "0" ] && return 0
+            fi
+            i=$((i + 1))
+            sleep 0.2 2>/dev/null || sleep 1
+        done
+    done
 }

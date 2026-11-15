@@ -1,13 +1,13 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.4.2-timer — 一加13 PJZ110 多协议用户态恒压控制器（timer reset）
-#   UFCS(15) / PPS(8) / SVOOC(14)；动态 cap；主动 CV_ONLY；FAILSAFE 地板锁存。
-#   控制节点：UFCS_CURR / PPS_CURR / VOOC_CURR+WIRED_FCC+WIRED_ICL
-#   清理节点：上述 5 个 + COOL_DOWN/FV_MAX/GAUGE_UPDATE + 4 个 DISABLE = 12
-#   UFCS_ENABLE=1 默认：UFCS 优先；=0：UFCS_DISABLE=1，PPS/SVOOC 由充电器选择。
+# zwcv2.sh v1.4.2-timer — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器（timer reset）
+#   UFCS(15) / PPS(8)；动态 cap；主动 CV_ONLY；FAILSAFE 地板锁存；SVOOC(14) 交还原厂。
+#   控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/DISABLE）
+#   清理节点：8 个模块活动节点 (VOT_NODES) + 4 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
+#   UFCS_ENABLE=1 默认：UFCS 优先；=0：UFCS_DISABLE=1，PPS/SVOOC 由充电器选择（仅控 PPS，SVOOC 由原厂控制）。
 #   功率自适应：按 min(adapter_power, cpa_power) 计算上限，受全局 CAP_MAX(默认12500, 500..13700)
-#   及协议封顶约束：PPS<=PPS_CAP_MAX(5000)、UFCS<=9100、SVOOC<=SVOOC_MAX_MA(默认9500)。
-#   UFCS/SVOOC 目标 4560mV；PPS 目标 PPS_SETPOINT=4480mV（<4500mV DT 回落点，已移除 PPS 5V）。
+#   及协议封顶约束：PPS<=PPS_CAP_MAX(5000)、UFCS<=UFCS_CAP_MAX(9100)。
+#   UFCS 目标 4560mV；PPS 目标 PPS_SETPOINT=4480mV（<4500mV DT 回落点，已移除 PPS 5V）。
 #   温控模型：<=50°C 走可定制折线降流；>=50°C(ENGAGE_MAX_TEMP=500) 释放全部节点并
 #   置 lcf_enable=0 完整交还原厂，降至 <=ENGAGE_RESUME_TEMP(480) 后恢复接管。
 #   FAILSAFE(4575mV)：电芯安全红线对全协议保持 4575mV，锁存优先级高于高温退出。
@@ -58,7 +58,6 @@ MAX_STEP_EMERG_PCT=8
 pid_integral=0
 pid_last_error=0
 pid_last_ms=0
-svooc_pid_ms=0
 target_current=0
 freeze_raise=0
 engaged=0
@@ -83,12 +82,8 @@ zero_ibat_hits=0
 write_fail=0
 last_chgtype=0
 ufcs_last=""
-svooc_cv_last=""
-svooc_unlock_last=""
-svooc_max_last=""
 fv_last=""
 gauge_last=""
-preset_override=0
 lcf_missing_logged=0
 high_temp_hold=0
 high_temp_logged=0
@@ -142,47 +137,15 @@ check_nodes() {
 }
 
 update_cap() {
-    local a=$g_adapter_power c=$g_cpa_power p cap
-    if ! is_num "$a" || ! is_num "$c"; then
+    if ! cap_for_proto "$g_chgtype" "$g_adapter_power" "$g_cpa_power" "$CAP_MAX" "$PPS_CAP_MAX"; then
         cap_current=0
         cap_valid=0
         return 1
     fi
-    if [ "$a" -le 0 ] || [ "$c" -le 0 ]; then
-        cap_current=0
-        cap_valid=0
-        return 1
+    if [ "$_proto_cap" -ne "$cap_current" ]; then
+        log "CAP proto=$g_chgtype power=$_proto_pow mW -> $_proto_cap mA"
     fi
-    p=$a
-    [ "$c" -lt "$p" ] && p=$c
-    cap_from_power "$p"
-    cap=$_cap
-    case "$g_chgtype" in
-        8)
-            [ "$cap" -gt "$CAP_MAX" ] && cap=$CAP_MAX
-            [ "$cap" -gt "$PPS_CAP_MAX" ] && cap=$PPS_CAP_MAX
-            ;;
-        15)
-            [ "$cap" -gt "$CAP_MAX" ] && cap=$CAP_MAX
-            [ "$cap" -gt 9100 ] && cap=9100
-            ;;
-        14)
-            [ "$cap" -gt "$CAP_MAX" ] && cap=$CAP_MAX
-            [ "$cap" -gt "$SVOOC_MAX_MA" ] && cap=$SVOOC_MAX_MA
-            ;;
-        *)
-            [ "$cap" -gt "$CAP_MAX" ] && cap=$CAP_MAX
-            ;;
-    esac
-    if [ "$cap" -le 0 ]; then
-        cap_current=0
-        cap_valid=0
-        return 1
-    fi
-    if [ "$cap" -ne "$cap_current" ]; then
-        log "CAP proto=$g_chgtype power=$p mW -> $cap mA"
-    fi
-    cap_current=$cap
+    cap_current=$_proto_cap
     cap_valid=1
     return 0
 }
@@ -212,18 +175,7 @@ compute_eff_thresholds() {
 }
 
 apply_ufcs_switch() {
-    if [ "$UFCS_ENABLE" = "1" ]; then
-        set_disable_node UFCS_DISABLE 0 || true
-    else
-        set_disable_node UFCS_DISABLE 1 || true
-    fi
-    set_disable_node PPS_DISABLE 0 || true
-    set_disable_node VOOC_DISABLE 0 || true
-    if [ "$SVOOC_CURVE_UNLOCK" = "1" ] && [ "$high_temp_hold" = "0" ]; then
-        lcf_set svooc_curve_soc0 1 || true
-    else
-        lcf_set svooc_curve_soc0 0 || true
-    fi
+    sync_protocol_disables "$UFCS_ENABLE"
 }
 
 apply_forces() {
@@ -248,18 +200,16 @@ release_all() {
     last_chgtype=0
     active_proto=0
     drop_limit_logged=0
-    svooc_pid_ms=0
     saw_high_v=0
     renegotiate_until_ms=0
 }
 
 write_current() {
-    local val=$1 raw_val ok=1
+    local val=$1 ok=1
     [ "$val" -lt 0 ] && val=0
     if [ "$cap_current" -gt 0 ] && [ "$val" -gt "$cap_current" ]; then
         val=$cap_current
     fi
-    raw_val=$val
     val=$(( val / VOTABLE_DIV ))
     case "$g_chgtype" in
         8)
@@ -269,19 +219,6 @@ write_current() {
         15)
             vset $VOT/UFCS_CURR/force_val "$val" || ok=0
             vset $VOT/UFCS_CURR/force_active 1 || ok=0
-            ;;
-        14)
-            vset $VOT/VOOC_CURR/force_val "$val" || ok=0
-            vset $VOT/VOOC_CURR/force_active 1 || ok=0
-            vset $VOT/WIRED_FCC/force_val "$val" || ok=0
-            vset $VOT/WIRED_FCC/force_active 1 || ok=0
-            vset $VOT/WIRED_ICL/force_val "$val" || ok=0
-            vset $VOT/WIRED_ICL/force_active 1 || ok=0
-            if [ "$SVOOC_CV_ENABLE" = "1" ]; then
-                lcf_set svooc_curr_ma "$raw_val" || true
-            else
-                lcf_set svooc_curr_ma 0 || true
-            fi
             ;;
         *)
             log "WRITE unsupported chgtype=$g_chgtype"
@@ -296,17 +233,11 @@ write_current() {
     return 0
 }
 
-derate_ceiling() {
-    local t=$1 cap=${2:-$cap_current}
-    derate_ceiling_calc "$t" "$cap" "$CAP_MAX" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
-    echo "$_ceil"
-}
-
-# PPS 的 vbus 跟随 2×vbat（低 SOC 只有 7–8V）；UFCS/SVOOC 为 ~9–11V。
+# PPS 的 vbus 跟随 2×vbat（低 SOC 只有 7–8V）；UFCS 为 ~9–11V。
 high_v_mv() {
     case "$g_chgtype" in
         8) echo 5500 ;;
-        14|15) echo 8000 ;;
+        15) echo 8000 ;;
         *) echo 5000 ;;
     esac
 }
@@ -323,11 +254,7 @@ set_cv_only() {
         cv_only=1
         if [ "$engaged" = "1" ]; then
             if [ "$target_current" -gt "$g_ibat_ma" ]; then
-                if [ "$g_chgtype" = "14" ] && [ "$SVOOC_CV_ENABLE" = "1" ]; then
-                    target_current=$(( (g_ibat_ma / SVOOC_STEP_MA) * SVOOC_STEP_MA ))
-                else
-                    target_current=$g_ibat_ma
-                fi
+                target_current=$g_ibat_ma
             fi
             if [ "$target_current" -gt "$cap_current" ]; then
                 target_current=$cap_current
@@ -336,7 +263,6 @@ set_cv_only() {
                 target_current=300
             fi
             write_current "$target_current"
-            svooc_pid_ms=$(now_ms)
         fi
         if [ "$engaged" = "1" ]; then
             log "CV_ONLY soc=$g_soc vbat=$g_vbat_mv target=$target_current (no raise)"
@@ -351,29 +277,17 @@ set_initial_target() {
     local ceiling
     derate_ceiling_calc "$g_temp" "$cap_current" "$CAP_MAX" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
     ceiling=$_ceil
-    if [ "$g_chgtype" = "14" ] && [ "$SVOOC_CV_ENABLE" = "0" ]; then
-        if [ "$cv_only" = "0" ]; then
-            target_current=$ceiling
-        else
-            target_current=$g_ibat_ma
-            [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
-        fi
-    else
-        target_current=$g_ibat_ma
-        if [ "$g_chgtype" = "14" ]; then
-            target_current=$(( (target_current / SVOOC_STEP_MA) * SVOOC_STEP_MA ))
-        fi
-        [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ] && target_current=1200
-        [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
-    fi
+    target_current=$g_ibat_ma
+    [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ] && target_current=1200
+    [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
     [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
     [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
     [ "$target_current" -lt 0 ] && target_current=0
 }
 
-# Shared PID step: pid_step <dt_ms> <mode: svooc|pct> -> updates target_current, sets _pid_adjust & _pid_write
+# Shared PID step: pid_step <dt_ms> -> updates target_current, sets _pid_adjust & _pid_write
 pid_step() {
-    local dt_s=$1 mode=$2 deriv p adjust next_curr
+    local dt_s=$1 deriv p adjust next_curr
     _pid_adjust=0
     _pid_write=0
     [ "$dt_s" -le 0 ] && dt_s=1
@@ -407,20 +321,9 @@ pid_step() {
         _pid_write=1
         return 0
     elif [ "$adjust" != "0" ]; then
-        if [ "$mode" = "svooc" ]; then
-            if [ "$adjust" -gt 0 ]; then
-                next_curr=$(( target_current + SVOOC_STEP_MA ))
-                if [ ! -w "$LCF_PARAM_DIR/svooc_curr_ma" ] && [ "$next_curr" -gt 7300 ] && [ "$next_curr" -le 7500 ]; then
-                    next_curr=7600
-                fi
-            else
-                next_curr=$(( target_current - SVOOC_STEP_MA ))
-            fi
-        else
-            next_curr=$(( target_current * (100 + adjust) / 100 ))
-            [ "$adjust" -gt 0 ] && [ "$next_curr" -le "$target_current" ] && next_curr=$((target_current + 1))
-            [ "$adjust" -lt 0 ] && [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
-        fi
+        next_curr=$(( target_current * (100 + adjust) / 100 ))
+        [ "$adjust" -gt 0 ] && [ "$next_curr" -le "$target_current" ] && next_curr=$((target_current + 1))
+        [ "$adjust" -lt 0 ] && [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
         target_current=$next_curr
         if [ "$cv_only" = "0" ] && [ "$target_current" -lt 500 ]; then
             target_current=500
@@ -468,7 +371,7 @@ timer_reset() {
             if fetch; then
                 [ "$g_online" = "0" ] && break
                 case "$g_chgtype" in
-                    8|14|15)
+                    8|15)
                         if v_high_ok; then
                             renego_ok=1
                             saw_high_v=1
@@ -525,25 +428,20 @@ enforce_ufcs_failclosed() {
 
 load_conf() {
     conf_parse_file "$CONF"
-    preset_override=$PRESET_OVERRIDE
     enforce_ufcs_failclosed
 }
 
 load_conf
 ufcs_last=$UFCS_ENABLE
-svooc_cv_last=$SVOOC_CV_ENABLE
-svooc_unlock_last=$SVOOC_CURVE_UNLOCK
-svooc_max_last=$SVOOC_MAX_MA
 fv_last=$FV_TARGET
 gauge_last=$GAUGE_RATE
-lcf_set svooc_max_ma "$SVOOC_MAX_MA" || true
 
 if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
 
-log "zwcv2 v1.4.2-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX svooc_cv=$SVOOC_CV_ENABLE svooc_unlock=$SVOOC_CURVE_UNLOCK svooc_max=$SVOOC_MAX_MA svooc_int_ms=$SVOOC_PID_INTERVAL_MS svooc_step=$SVOOC_STEP_MA div=$VOTABLE_DIV"
+log "zwcv2 v1.4.2-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
@@ -563,27 +461,6 @@ while true; do
         else
             log "UFCS_ENABLE=$UFCS_ENABLE changed during high_temp_hold (deferred)"
         fi
-    fi
-    if [ "$SVOOC_CURVE_UNLOCK" != "$svooc_unlock_last" ]; then
-        svooc_unlock_last=$SVOOC_CURVE_UNLOCK
-        if [ "$high_temp_hold" = "0" ]; then
-            apply_ufcs_switch
-        fi
-        log "SVOOC_CURVE_UNLOCK=$SVOOC_CURVE_UNLOCK changed"
-    fi
-    if [ "$SVOOC_CV_ENABLE" != "$svooc_cv_last" ]; then
-        svooc_cv_last=$SVOOC_CV_ENABLE
-        if [ "$SVOOC_CV_ENABLE" = "0" ]; then
-            lcf_set svooc_curr_ma 0 || true
-        else
-            svooc_pid_ms=$(now_ms)
-        fi
-        log "SVOOC_CV_ENABLE=$SVOOC_CV_ENABLE changed"
-    fi
-    if [ "$SVOOC_MAX_MA" != "$svooc_max_last" ]; then
-        svooc_max_last=$SVOOC_MAX_MA
-        lcf_set svooc_max_ma "$SVOOC_MAX_MA" || true
-        log "SVOOC_MAX_MA=$SVOOC_MAX_MA synced"
     fi
     if [ "$FV_TARGET" != "$fv_last" ]; then
         fv_last=$FV_TARGET
@@ -639,7 +516,7 @@ while true; do
     now=$(now_ms)
     if [ "$engaged" = "1" ] && [ "$now" -lt "$renegotiate_until_ms" ]; then
         case "$g_chgtype" in
-            8|14|15)
+            8|15)
                 if [ "$cap_valid" != "1" ]; then
                     sleep 1
                     continue
@@ -664,23 +541,13 @@ while true; do
                 vset $VOT/UFCS_CURR/force_active 0
                 vset $VOT/UFCS_CURR/force_val 0
                 ;;
-            14)
-                vset $VOT/VOOC_CURR/force_active 0
-                vset $VOT/VOOC_CURR/force_val 0
-                vset $VOT/WIRED_FCC/force_active 0
-                vset $VOT/WIRED_FCC/force_val 0
-                vset $VOT/WIRED_ICL/force_active 0
-                vset $VOT/WIRED_ICL/force_val 0
-                lcf_set svooc_curr_ma 0 || true
-                svooc_pid_ms=$(now_ms)
-                ;;
         esac
         log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
         last_chgtype=$g_chgtype
         if [ "$engaged" = "1" ]; then
             active_proto=$g_chgtype
             case "$g_chgtype" in
-                8|14|15)
+                8|15)
                     [ "$cap_valid" = "1" ] && { write_current "$target_current" || continue; }
                     ;;
             esac
@@ -743,7 +610,7 @@ while true; do
     fi
 
     case "$g_chgtype" in
-        8|14|15) : ;;
+        8|15) : ;;
         *)
             if [ "$engaged" = "1" ]; then
                 log "unsupported protocol type=$g_chgtype -> release"
@@ -784,7 +651,6 @@ while true; do
         pid_integral=0
         pid_last_error=0
         pid_last_ms=$(now_ms)
-        svooc_pid_ms=$pid_last_ms
         write_current "$target_current" || continue
         engaged=1
         active_proto=$g_chgtype
@@ -814,13 +680,12 @@ while true; do
         zero_ibat_hits=0
     fi
 
-    # timer reset：每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS/SVOOC，
+    # timer reset：每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS（禁止对 PPS 触发），
     # mmi_charging_enable 0 -> pulse -> 1 后等待快速充电恢复，不误记 BUS_DROP。
-    if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] && [ "$g_vbat_mv" -lt $((eff_setpoint - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" != "8" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ]; then
+    if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] && [ "$g_vbat_mv" -lt $((eff_setpoint - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" = "15" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ]; then
         if [ $(( $(now_ms) - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
             timer_reset
             pid_last_ms=$(now_ms)
-            svooc_pid_ms=$pid_last_ms
             continue
         fi
     fi
@@ -835,7 +700,6 @@ while true; do
         write_current "$target_current" || continue
         pid_integral=0
         freeze_raise=1
-        svooc_pid_ms=$(now_ms)
         log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
         if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ] && [ "$failsafe_latched" = "0" ]; then
@@ -863,7 +727,6 @@ while true; do
         write_current "$target_current" || continue
         pid_integral=0
         freeze_raise=1
-        svooc_pid_ms=$(now_ms)
         log "HARD_RED vbat=$g_vbat_mv red=$eff_hard_red -> target=$target_current (raise frozen)"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HARD_RED"
         sleep 0.5
@@ -911,7 +774,6 @@ while true; do
     if [ "$target_current" -gt "$ceiling" ]; then
         target_current=$ceiling
         write_current "$target_current" || continue
-        svooc_pid_ms=$(now_ms)
         log "TEMP_DERATE t=$g_temp -> ceiling=$ceiling mA target=$target_current"
     fi
 
@@ -932,7 +794,6 @@ while true; do
         [ "$target_current" -lt 0 ] && target_current=0
         pid_integral=0
         freeze_raise=1
-        svooc_pid_ms=$now
         write_current "$target_current" || continue
         log "EMERG vbat=$g_vbat_mv vmax=$eff_volt_max exceed=$exceed mV step=$step_pct percent -> $target_current"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,EMERG"
@@ -940,45 +801,11 @@ while true; do
         continue
     fi
 
-    if [ "$g_chgtype" = "14" ]; then
-        if [ "$SVOOC_CV_ENABLE" = "1" ]; then
-            if [ "$target_current" -gt "$cap_current" ]; then
-                target_current=$cap_current
-                write_current "$target_current" || continue
-                svooc_pid_ms=$now
-            fi
-            svooc_dt_ms=$(( now - svooc_pid_ms ))
-            if [ "$svooc_dt_ms" -ge "$SVOOC_PID_INTERVAL_MS" ]; then
-                [ "$svooc_dt_ms" -le 0 ] && svooc_dt_ms=1
-                svooc_pid_ms=$now
-                pid_step "$svooc_dt_ms" svooc
-                if [ "$_pid_write" = "1" ]; then
-                    write_current "$target_current" || continue
-                fi
-                csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,svooc_adj=$_pid_adjust err=$error int=$pid_integral"
-            else
-                csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,SVOOC_HOLD dt=$svooc_dt_ms"
-            fi
-        else
-            if [ "$cv_only" = "1" ]; then
-                [ "$g_ibat_ma" -lt "$target_current" ] && target_current=$g_ibat_ma
-                [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
-                [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-                [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
-            elif [ "$freeze_raise" = "0" ]; then
-                target_current=$ceiling
-                [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-            fi
-            write_current "$target_current" || continue
-            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,SVOOC_DIRECT"
-        fi
-    else
-        pid_step "$dt_ms" pct
-        if [ "$_pid_write" = "1" ]; then
-            write_current "$target_current" || continue
-        fi
-        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,adj=$_pid_adjust err=$error int=$pid_integral"
+    pid_step "$dt_ms"
+    if [ "$_pid_write" = "1" ]; then
+        write_current "$target_current" || continue
     fi
+    csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,adj=$_pid_adjust err=$error int=$pid_integral"
 
     if [ "$g_vbat_mv" -ge "$eff_stop" ]; then
         sleep 0.2
