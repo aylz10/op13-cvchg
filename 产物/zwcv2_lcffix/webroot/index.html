@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -138,31 +138,15 @@
         <div class="miuix-row">
           <div class="row-text">
             <b>UFCS 协议优先 (UFCS_ENABLE)</b>
-            <span id="ufcsHint">开：优先 UFCS 100W/33W；关：禁 UFCS，走 SVOOC/PPS（需拔插）</span>
+            <span id="ufcsHint">开：优先 UFCS 100W/33W；关：禁 UFCS，由充电器握手 PPS（受控）或原厂协议（需拔插）</span>
           </div>
           <button class="miuix-switch" id="ufcsSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
 
         <div class="miuix-row">
           <div class="row-text">
-            <b>SVOOC 恒压步进 PID (SVOOC_CV_ENABLE)</b>
-            <span id="svoocCvHint">开：6s 步进恒压+lcffix 直控，平滑退流防撞停；关：原厂或直写</span>
-          </div>
-          <button class="miuix-switch" id="svoocCvSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
-        </div>
-
-        <div class="miuix-row">
-          <div class="row-text">
-            <b>SVOOC 高 SOC 曲线解锁 (SVOOC_CURVE_UNLOCK)</b>
-            <span id="svoocUnlockHint">通过 lcffix 解锁高 SOC 原厂阶梯限流，延长大电流窗口</span>
-          </div>
-          <button class="miuix-switch" id="svoocUnlockSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
-        </div>
-
-        <div class="miuix-row">
-          <div class="row-text">
             <b>Timer Reset 周期伪插拔</b>
-            <span id="timerResetHint">仅 UFCS / SVOOC 生效：周期短脉冲防止 270min 超时断充</span>
+            <span id="timerResetHint">仅 UFCS 生效（不对 PPS 触发）：周期短脉冲防止 270min 超时断充</span>
           </div>
           <button class="miuix-switch" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
@@ -178,7 +162,7 @@
         <div class="action-grid">
           <button class="miuix-btn tinted" id="restartSvcBtn" type="button">重启控制服务</button>
           <button class="miuix-btn danger-tinted" id="stopClearBtn" type="button">停用并释放节点</button>
-          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">仅清 12 节点/MMI</button>
+          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">仅清强控节点/MMI</button>
           <button class="miuix-btn neutral" id="resetConfBtn" type="button">恢复默认配置</button>
         </div>
       </section>
@@ -241,7 +225,7 @@
         <div class="card-head">
           <div>
             <h2>电流封顶、CV_ONLY 与重接管</h2>
-            <p>CAP_MAX 为全局上限，运行中另叠加 UFCS≤9100 / PPS≤PPS_CAP_MAX / SVOOC≤SVOOC_MAX_MA 与协议功率查表封顶</p>
+            <p>CAP_MAX 为全局上限，运行中另叠加 UFCS≤9100 / PPS≤PPS_CAP_MAX 与协议功率查表封顶</p>
           </div>
         </div>
         <div class="form-grid">
@@ -271,31 +255,8 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>SVOOC 恒压步进参数</h2>
-            <p>控制 lcffix 内核直控步长、节拍与最大直控电流</p>
-          </div>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>PID 间隔 INTERVAL (ms, 2000–15000)</span>
-            <input id="inSvoocInterval" type="number" step="500" min="2000" max="15000">
-          </label>
-          <label class="field">
-            <span>步进量 STEP_MA (mA, 50–500)</span>
-            <input id="inSvoocStep" type="number" step="10" min="50" max="500">
-          </label>
-          <label class="field">
-            <span>直控上限 MAX_MA (mA, 300–12500)</span>
-            <input id="inSvoocMaxMa" type="number" step="100" min="300" max="12500">
-          </label>
-        </div>
-      </section>
-
-      <section class="miuix-card">
-        <div class="card-head">
-          <div>
             <h2>Timer Reset 实验参数</h2>
-            <p>仅 UFCS / SVOOC 且低于目标电压余量时触发（含重协商宽限防误判）</p>
+            <p>仅 UFCS 且低于目标电压余量时触发（不对 PPS 触发，含重协商宽限防误判）</p>
           </div>
         </div>
         <div class="form-grid">
@@ -376,7 +337,7 @@
         </div>
         <div class="form-grid" id="hvFields">
           <label class="field">
-            <span>UFCS/SVOOC 目标 SETPOINT (mV)</span>
+            <span>UFCS 目标 SETPOINT (mV)</span>
             <input id="inSetpoint" type="number" step="5" min="4300" max="4585" disabled>
           </label>
           <label class="field">
@@ -393,7 +354,7 @@
           </label>
           <label class="field">
             <span>停升区 STOP_ZONE (mV)</span>
-            <input id="inStopZone" type="number" step="5" min="4200" max="4584" disabled>
+            <input id="inStopZone" type="number" step="5" min="4201" max="4584" disabled>
           </label>
           <label class="field">
             <span>急降阈值 VOLT_MAX (mV)</span>
@@ -445,8 +406,6 @@
           <div class="kv-cell"><span>LCF 拦截 forced</span><b id="lcfForced">—</b></div>
           <div class="kv-cell"><span>漏挡 nmissed</span><b id="lcfNmissed">—</b></div>
           <div class="kv-cell"><span>电池健康 / 容量</span><b id="battInfo">—</b></div>
-          <div class="kv-cell"><span>SVOOC 直控 (curr / max)</span><b id="svoocCurrMax">—</b></div>
-          <div class="kv-cell"><span>SVOOC 曲线 / 拦截</span><b id="svoocStatInfo">—</b></div>
         </div>
 
         <div class="miuix-row compact">
@@ -469,7 +428,7 @@
         <div class="card-head">
           <div>
             <h2>Votable 节点与 MMI 监视</h2>
-            <p>12 个核心强控节点实时状态</p>
+            <p id="nodesSubtitle">8 个核心强控节点实时状态</p>
           </div>
           <button class="text-btn" id="reloadNodesBtn" type="button">刷新节点</button>
         </div>
@@ -610,6 +569,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

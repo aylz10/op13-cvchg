@@ -19,7 +19,7 @@
     "4": "DCP 5V",
     "6": "PD (不接管)",
     "8": "PPS",
-    "14": "SVOOC",
+    "14": "SVOOC (不接管)",
     "15": "UFCS"
   };
 
@@ -81,8 +81,9 @@
   var moduleDir = resolveModuleDir();
   var cbSeq = 0;
   var toastTimer = null;
-  var pollTimer = null;
   var polling = false;
+  var statusGen = 0;
+  var mutationGen = 0;
   var modalCallback = null;
   var lastNoticeKey = null;
   var lastCurveKey = null;
@@ -209,7 +210,12 @@
       toast("数值格式无效: " + label);
       return null;
     }
-    return Math.round(n * (scale || 1));
+    var val = Math.round(n * (scale || 1));
+    if (!isFinite(val) || val < 0 || val > 1e12) {
+      toast("数值超出允许范围: " + label);
+      return null;
+    }
+    return val;
   }
 
   function setBusy(on) {
@@ -300,14 +306,14 @@
     if (d.CTL_PHASE === "high_temp") {
       var mxT = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
       var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
-      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），12 节点已清零且关闭 lcffix，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
+      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭 lcffix，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
     }
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
       addNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
     }
     if (d.CFG_UFCS_ENABLE === "0" && d.WIRED_ONLINE === "1" && d.CHARGE_TYPE === "15") {
-      addNotice("warn", "UFCS 已配置禁用但当前仍处于 UFCS 握手，请物理拔插充电器以重新握手 SVOOC/PPS。");
+      addNotice("warn", "UFCS 已配置禁用但当前仍处于 UFCS 握手，请物理拔插充电器以重新握手 PPS 或原厂协议。");
     }
     if (d.CFG_PRESET_OVERRIDE === "1" && d.CFG_TEMP_PRESET !== "custom") {
       addNotice("info", "检测到 zwcv1.conf 存在未注释的曲线覆盖项，当前温度拐点已被手动覆盖。");
@@ -473,8 +479,6 @@
 
     // Overview Switches
     setSwitch("ufcsSwitch", d.CFG_UFCS_ENABLE === "1");
-    setSwitch("svoocCvSwitch", d.CFG_SVOOC_CV_ENABLE !== "0");
-    setSwitch("svoocUnlockSwitch", d.CFG_SVOOC_CURVE_UNLOCK !== "0");
     setSwitch("timerResetSwitch", d.CFG_TIMER_RESET_ENABLE === "1");
     $("ufcsSwitch").disabled = (d.LCF_LOADED !== "1" || (d.LCF_ENABLE !== "Y" && d.CTL_PHASE !== "high_temp")) && d.CFG_UFCS_ENABLE === "1";
 
@@ -495,15 +499,6 @@
     $("lcfForced").textContent = d.LCF_FORCED || "0";
     $("lcfNmissed").textContent = d.LCF_NMISSED || "0";
     $("battInfo").textContent = (d.BATT_SOH || "—") + "% · " + (d.BATT_RM || "—") + "/" + (d.BATT_FCC || "—") + " mAh";
-    if ($("svoocCurrMax")) {
-      $("svoocCurrMax").textContent = valOr(d.SVOOC_CURR_MA, "0") + " / " + valOr(d.SVOOC_MAX_MA, "0") + " mA";
-    }
-    if ($("svoocStatInfo")) {
-      var ss = String(d.SVOOC_STAT || "").trim().split(/\s+/);
-      var cdForced = ss.length > 1 ? ss[1] : "0";
-      var crvForced = ss.length > 4 ? ss[4] : "0";
-      $("svoocStatInfo").textContent = "soc0=" + valOr(d.SVOOC_CURVE_SOC0, "0") + "% · cd=" + cdForced + " crv=" + crvForced;
-    }
     setSwitch("lcfEnableSwitch", d.LCF_ENABLE === "Y");
     setSwitch("lcfDebugSwitch", d.LCF_DEBUG === "Y");
     $("lcfEnableSwitch").disabled = d.LCF_LOADED !== "1";
@@ -511,6 +506,27 @@
 
     if (!state.dirty) {
       fillTuningForm(d);
+    } else {
+      syncCurveSectionUi(d, false);
+    }
+  }
+
+  function syncCurveSectionUi(d, updateValues) {
+    var isCustom = d.CFG_TEMP_PRESET === "custom";
+    $("customCurveDesc").textContent = isCustom
+      ? "当前为自定义温控曲线，保存后立即生效（最高 50°C）"
+      : "当前使用预设「" + d.CFG_TEMP_PRESET + "」；切到自定义即可修改";
+    $("switchCustomBtn").hidden = isCustom;
+
+    var curveInputs = $("customCurveFields").querySelectorAll("input");
+    for (var i = 0; i < curveInputs.length; i++) curveInputs[i].disabled = !isCustom;
+
+    if (updateValues || !isCustom) {
+      $("inTlo").value = (num(d.CFG_TEMP_DERATE_TLO, 410) / 10).toFixed(1);
+      $("inTmid").value = (num(d.CFG_TEMP_DERATE_TMID, 450) / 10).toFixed(1);
+      $("inThi").value = (num(d.CFG_TEMP_DERATE_THI, 500) / 10).toFixed(1);
+      $("inIstar").value = valOr(d.CFG_DERATE_I_STAR, 4877);
+      $("inFloor").value = valOr(d.CFG_DERATE_FLOOR_MA, 910);
     }
   }
 
@@ -529,20 +545,7 @@
   }
 
   function fillTuningForm(d) {
-    var isCustom = d.CFG_TEMP_PRESET === "custom";
-    $("customCurveDesc").textContent = isCustom
-      ? "当前为自定义温控曲线，保存后立即生效（最高 50°C）"
-      : "当前使用预设「" + d.CFG_TEMP_PRESET + "」；切到自定义即可修改";
-    $("switchCustomBtn").hidden = isCustom;
-
-    $("inTlo").value = (num(d.CFG_TEMP_DERATE_TLO, 410) / 10).toFixed(1);
-    $("inTmid").value = (num(d.CFG_TEMP_DERATE_TMID, 450) / 10).toFixed(1);
-    $("inThi").value = (num(d.CFG_TEMP_DERATE_THI, 500) / 10).toFixed(1);
-    $("inIstar").value = valOr(d.CFG_DERATE_I_STAR, 4877);
-    $("inFloor").value = valOr(d.CFG_DERATE_FLOOR_MA, 910);
-
-    var curveInputs = $("customCurveFields").querySelectorAll("input");
-    for (var i = 0; i < curveInputs.length; i++) curveInputs[i].disabled = !isCustom;
+    syncCurveSectionUi(d, true);
 
     $("inEngageMaxTemp").value = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
     $("inEngageResumeTemp").value = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
@@ -552,10 +555,6 @@
     $("inSocCv").value = valOr(d.CFG_SOC_CV_ONLY, 85);
     $("inVbatCv").value = valOr(d.CFG_VBAT_CV_ONLY, 4560);
     $("inMaxReengage").value = valOr(d.CFG_MAX_REENGAGE, 3);
-
-    $("inSvoocInterval").value = valOr(d.CFG_SVOOC_PID_INTERVAL_MS, 6000);
-    $("inSvoocStep").value = valOr(d.CFG_SVOOC_STEP_MA, 100);
-    $("inSvoocMaxMa").value = valOr(d.CFG_SVOOC_MAX_MA, 9500);
 
     $("inTrInterval").value = valOr(d.CFG_TIMER_RESET_INTERVAL, 180);
     $("inTrSoc").value = valOr(d.CFG_TIMER_RESET_SOC, 80);
@@ -584,11 +583,14 @@
     $("saveConfBtn").disabled = !on;
   }
 
-  async function loadStatus() {
-    if (polling) return;
+  async function loadStatus(force) {
+    if (polling && !force) return;
     polling = true;
+    var myStatusGen = ++statusGen;
+    var startMutGen = mutationGen;
     try {
       var res = await execAsync(sh("status"));
+      if (myStatusGen !== statusGen || startMutGen !== mutationGen) return;
       var kv = parseKV(res.out);
       if (kv.RESULT === "ok") {
         renderStatus(kv);
@@ -598,13 +600,14 @@
         renderNotices({});
       }
     } finally {
-      polling = false;
+      if (myStatusGen === statusGen) polling = false;
     }
   }
 
   async function applyConfPairs(pairs, opts) {
     opts = opts || {};
     if (!opts.quiet) setBusy(true);
+    mutationGen++;
     try {
       var res = await execAsync(sh("set_conf " + pairs.join(" ")));
       var kv = parseKV(res.out);
@@ -615,13 +618,13 @@
           toast("配置已应用并生效");
         }
         if (!opts.keepDirty) setDirty(false);
-        await loadStatus();
+        await loadStatus(true);
         return true;
       } else {
         var code = kv.CODE || res.err;
         var baseErr = ERR_MAP[code] || ("保存失败: " + code);
         toast(kv.DETAIL ? (baseErr + " (" + kv.DETAIL + ")") : baseErr);
-        if (opts.revertOnFail) await loadStatus();
+        if (opts.revertOnFail) await loadStatus(true);
         return false;
       }
     } finally {
@@ -671,6 +674,10 @@
       var n = favs[j];
       var eff = effMap[n.name] || "NA";
       appendNodeRow(n.name, n.fa === "1", "force=", n.fa + ":" + n.fv, " · eff=" + eff);
+    }
+    var subEl = $("nodesSubtitle");
+    if (subEl && favs.length > 0) {
+      subEl.textContent = favs.length + " 个核心强控节点实时状态";
     }
     if (!host.childNodes.length) {
       var empty = document.createElement("div");
@@ -750,7 +757,7 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|CAP |CV_ONLY|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_RESUME|SVOOC_|TIMER_RESET|TERMINATE|PROTO_SWITCH|UFCS_ENABLE|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|CAP |CV_ONLY|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_RESUME|TIMER_RESET|TERMINATE|PROTO_SWITCH|UFCS_ENABLE|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
         if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP/.test(l)) filtered.push(l);
       } else {
@@ -1255,7 +1262,7 @@
     }
 
     $("refreshBtn").addEventListener("click", function () {
-      loadStatus();
+      loadStatus(true);
       if (state.tab === "diag") { loadDiag(true); }
       toast("已刷新");
     });
@@ -1266,7 +1273,7 @@
       segs[s].addEventListener("click", function () {
         var preset = this.getAttribute("data-preset");
         if (preset === "custom") {
-          applyConfPairs(["TEMP_PRESET=custom"]).then(function (ok) {
+          applyConfPairs(["TEMP_PRESET=custom"], { keepDirty: state.dirty }).then(function (ok) {
             if (ok) switchTab("tuning");
           });
           return;
@@ -1296,15 +1303,7 @@
     }
 
     $("switchCustomBtn").addEventListener("click", function () {
-      applyConfPairs(["TEMP_PRESET=custom"], { keepDirty: state.dirty }).then(function (ok) {
-        if (ok && state.status) {
-          state.status.CFG_TEMP_PRESET = "custom";
-          var curveInputs = $("customCurveFields").querySelectorAll("input");
-          for (var i = 0; i < curveInputs.length; i++) curveInputs[i].disabled = false;
-          $("switchCustomBtn").hidden = true;
-          $("customCurveDesc").textContent = "当前为自定义温控曲线，保存后立即生效（最高 50°C）";
-        }
-      });
+      applyConfPairs(["TEMP_PRESET=custom"], { keepDirty: state.dirty });
     });
 
     // Overview Switches (optimistic UI, isolated from Tab 2 dirty state)
@@ -1314,22 +1313,6 @@
       setSwitch("ufcsSwitch", next === "1");
       state.status.CFG_UFCS_ENABLE = next;
       applyConfPairs(["UFCS_ENABLE=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
-    });
-
-    $("svoocCvSwitch").addEventListener("click", function () {
-      if (!state.status) return;
-      var next = state.status.CFG_SVOOC_CV_ENABLE === "0" ? "1" : "0";
-      setSwitch("svoocCvSwitch", next === "1");
-      state.status.CFG_SVOOC_CV_ENABLE = next;
-      applyConfPairs(["SVOOC_CV_ENABLE=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
-    });
-
-    $("svoocUnlockSwitch").addEventListener("click", function () {
-      if (!state.status) return;
-      var next = state.status.CFG_SVOOC_CURVE_UNLOCK === "0" ? "1" : "0";
-      setSwitch("svoocUnlockSwitch", next === "1");
-      state.status.CFG_SVOOC_CURVE_UNLOCK = next;
-      applyConfPairs(["SVOOC_CURVE_UNLOCK=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
     });
 
     $("timerResetSwitch").addEventListener("click", function () {
@@ -1342,23 +1325,25 @@
 
     // Service actions
     $("restartSvcBtn").addEventListener("click", function () {
-      openModal("重启控制服务", "将停止当前控制器并清理 12 个强控节点后拉起 service.sh（开机缓冲约 25 秒）。是否继续？", async function () {
+      openModal("重启控制服务", "将停止当前控制器并清理全部强控节点后拉起 service.sh（开机缓冲约 25 秒）。是否继续？", async function () {
         setBusy(true);
+        mutationGen++;
         try {
           await execAsync(sh("restart_service"));
           toast("服务已重启，约 25 秒后重新接入监听");
-          setTimeout(loadStatus, 1500);
+          setTimeout(function () { loadStatus(true); }, 1500);
         } finally { setBusy(false); }
       });
     });
 
     $("stopClearBtn").addEventListener("click", function () {
-      openModal("停用控充并释放节点", "将停止所有后台服务、清零全部 12 个 votable 节点并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", async function () {
+      openModal("停用控充并释放节点", "将停止所有后台服务、清零全部强控 votable 节点并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", async function () {
         setBusy(true);
+        mutationGen++;
         try {
           await execAsync(sh("stop_and_clear"));
           toast("已停用控充并释放全部强控节点");
-          await loadStatus();
+          await loadStatus(true);
         } finally { setBusy(false); }
       });
     });
@@ -1367,19 +1352,20 @@
       setBusy(true);
       try {
         await execAsync(sh("clear_forces"));
-        toast("已清理 12 个 votable 节点并恢复 mmi=1");
+        toast("已清理全部强控节点并恢复 mmi=1");
         if (state.tab === "diag") loadNodes();
       } finally { setBusy(false); }
     });
 
     $("resetConfBtn").addEventListener("click", function () {
-      openModal("恢复默认配置", "将把 zwcv1.conf 重置为 v1.4.2-timer 默认参数（balanced + UFCS_ENABLE=1）。确认重置？", async function () {
+      openModal("恢复默认配置", "将把 zwcv1.conf 重置为默认参数（balanced + UFCS_ENABLE=1）。确认重置？", async function () {
         setBusy(true);
+        mutationGen++;
         try {
           await execAsync(sh("reset_conf"));
           state.dirty = false;
           toast("已恢复默认配置");
-          await loadStatus();
+          await loadStatus(true);
         } finally { setBusy(false); }
       });
     });
@@ -1406,9 +1392,6 @@
         ["SOC_CV_ONLY", "inSocCv", "SOC_CV_ONLY", 1],
         ["VBAT_CV_ONLY", "inVbatCv", "VBAT_CV_ONLY", 1],
         ["MAX_REENGAGE", "inMaxReengage", "MAX_REENGAGE", 1],
-        ["SVOOC_PID_INTERVAL_MS", "inSvoocInterval", "SVOOC_PID_INTERVAL_MS", 1],
-        ["SVOOC_STEP_MA", "inSvoocStep", "SVOOC_STEP_MA", 1],
-        ["SVOOC_MAX_MA", "inSvoocMaxMa", "SVOOC_MAX_MA", 1],
         ["TIMER_RESET_INTERVAL", "inTrInterval", "TIMER_RESET_INTERVAL", 1],
         ["TIMER_RESET_SOC", "inTrSoc", "TIMER_RESET_SOC", 1],
         ["TIMER_RESET_MAX", "inTrMax", "TIMER_RESET_MAX", 1],
@@ -1482,19 +1465,21 @@
       if (currentlyOn) {
         openModal("关闭 LCF 屏蔽", "关闭 lcf_enable 后，若当前 UFCS_ENABLE=0 会自动恢复 UFCS_ENABLE=1，防止无 LCF 保护下断充。确认关闭？", async function () {
           setBusy(true);
+          mutationGen++;
           try {
             await execAsync(sh("set_lcf enable 0"));
             toast("已关闭 lcf_enable");
-            await loadStatus();
+            await loadStatus(true);
           } finally { setBusy(false); }
         });
       } else {
         (async function () {
           setBusy(true);
+          mutationGen++;
           try {
             await execAsync(sh("set_lcf enable 1"));
             toast("已启用 lcf_enable");
-            await loadStatus();
+            await loadStatus(true);
           } finally { setBusy(false); }
         })();
       }
@@ -1504,10 +1489,11 @@
       if (!state.status) return;
       var next = state.status.LCF_DEBUG === "Y" ? "0" : "1";
       setBusy(true);
+      mutationGen++;
       try {
         await execAsync(sh("set_lcf debug " + next));
         toast(next === "1" ? "已开启 LCF 内核调试日志" : "已关闭 LCF 内核调试日志");
-        await loadStatus();
+        await loadStatus(true);
       } finally { setBusy(false); }
     });
 
@@ -1623,8 +1609,8 @@
 
   initTheme();
   bindEvents();
-  loadStatus();
-  pollTimer = setInterval(function () {
-    if (!document.hidden && state.tab === "overview") loadStatus();
+  loadStatus(true);
+  setInterval(function () {
+    if (!document.hidden && state.tab === "overview") loadStatus(false);
   }, POLL_MS);
 })();
