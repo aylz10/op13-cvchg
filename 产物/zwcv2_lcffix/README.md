@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.4.2-timer
+# 恒压充电模块（KernelSU / Magisk）v1.5.0-ladder
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -7,65 +7,88 @@
 
 ## 核心特性
 
-1. **UFCS / PPS 双协议恒压控制与协议上限（已移除 SVOOC 控制）**
-   - **UFCS (`charge_type=15`)**：主目标 `SETPOINT=4560 mV`，动态 cap 查表上限 `min(CAP_MAX, UFCS_CAP_MAX=9100 mA)`，`FV_TARGET=4500 mV`（默认）。
-   - **PPS (`charge_type=8`)**：专用目标 `PPS_SETPOINT=4480 mV`（低于原厂约 4500 mV 设备树退出/回落点，避免尾段跳回 5V），电流上限 `min(CAP_MAX, PPS_CAP_MAX=5000 mA)`；**已移除 PPS 5V 尾段接管路径**。
-   - **SVOOC (`charge_type=14`) / PD (`charge_type=6`) / 未知功率**：直接旁路交还原厂固件控制，不再对 `VOOC_CURR / WIRED_FCC / WIRED_ICL / VOOC_DISABLE` 施加运行时强控。
+1. **UFCS / PPS 双协议恒压控制、100W/150W 功率护栏与三协议开关**
+   - **UFCS (`charge_type=15`)**：主目标 `SETPOINT=4560 mV`，`FV_TARGET=4500 mV`，进入高压接管门限 `high_v_mv=6500 mV`（覆盖低 SOC 下 `7.3–7.7V` 母线电压，并与 `BUS_DROP < 6000 mV` 保持 `500 mV` 滞回）。实证原厂 PJZ110 DTBO 将 UFCS 与 SVOOC 均封顶 `100W`（`9100 mA`），社区 150W UFCS（电池端约 `124W`）依赖刷写 150W DTBO 或修改驱动解除 CPA 与过流门限；本模块通过 `cap_for_proto()` 按 `min(adapter_power, cpa_power)` 自动适应：原厂 100W DTBO（`<= 100000 mW`）下自动封顶 `9100 mA` 防触发内核过流保护，同时取消人工 `9100` 硬截断（`UFCS_CAP_MAX=13700`），已刷入 150W DTBO 或解锁驱动（`CPA > 100W`）时最高可按功率升至 `min(CAP_MAX, 13700)`（`150W -> 13636 mA` ≈ `124W`）。
+   - **PPS (`charge_type=8`)**：目标 `PPS_SETPOINT=4560 mV`，电流上限 `min(CAP_MAX, PPS_CAP_MAX=5000 mA)`。原厂 DT 里**三方 PPS 阶梯曲线末档为 `4500/1000/flag=1`**，vbat 一到 4500 就 `curve exit` → 退 PPS 掉 5V（这是历史"掉压"的真因）。v1.5.0 起由 `LADDER_HOOK` 在运行期把末档 `target_vbat` 改写到 `SETPOINT+LADDER_MV_MARGIN`（默认 4570，对齐原厂 UFCS 末档 `4570/1200/flag=1`），**实测三方 PPS 可稳定恒压 4560 mV/芯、`curve exit` 0 次**。当 `LADDER_HOOK_ENABLE=0` 时 `PPS_SETPOINT` 自动降回 `4480 mV` 以避开 4500 回落点。
+   - **SVOOC (`charge_type=14`) / PD (`charge_type=6`) / 未知功率**：运行期调流直接旁路交还原厂固件控制，模块不激活 `VOOC_CURR / WIRED_FCC / WIRED_ICL`；需禁止 SVOOC 时可通过 `VOOC_ENABLE=0` 控制 `VOOC_DISABLE=1`。
+   - **完整协议开关（`UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE`）**：分别映射内核节点 `UFCS_DISABLE`、`VOOC_DISABLE`、`PPS_DISABLE`（绝不写 `PPS_BOOT` 或不存在的 `PD_DISABLE`/`QC_DISABLE`）。**三者不可同时为 `0`**（WebUI 与 `conf_validate_vars` 拒绝并报错，运行期 `enforce_protocol_safety` 兜底恢复 `PPS_ENABLE=1`）；开关变更需物理重新拔插充电器生效，处于高温退回保持期时仅落盘配置并延迟至降温恢复后写入节点。
 
-2. **50°C 温控曲线与完整高温退回原厂**
+2. **50°C 温控曲线与完整高温退回原厂（仅负责交还原厂）**
    - `<= 50.0°C` 运行可定制三点折线限流（三档预设均满足 `TLO < TMID < THI <= 500`）：
      - `comfort`（舒适）：`38.0 / 40.0 / 48.0 °C`，`I*=4109 mA`，地板 `910 mA`
      - `balanced`（均衡，默认）：`41.0 / 45.0 / 50.0 °C`，`I*=4877 mA`，地板 `910 mA`
      - `aggressive`（激进）：`42.0 / 46.0 / 50.0 °C`，`I*=5453 mA`，地板 `910 mA`
      - `custom`（自定义）：手动配置 `TEMP_DERATE_TLO / TMID / THI / DERATE_I_STAR / DERATE_FLOOR_MA`
-   - `>= ENGAGE_MAX_TEMP`（默认 `500` = `50.0°C`）触发 **`HIGH_TEMP_RELEASE` / `HIGH_TEMP_HOLD`**：通过 `clear_all_forces` 释放 8 个活动节点并防御性清理 4 个原厂交接节点 + 恢复 `mmi_charging_enable=1`，同时置 `lcf_enable=0` 完整交还原厂策略；降至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = `48.0°C`）后自动恢复 `lcf_enable=1` 并重新接管。
+   - `>= ENGAGE_MAX_TEMP`（默认 `500` = `50.0°C`）触发 **`HIGH_TEMP_RELEASE` / `HIGH_TEMP_HOLD`**：通过 `clear_all_forces()` 清零 **9 个活动节点**（含 `VOOC_DISABLE`）与 **3 个原厂交接遗留节点**（`VOOC_CURR WIRED_FCC WIRED_ICL`）并恢复 `mmi_charging_enable=1`，同时写入 `$HT_HOLD_FILE`（`logs/.ht_hold`）与 `lcf_enable=0` 完整交还原厂策略。高温退出/拔线/重启及 WebUI 调参期间均保持挂起（不误恢复 `lcf_enable=1` 或写入 `*_DISABLE=1`），降至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = `48.0°C`）后清除 `$HT_HOLD_FILE`、恢复 `lcf_enable=1` 并重同步协议开关。模块自定义温控仅负责交还原厂，不干预其他模块。
 
 3. **电芯过压红线与状态安全**
-   - `FAILSAFE=4575 mV` 对全协议保持一致（不会因 PPS 的 `4480 mV` 目标降低锁存门限）。连续 `FAILSAFE_HOLD_TICKS=3` 拍达标后置 `CHG_DISABLE=1` 锁存，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`）或物理拔线恢复；**锁存优先级高于高温退出**。
+   - `FAILSAFE=4575 mV` 对全协议保持一致（不会因 PPS 的 `4480 mV` 目标降低锁存门限）。连续 `FAILSAFE_HOLD_TICKS=3` 拍达标后置 `CHG_DISABLE=1` 锁存，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`，校验要求 `<= WARN_ZONE`）或物理拔线恢复；**锁存优先级高于高温退出**。
    - `CV_ONLY`：`SOC >= 85%` 或单芯 `>= 4560 mV`（PPS 按 `4480 mV`）起只降不升。
-   - `TIMER_RESET`（仅 UFCS `15`，禁止对 PPS `8` 触发）：按 `TIMER_RESET_INTERVAL=180s` 触发 `mmi` 脉冲（默认 `2000ms`），复位后含 `renegotiate_until_ms` 宽限检测，避免重协商瞬间被误判为 `BUS_DROP`。
-   - **Fail-Closed**：`lcffix.ko` 未加载或非高温退回场景下 `lcf_enable=0` 时，自动强制恢复 `UFCS_ENABLE=1`，防止无 LCF 屏蔽时关闭 UFCS 造成断充。
+   - `TIMER_RESET`（仅 UFCS `15`，禁止对 PPS `8` 触发）：按 `TIMER_RESET_INTERVAL=180s` 触发 `mmi` 脉冲（默认 `2000ms`），复位后含重协商等待与 `renegotiate_until_ms` 宽限检测，避免重协商瞬间被误判为 `BUS_DROP`。
+   - **安全兜底与非阻塞提示**：`enforce_protocol_safety()` 仅禁止三协议同时关闭（自动兜底 `PPS_ENABLE=1`），不再阻止单独关闭 `UFCS_ENABLE`；`lcffix.ko` 仅提供 UFCS 满电防断充钩子，非高温态若 `UFCS_ENABLE=1` 且 `lcffix` 未启用时仅在 WebUI 提示 `LCF_WARN`。
 
-4. **公共库与 MIUIX WebUI（全部 38 项参数）**
-   - `lib/common.sh` 统一封装 `VOT_NODES`（8 个活动节点）/`STOCK_HANDOVER_NODES`（4 个仅做交接防御清理的遗留/原厂节点）、`sync_protocol_disables`、sysfs 读值、`cap_from_power` / `proto_max_cap` / `cap_for_proto`、`derate_ceiling_calc`、`read_battery_log`、进程查找/清理（`find_module_pids` / `kill_module_procs`）与 38 项配置解析/校验/原子写回（`conf_set_defaults` / `conf_set_var` / `conf_parse_file` / `conf_validate_vars` / `conf_update_keys` / `conf_write_default`）。
-   - WebUI 支持总览（实时功率/协议/温度/动态温限、4 档预设 + SVG 50°C 截断预览、`UFCS` / `Timer Reset` 开关）、调参（全 38 项持久化，原子 `awk` 就地更新 `zwcv1.conf`，不丢失注释、未知键与未修改项）及诊断（PID / `lcffix` 统计 / 8 活动节点实时状态 / CSV 预览卡片及 MIUIX 详细交互分析弹窗 / 日志过滤与导出）。
+4. **公共库与 MIUIX WebUI（全部 40 项参数）**
+   - `lib/common.sh` 统一封装 `VOT_NODES`（9 个活动节点：`UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE`）/`STOCK_HANDOVER_NODES`（3 个仅做交接防御清理的遗留/原厂节点：`VOOC_CURR WIRED_FCC WIRED_ICL`）、`sync_protocol_disables`、`enforce_protocol_safety`、高温滞回状态接口（`ht_hold_set` / `ht_hold_clear` / `ht_hold_exists` / `ht_hold_is_active` / `read_batt_temp`）、sysfs 读值、`cap_from_power` / `proto_max_cap` / `cap_for_proto`、`derate_ceiling_calc`、`read_battery_log`、进程查找/清理（`find_module_pids` / `kill_module_procs`）与 40 项配置解析/校验/原子写回（`conf_set_defaults` / `conf_set_var` / `conf_parse_file` / `conf_validate_vars` / `conf_update_keys` / `conf_write_default`）。
+   - WebUI 支持总览（实时功率/协议/温度/动态温限、4 档预设 + SVG 50°C 截断预览、`UFCS / VOOC / PPS` 三协议开关与节点状态胶囊、`Timer Reset` 开关）、调参（全 40 项持久化，含 `inFsRecover.max` 随 `WARN_ZONE` 动态同步校验，原子 `awk` 就地更新 `zwcv1.conf`，不丢失注释、未知键与未修改项）及诊断（PID / `lcffix` 统计 / 9 个核心强控节点实时状态 / CSV 预览卡片及 MIUIX 详细交互分析弹窗 / 日志过滤与导出）。
 
 ---
+
+### 1.1 内核三钩子（`lcffix.ko`，v1.5.0）
+
+| 钩子 | 注入点 | 作用 | 实测 |
+|---|---|---|---|
+| LCF kretprobe | `__lcf_strategy_get_data` | UFCS 低电流满充（LCF）判据改写 | 基线已有 |
+| `vote` kprobe | `oplus_chg_v2:vote` | 拦截 `CHG_FULL_VOTER` / `CHG_FULL_COOL_VOTER` 满充票（`FULL_HOOK`） | 单次会话拦下 **634 票** |
+| `puc` kprobe | `puc_strategy_get_data + 0x2d1c` | 入口读 `puc+0x378 → curve_desc{rows,num}`，把**末档行的 `target_vbat`（+0x04）**从 4500 改写到 `ladder_vbat`（`LADDER_HOOK`） | `puc last row vbat 4500 -> 4570 (num=4)` |
+
+> `puc_strategy_get_data` 在该 ko 里有**两份同名拷贝**（`0x1a15f8` 与 `0x1a4314`），kallsyms 按名字只解析到第一份，而 vtable 实际调用第二份，且第二份的上下文结构更大（`curve_desc@+0x378`、`cur_level@+0x380`）。因此钩子用 `symbol_name + offset 0x2d1c` 定位。
+
+**阶梯推进/退出语义（离线 RE 实证）**：`row = rows + cur_level*0x14`，`vbat > row.target_vbat` 时 `cur_level++`；`cur_level >= num` 即 `curve exit`。所以抬高末档 `target_vbat` 就等于抬高曲线天花板，不需要动 `num`/索引，也不会越界。
+
+**安全阀**：`LADDER_HOOK` / `FULL_HOOK` 默认由 `zwcv2.sh` 在 ENGAGE 后按协议开启，温度 ≥ `FULL_HOOK_MAX_TEMP`(42.0℃)、`vbat ≥ ladder_vbat`、协议变化、`release_all` / `cleanup` / 拔线 / `service.sh` / `watchdog.sh` / `uninstall.sh` 均会清零，避免无人值守过充。
 
 ## 模块结构
 
 ```text
 zwcv2_lcffix/
-├── module.prop         # 模块元信息 (v1.4.2-timer, versionCode=19)
+├── module.prop         # 模块元信息 (v1.5.0-ladder, versionCode=20)
 ├── customize.sh        # 安装权限设置与已有 zwcv1.conf 保留
-├── service.sh          # 开机延迟后预设 UFCS_DISABLE 并循环启动 charger_wait -> zwcv2.sh
-├── post-fs-data.sh     # 启动早期清理残留强制节点与 mmi=1
-├── uninstall.sh        # 卸载前按 PID 停服并释放全部强制节点
-├── zwcv1.conf          # 主配置文件（38 项，默认保留可选覆盖注释）
-├── lib/common.sh       # 公共函数库（votable / 协议 cap / 曲线 / 配置校验写回 / 进程与安全释放）
+├── service.sh          # 开机按高温状态初始化 lcf_enable 与三协议开关，并循环启动 charger_wait -> zwcv2.sh
+├── post-fs-data.sh     # 启动早期清理残留强制节点、mmi=1 与 .ht_hold 标记
+├── uninstall.sh        # 卸载前按 PID 停服、清理 .ht_hold 并释放全部强制节点
+├── zwcv1.conf          # 主配置文件（40 项，默认保留可选覆盖注释）
+├── lib/common.sh       # 公共函数库（9+3 votable / 协议 cap / 高温滞回 / 40 项配置校验写回 / 安全释放）
 ├── bin/
 │   ├── charger_wait    # Netlink uevent 零轮询阻塞等插电
 │   ├── lcffix.ko       # 内核 kretprobe 模块（仅 LCF hook，无 SVOOC 参数）
-│   ├── watchdog.sh     # 守护监控（service 异常退出时清场）
+│   ├── watchdog.sh     # 守护监控（service 异常退出时清场 9+3 节点）
 │   ├── webui.sh        # KSU WebUI 后端 CLI
-│   └── zwcv2.sh        # 主充电控制器（仅控 UFCS/PPS）
+│   └── zwcv2.sh        # 主充电控制器（仅控 UFCS/PPS，SVOOC 旁路交还原厂）
 └── webroot/            # MIUIX WebUI 前端 (index.html, style.css, app.js)
 ```
 
 ---
 
-## 配置说明（`模块目录/zwcv1.conf`，共 38 项）
+## 配置说明（`模块目录/zwcv1.conf`，共 42 项）
 
-通过 WebUI 保存或在 `zwcv1.conf` 手动取消注释即可生效（除 `UFCS_ENABLE` 需物理重新拔插外，其余通常在 2~5s 内热重载生效）：
+
+> **v1.5.0 新增两项**：
+> - `LADDER_HOOK_ENABLE`（默认 `1`）：运行期改写三方 PPS/UFCS 阶梯曲线末档 `target_vbat`。关闭时 `PPS_SETPOINT` 自动降回 `4480`。
+> - `LADDER_MV_MARGIN`（默认 `10`）：末档目标 = `SETPOINT + margin`（默认 4570 mV，钳在 4400–4590）。
+>
+> 另有两项修正：`FV_TARGET` 默认 `4560` 并**自动对齐到 ≥ `SETPOINT`**（基线里 `FV_TARGET=4500 < SETPOINT=4560` 会让框架在 4500 先判满，属自锁 bug）；`PPS_SETPOINT` 默认 `4480 → 4560`。
+通过 WebUI 保存或在 `zwcv1.conf` 手动修改即可生效（`UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE` 切换后需物理重新拔插充电器生效，三者不可全关，高温保持期间延迟生效；其余参数通常在 2~5s 内热重载生效）：
 
 | 分组 | 键名 | 默认值 | 说明与校验范围 |
 |---|---|---:|---|
 | 基础预设 | `TEMP_PRESET` | `balanced` | `comfort` / `balanced` / `aggressive` / `custom` |
-| 基础开关 | `UFCS_ENABLE` | `1` | `1`=优先 UFCS；`0`=禁 UFCS，切后拔插由充电器改选 PPS 或原厂 SVOOC（需 `lcffix` 激活） |
+| 协议开关 | `UFCS_ENABLE` | `1` | `1`=放行 UFCS（`UFCS_DISABLE=0`）；`0`=禁用 UFCS（拔插生效，与下两项不可全 `0`） |
+| 协议开关 | `VOOC_ENABLE` | `1` | `1`=放行 VOOC/SVOOC（`VOOC_DISABLE=0`，仍由原厂接管）；`0`=禁用 SVOOC，配合禁 UFCS 可让多协议头走 PPS |
+| 协议开关 | `PPS_ENABLE` | `1` | `1`=放行 PPS（`PPS_DISABLE=0`）；`0`=禁用 PPS（拔插生效，三协议不可全关） |
 | 曲线拐点 | `TEMP_DERATE_TLO` / `TMID` / `THI` | `410` / `450` / `500` | 单位 `0.1°C`；`200<=TLO<TMID<THI<=500`（`<=50°C`） |
 | 曲线电流 | `DERATE_I_STAR` / `DERATE_FLOOR_MA` | `4877` / `910` | `FLOOR` `300..2000`，`I*` `FLOOR..13700` |
 | 高温交还 | `ENGAGE_MAX_TEMP` / `ENGAGE_RESUME_TEMP` | `500` / `480` | 退回门限 `350..500`，恢复门限 `300..<MAX` |
-| 电流上限 | `CAP_MAX` / `PPS_CAP_MAX` | `12500` / `5000` | `CAP_MAX` `500..13700`（叠加 `UFCS<=9100`/`PPS<=PPS_CAP_MAX`），`PPS_CAP_MAX` `500..5000` |
+| 电流上限 | `CAP_MAX` / `PPS_CAP_MAX` | `12500` / `5000` | `CAP_MAX` `500..13700`（UFCS 原厂 100W DTBO 自动封顶 `9100`；150W DTBO/`CPA>100W` 最高升至 `min(CAP_MAX, 13700)`）；`PPS_CAP_MAX` `500..5000` |
 | CV_ONLY | `SOC_CV_ONLY` / `VBAT_CV_ONLY` | `85` / `4560` | `0..100` / `4000..4600 mV` |
 | 恒压目标 | `SETPOINT` / `PPS_SETPOINT` / `FV_TARGET` | `4560` / `4480` / `4500` | `4300..4585` / `4200..4495` / `4000..4600` |
 | 过压保护 | `WARN_ZONE` / `STOP_ZONE` / `VOLT_MAX` | `4500` / `4530` / `4565` | `4200<=WARN<STOP<SETPOINT<=VOLT_MAX<=4600` |
@@ -80,7 +103,24 @@ zwcv2_lcffix/
 
 ## 安装与日志
 
-1. 在 KernelSU / Magisk 中刷入 `zwcv2_lcffix-v1.4.2-timer.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
+1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.0-ladder.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
 2. 主日志路径：`/data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log`；每次会话采样保存于 `logs/zwcv2-run-<epoch>.csv`（保留最近 10 份）。
-3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_RESUME`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`CLEANUP`。
+3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_BOOT_HOLD`、`STARTUP_HIGH_TEMP_HOLD`、`HIGH_TEMP_HOLD_SERVICE`、`HIGH_TEMP_RESUME`、`HIGH_TEMP_RESUME_STARTUP`、`HIGH_TEMP_RESUME_SERVICE`、`PROTO_SWITCHES`、`ALL_PROTOCOLS_DISABLED`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`STOP_AND_CLEAR`、`CLEANUP`。
 4. 如需回滚或停用，可在 WebUI 点击「停用并释放节点」立即恢复原厂，或直接在 KSU 管理器禁用/卸载模块（卸载脚本会自动停止进程并清零强控节点）。
+
+---
+
+## 变更记录
+
+### v1.5.0-ladder（versionCode=20）
+
+1. **新增 `LADDER_HOOK`（内核 `puc` kprobe）**：运行期把三方 PPS/UFCS 阶梯曲线**末档 `target_vbat`** 从 `4500` 改写到 `SETPOINT + LADDER_MV_MARGIN`（默认 4570）。这是"三方 PPS 一到 4500 就掉 5V"的**真因**所在（`curve exit`），此前用 `PPS_SETPOINT=4480` 只是绕开它。
+2. **新增 `FULL_HOOK`（内核 `vote` kprobe）**：拦截 `CHG_FULL_VOTER` / `CHG_FULL_COOL_VOTER`，单次会话实测拦下 634 票。
+3. **修复 `FV_TARGET < SETPOINT` 自锁**：`FV_TARGET` 默认 4500 → 4560，并自动对齐到 `>= SETPOINT`。
+4. **`PPS_SETPOINT` 默认 4480 → 4560**；`LADDER_HOOK_ENABLE=0` 时自动降回 4480。
+5. **`lcffix.ko` 精简**：移除已验证无效的两支 kretprobe（`puc_strategy_get_data` 第一份拷贝、`oplus_chg_strategy_get_data` 转发器），保留 `puc` / `vote` / LCF 三支。
+6. **实测结果**：三方 PPS（vivo 120W 砖）`soc 83→100` 全程 8.9–9.15V，vbat 稳定 `4556–4563 mV`，`curve exit` 0 次，恒压段 11 min、电流 1868→925 mA 正常衰减；对照基线（4480 + 原阶梯）同区间需 45.1 min 且 vbat 仅到 4489。
+
+### v1.4.2-timer（versionCode=19）
+
+- `TIMER_RESET`（仅 UFCS）、`SOC_CV_ONLY=85`、`FV_TARGET=4500`、三协议开关、高温退回原厂、50°C 折线限流、WebUI 40 项调参。

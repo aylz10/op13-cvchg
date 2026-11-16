@@ -11,12 +11,13 @@
 : "${HEADFILE:=$BATTDIR/battery_log_head}"
 : "${CONTENTFILE:=$BATTDIR/battery_log_content}"
 : "${LCF_PARAM_DIR:=/sys/module/lcffix/parameters}"
-: "${UFCS_CAP_MAX:=9100}"
-# Active non-SVOOC module control votables (8 nodes)
-: "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE PPS_DISABLE CHG_DISABLE}"
+: "${UFCS_CAP_MAX:=13700}"
+# Active module control votables (9 nodes; VOOC_DISABLE is controlled via VOOC_ENABLE while SVOOC runtime stays stock)
+: "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE}"
 # Legacy/stock SVOOC & wired votables: NEVER controlled or activated by this module;
-# cleared defensively in clear_all_forces() only so handover/upgrade never leaves stock throttled or disabled.
-: "${STOCK_HANDOVER_NODES:=VOOC_CURR WIRED_FCC WIRED_ICL VOOC_DISABLE}"
+# cleared defensively in clear_all_forces() only so handover/upgrade never leaves stock throttled.
+: "${STOCK_HANDOVER_NODES:=VOOC_CURR WIRED_FCC WIRED_ICL}"
+: "${HT_HOLD_FILE:=$MODDIR/logs/.ht_hold}"
 : "${DRY_RUN:=0}"
 
 log_ts() {
@@ -121,16 +122,30 @@ clear_all_forces() {
     mmi_restore || true
 }
 
-# Usage: sync_protocol_disables <ufcs_enable>
-# Controls UFCS_DISABLE (0|1) and keeps PPS_DISABLE=0; never forces VOOC_DISABLE.
+# Usage: sync_protocol_disables <ufcs_enable> [vooc_enable] [pps_enable]
+# Controls UFCS_DISABLE, VOOC_DISABLE, PPS_DISABLE (0 -> disable=1, else disable=0).
+# Never writes PPS_BOOT or non-existent PD_DISABLE/QC_DISABLE.
 sync_protocol_disables() {
-    local ufcs_en=${1:-1}
-    if [ "$ufcs_en" = "0" ]; then
-        set_disable_node UFCS_DISABLE 1 || true
-    else
-        set_disable_node UFCS_DISABLE 0 || true
+    local ufcs_en=${1:-1} vooc_en=${2:-1} pps_en=${3:-1} pair node val
+    for pair in "UFCS_DISABLE:$ufcs_en" "VOOC_DISABLE:$vooc_en" "PPS_DISABLE:$pps_en"; do
+        node=${pair%%:*}
+        val=${pair#*:}
+        if [ "$val" = "0" ]; then
+            set_disable_node "$node" 1 || true
+        else
+            set_disable_node "$node" 0 || true
+        fi
+    done
+}
+
+# Fail-closed guard: only prevents disabling all 3 fast-charge protocols simultaneously.
+# Forces PPS_ENABLE=1 and returns 1 when all three are 0; returns 0 otherwise.
+enforce_protocol_safety() {
+    if [ "$UFCS_ENABLE" = "0" ] && [ "$VOOC_ENABLE" = "0" ] && [ "$PPS_ENABLE" = "0" ]; then
+        PPS_ENABLE=1
+        return 1
     fi
-    set_disable_node PPS_DISABLE 0 || true
+    return 0
 }
 
 # Usage: proto_max_cap <chgtype> [cap_max] [pps_cap_max] -> sets $_proto_max_cap
@@ -151,6 +166,9 @@ proto_max_cap() {
 
 # Usage: cap_for_proto <chgtype> <adp_mw> <cpa_mw> [cap_max] [pps_cap_max]
 # Sets $_proto_max_cap, $_proto_pow, $_proto_cap; returns 0 if power>0 & cap>0 else 1.
+# Guardrail: for UFCS(15) when min(adp_mw, cpa_mw) <= 100000 mW (stock 100W DTBO),
+# caps $_cap <= 9100 mA to avoid triggering kernel IBAT_OVER_VOTER/IBUS_OVER_VOTER;
+# when > 100000 mW (150W DTBO/unlocked), allows up to min(CAP_MAX, UFCS_CAP_MAX) (13636 mA @ 150W).
 cap_for_proto() {
     local chgtype=$1 a=$2 c=$3 cap_max=${4:-$CAP_MAX} pps_cap_max=${5:-$PPS_CAP_MAX} p cap
     proto_max_cap "$chgtype" "$cap_max" "$pps_cap_max"
@@ -161,6 +179,9 @@ cap_for_proto() {
     p=$a
     [ "$c" -lt "$p" ] && p=$c
     cap_from_power "$p"
+    if [ "$chgtype" = "15" ] && [ "$p" -le 100000 ] && [ "$_cap" -gt 9100 ]; then
+        _cap=9100
+    fi
     cap=$_cap
     [ "$cap" -gt "$_proto_max_cap" ] && cap=$_proto_max_cap
     _proto_pow=$p
@@ -285,6 +306,54 @@ read_battery_log() {
     return 0
 }
 
+# Zero-fork extraction of batt_temp (5th field of read_battery_log) into global $_batt_temp.
+read_batt_temp() {
+    local _f1 _f2 _f3 _f4 _rest
+    _batt_temp=""
+    read_battery_log || return 1
+    IFS='|' read -r _f1 _f2 _f3 _f4 _batt_temp _rest <<EOF
+$_blog
+EOF
+    is_num "$_batt_temp" || { _batt_temp=""; return 1; }
+    return 0
+}
+
+ht_hold_set() {
+    local d=${HT_HOLD_FILE%/*}
+    [ -n "$d" ] && [ "$d" != "$HT_HOLD_FILE" ] && mkdir -p "$d" 2>/dev/null
+    : > "$HT_HOLD_FILE" 2>/dev/null
+}
+
+ht_hold_clear() {
+    rm -f "$HT_HOLD_FILE" 2>/dev/null
+}
+
+ht_hold_exists() {
+    [ -f "$HT_HOLD_FILE" ]
+}
+
+# Read-only hysteresis check: ht_hold_is_active [temp_01] [max_temp] [resume_temp]
+# Returns 0 when high-temp hold is active, 1 otherwise.
+ht_hold_is_active() {
+    local t=$1 max_t=${2:-${ENGAGE_MAX_TEMP:-500}} res_t=${3:-${ENGAGE_RESUME_TEMP:-480}}
+    is_num "$max_t" || max_t=500
+    is_num "$res_t" || res_t=480
+    if [ -z "$t" ]; then
+        if read_batt_temp; then
+            t=$_batt_temp
+        else
+            t=""
+        fi
+    fi
+    if is_num "$t"; then
+        [ "$t" -ge "$max_t" ] && return 0
+        ht_hold_exists && [ "$t" -gt "$res_t" ] && return 0
+        return 1
+    fi
+    ht_hold_exists && return 0
+    return 1
+}
+
 conf_set_defaults() {
     TEMP_PRESET=balanced
     PRESET_OVERRIDE=0
@@ -292,20 +361,27 @@ conf_set_defaults() {
     ENGAGE_MAX_TEMP=500
     ENGAGE_RESUME_TEMP=480
     UFCS_ENABLE=1
+    VOOC_ENABLE=1
+    PPS_ENABLE=1
     CAP_MAX=12500
     PPS_CAP_MAX=5000
     SOC_CV_ONLY=85
     VBAT_CV_ONLY=4560
     SETPOINT=4560
-    PPS_SETPOINT=4480
+    PPS_SETPOINT=4560
     VOLT_MAX=4565
     WARN_ZONE=4500
     STOP_ZONE=4530
     HARD_RED=4570
     FAILSAFE=4575
+    FULL_HOOK_ENABLE=0
+    FULL_HOOK_MV=4560
+    FULL_HOOK_MAX_TEMP=420
+    LADDER_HOOK_ENABLE=1
+    LADDER_MV_MARGIN=10
     FAILSAFE_HOLD_TICKS=3
     FAILSAFE_RECOVER_MV=4200
-    FV_TARGET=4500
+    FV_TARGET=4560
     TIMER_RESET_ENABLE=1
     TIMER_RESET_INTERVAL=180
     TIMER_RESET_SOC=80
@@ -323,7 +399,7 @@ conf_set_defaults() {
     VOTABLE_DIV=${DEFAULT_VOTABLE_DIV:-1}
 }
 
-# Assign one of the 38 supported zwcv1.conf keys after type validation.
+# Assign one of the 40 supported zwcv1.conf keys after type validation.
 # Sets _conf_is_curve=1 for curve overrides; on error sets _conf_err_code & _conf_err_detail.
 conf_set_var() {
     local k=$1 v=$2
@@ -337,7 +413,7 @@ conf_set_var() {
                 *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
             esac
             ;;
-        UFCS_ENABLE|TIMER_RESET_ENABLE)
+        UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE)
             case "$v" in
                 0) eval "$k=0"; return 0 ;;
                 1) eval "$k=1"; return 0 ;;
@@ -350,7 +426,7 @@ conf_set_var() {
             _conf_is_curve=1
             return 0
             ;;
-        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -416,7 +492,7 @@ conf_parse_file() {
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
 
     if [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4585 ]; then SETPOINT=4560; fi
-    if [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4495 ]; then PPS_SETPOINT=4480; fi
+    if [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4590 ]; then PPS_SETPOINT=4560; fi
     if [ "$VOLT_MAX" -lt "$SETPOINT" ] || [ "$VOLT_MAX" -gt 4600 ]; then
         VOLT_MAX=$((SETPOINT + 5))
         [ "$VOLT_MAX" -gt 4600 ] && VOLT_MAX=4600
@@ -430,7 +506,16 @@ conf_parse_file() {
     if [ "$HARD_RED" -le "$SETPOINT" ] || [ "$HARD_RED" -gt 4595 ]; then HARD_RED=$((SETPOINT + 10)); fi
     if [ "$FAILSAFE" -le "$HARD_RED" ] || [ "$FAILSAFE" -gt 4600 ]; then FAILSAFE=$((HARD_RED + 5)); fi
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
-    if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=4500; fi
+    if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=$SETPOINT; fi
+    if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=10; fi
+    if [ "$FULL_HOOK_MV" -lt 4400 ] || [ "$FULL_HOOK_MV" -gt 4600 ]; then FULL_HOOK_MV=4560; fi
+    if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 450 ]; then FULL_HOOK_MAX_TEMP=420; fi
+
+    # 跨键规则（必须在整份 conf 解析完之后执行，避免键序影响）
+    #  a) FV_MAX(框架满充点) 必须 >= 模块恒压目标，否则框架会在 SETPOINT 之下先判满（基线 bug）
+    if [ "$FV_TARGET" -lt "$SETPOINT" ]; then FV_TARGET=$SETPOINT; fi
+    #  b) 阶梯钩子关闭时三方 PPS 的 DT 末档(4500)仍在：目标压回 4480，避免撞 4500 掉压
+    if [ "$LADDER_HOOK_ENABLE" != "1" ] && [ "$PPS_SETPOINT" -gt 4490 ]; then PPS_SETPOINT=4480; fi
 
     if [ "$TIMER_RESET_INTERVAL" -lt 30 ] || [ "$TIMER_RESET_INTERVAL" -gt 3600 ]; then TIMER_RESET_INTERVAL=180; fi
     if [ "$TIMER_RESET_SOC" -lt 1 ] || [ "$TIMER_RESET_SOC" -gt 100 ]; then TIMER_RESET_SOC=80; fi
@@ -450,7 +535,7 @@ conf_parse_file() {
     return 0
 }
 
-# Strictly validate loaded 38 config variables without mutating them.
+# Strictly validate loaded 40 config variables without mutating them.
 # Returns 0 on success; on failure returns 1 and sets $_conf_err_code / $_conf_err_detail.
 conf_validate_vars() {
     _conf_err_code=""
@@ -463,6 +548,19 @@ conf_validate_vars() {
         0|1) ;;
         *) _conf_err_code=invalid_value; _conf_err_detail=UFCS_ENABLE; return 1 ;;
     esac
+    case "$VOOC_ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=VOOC_ENABLE; return 1 ;;
+    esac
+    case "$PPS_ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=PPS_ENABLE; return 1 ;;
+    esac
+    if [ "$UFCS_ENABLE" = "0" ] && [ "$VOOC_ENABLE" = "0" ] && [ "$PPS_ENABLE" = "0" ]; then
+        _conf_err_code=all_protocols_disabled
+        _conf_err_detail="UFCS_ENABLE,VOOC_ENABLE,PPS_ENABLE"
+        return 1
+    fi
     case "$TIMER_RESET_ENABLE" in
         0|1) ;;
         *) _conf_err_code=invalid_value; _conf_err_detail=TIMER_RESET; return 1 ;;
@@ -499,7 +597,7 @@ conf_validate_vars() {
     if ! is_num "$SETPOINT" || [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4585 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=SETPOINT; return 1
     fi
-    if ! is_num "$PPS_SETPOINT" || [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4495 ]; then
+    if ! is_num "$PPS_SETPOINT" || [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4590 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=PPS_SETPOINT; return 1
     fi
     if ! is_num "$VOLT_MAX" || [ "$VOLT_MAX" -lt "$SETPOINT" ] || [ "$VOLT_MAX" -gt 4600 ]; then
@@ -522,6 +620,9 @@ conf_validate_vars() {
     fi
     if ! is_num "$FAILSAFE_RECOVER_MV" || [ "$FAILSAFE_RECOVER_MV" -lt 3800 ] || [ "$FAILSAFE_RECOVER_MV" -gt "$WARN_ZONE" ]; then
         _conf_err_code=invalid_value; _conf_err_detail=FAILSAFE_RECOVER_MV; return 1
+    fi
+    if ! is_num "$LADDER_MV_MARGIN" || [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=LADDER_MV_MARGIN; return 1
     fi
     if ! is_num "$FV_TARGET" || [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=FV_TARGET; return 1
@@ -684,18 +785,20 @@ END {
     return 0
 }
 
-# Write the canonical 38-key default zwcv1.conf atomically to [file].
+# Write the canonical 40-key default zwcv1.conf atomically to [file].
 conf_write_default() {
     local dst=${1:-${CONF:-$MODDIR/zwcv1.conf}} tmp
     tmp="$dst.tmp.$$"
     cat <<'EOF' > "$tmp" || { rm -f "$tmp"; return 1; }
 # zwcv2 v1.4.2-timer 配置（service.sh 会把它作为 CONF 传给 zwcv2.sh）
-# 说明：仅支持 UFCS(15) 与 PPS(8) 恒压/折线调流；SVOOC(14) 由原厂固件接管。
+# 说明：仅支持 UFCS(15) 与 PPS(8) 恒压/折线调流；SVOOC(14) 激活时仍旁路交还原厂固件控制。
 # 修改后通常 2~5s 热重载生效（通过 WebUI 保存也会自动通知或更新）；
-# 仅在物理插拔时读取一次的 UFCS_ENABLE，切换后需物理重新拔插充电器。
+# 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。
 
 TEMP_PRESET=balanced
 UFCS_ENABLE=1
+VOOC_ENABLE=1
+PPS_ENABLE=1
 SOC_CV_ONLY=85
 VBAT_CV_ONLY=4560
 FAILSAFE_HOLD_TICKS=3
@@ -712,21 +815,25 @@ FAILSAFE_HOLD_TICKS=3
 # ENGAGE_MAX_TEMP=500
 # ENGAGE_RESUME_TEMP=480
 
-# ---- 协议电流上限 & 重接管（CAP_MAX 全局 500..13700；UFCS<=9100，PPS<=PPS_CAP_MAX）----
+# ---- 协议电流上限 & 重接管（CAP_MAX 全局 500..13700；PPS<=PPS_CAP_MAX）----
+# UFCS 在原厂 100W DTBO（实测功率 <=100W）下自动限制 <=9100 mA；
+# 若已刷入 150W DTBO 或解锁驱动使实测功率 >100W，可按功率升至 min(CAP_MAX, 13700)（150W 约 13636 mA ≈ 电池端 124W）。
 # CAP_MAX=12500
 # PPS_CAP_MAX=5000
 # MAX_REENGAGE=3
 
 # ---- 恒压目标与过压保护（mV；PPS 专用目标 4480，Failsafe 维持 4575）----
 # SETPOINT=4560
-# PPS_SETPOINT=4480
+# PPS_SETPOINT=4560      # 三方 PPS 目标（LADDER_HOOK_ENABLE=0 时自动降为 4480）
 # VOLT_MAX=4565
 # WARN_ZONE=4500
 # STOP_ZONE=4530
 # HARD_RED=4570
 # FAILSAFE=4575
 # FAILSAFE_RECOVER_MV=4200
-# FV_TARGET=4500
+# FV_TARGET=4560          # FV_MAX 写入值；自动对齐到 >= SETPOINT
+# LADDER_HOOK_ENABLE=1    # 1=改写三方 PPS/UFCS 阶梯末档 target_vbat（默认 1）
+# LADDER_MV_MARGIN=10     # 末档 = SETPOINT + margin（默认 4570mV）
 
 # ---- Timer Reset 防 270min 超时断充（仅 UFCS 有效，禁止对 PPS 触发）----
 # TIMER_RESET_ENABLE=1

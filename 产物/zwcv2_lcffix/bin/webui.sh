@@ -29,8 +29,8 @@ read_log_phase_flags() {
     [ -f "$LOGFILE" ] || return 0
     local flags
     flags=$(awk '
-        /start zwcv2|zwcv2 [^ ]* start|STARTUP_CLEANUP/ { t=0; ht=0 }
-        /HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD/ { ht=1 }
+        /start zwcv2|zwcv2 [^ ]* start|STARTUP_CLEANUP|STOP_AND_CLEAR|watchdog cleanup done/ { t=0; ht=0 }
+        /HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD/ { ht=1 }
         /HIGH_TEMP_RESUME|ENGAGE / { ht=0 }
         /TERMINATE / { t=1 }
         END { printf "%d|%d\n", t+0, ht+0 }
@@ -42,15 +42,42 @@ EOF
     is_num "$ht_active" || ht_active=0
 }
 
+ht_hold_status() {
+    local t=$1 max_t=${ENGAGE_MAX_TEMP:-500} res_t=${ENGAGE_RESUME_TEMP:-480}
+    is_num "$max_t" || max_t=500
+    is_num "$res_t" || res_t=480
+    if [ -z "$t" ]; then
+        if read_batt_temp; then
+            t=$_batt_temp
+        else
+            t=""
+        fi
+    fi
+    if is_num "$t"; then
+        [ "$t" -ge "$max_t" ] && return 0
+        [ "$t" -le "$res_t" ] && return 1
+        if ht_hold_is_active "$t" "$max_t" "$res_t"; then
+            return 0
+        fi
+        [ "$ZW_PID" != "0" ] && [ "$ht_active" = "1" ] && return 0
+        return 1
+    fi
+    if ht_hold_is_active; then
+        return 0
+    fi
+    [ "$ZW_PID" != "0" ] && [ "$ht_active" = "1" ] && return 0
+    return 1
+}
+
 cmd_status() {
     local mod_ver="" mod_vcode="" mod_dis=0 k v
     local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
     local lcf_ld=0 lcf_en lcf_dbg lcf_stat lcf_seen=0 lcf_forced=0 lcf_nmissed=0
-    local vbat_mv=0 ibat_ma=0 ui_soc=0 batt_soc=0 batt_temp=0 shell_temp=0
+    local vbat_mv=0 ibat_ma=0 ui_soc=0 batt_soc=0 batt_temp=0 shell_temp=0 blog_ok=0
     local online=0 chgtype=0 vbus_mv=0 ibus_ma=0 fv_mv=0 fcc_ma=0 icl_ma=0 mmi_chg=1 batt_rm=0 batt_fcc=0 batt_soh=0
     local adp_pw cpa_pw dyn_cap=0 max_cap dyn_ceil curve_ceil mmi_node pack_mw ibat_abs
-    local ufcs_dis_act ufcs_dis_val chg_dis_act chg_dis_val
-    local latest_csv csv_info last_target=0 last_note="" timer_count=0 ctl_phase="idle" lcf_warn=0 term_active=0 ht_active=0
+    local ufcs_dis_act ufcs_dis_val vooc_dis_act vooc_dis_val pps_dis_act pps_dis_val chg_dis_act chg_dis_val
+    local latest_csv csv_info last_target=0 last_note="" timer_count=0 ctl_phase="idle" lcf_warn=0 term_active=0 ht_active=0 ht_hold=0
 
     if [ -f "$PROP" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
@@ -76,6 +103,7 @@ cmd_status() {
     fi
 
     if read_battery_log; then
+        blog_ok=1
         IFS='|' read -r vbat_mv ibat_ma ui_soc batt_soc batt_temp shell_temp online chgtype vbus_mv ibus_ma fv_mv fcc_ma icl_ma mmi_chg batt_rm batt_fcc batt_soh <<EOF
 $_blog
 EOF
@@ -102,6 +130,10 @@ EOF
 
     read_val "$VOT/UFCS_DISABLE/force_active"; ufcs_dis_act=${_rv:-0}
     read_val "$VOT/UFCS_DISABLE/force_val"; ufcs_dis_val=${_rv:-0}
+    read_val "$VOT/VOOC_DISABLE/force_active"; vooc_dis_act=${_rv:-0}
+    read_val "$VOT/VOOC_DISABLE/force_val"; vooc_dis_val=${_rv:-0}
+    read_val "$VOT/PPS_DISABLE/force_active"; pps_dis_act=${_rv:-0}
+    read_val "$VOT/PPS_DISABLE/force_val"; pps_dis_val=${_rv:-0}
     read_val "$VOT/CHG_DISABLE/force_active"; chg_dis_act=${_rv:-0}
     read_val "$VOT/CHG_DISABLE/force_val"; chg_dis_val=${_rv:-0}
 
@@ -119,6 +151,12 @@ EOF
     fi
 
     read_log_phase_flags
+    ht_hold=0
+    if [ "$blog_ok" = "1" ] && is_num "$batt_temp"; then
+        ht_hold_status "$batt_temp" && ht_hold=1
+    else
+        ht_hold_status && ht_hold=1
+    fi
 
     if [ "$SVC_PID" = "0" ] && [ "$ZW_PID" = "0" ]; then
         ctl_phase="stopped"
@@ -127,9 +165,8 @@ EOF
     elif [ "$ZW_PID" != "0" ]; then
         case "$last_note" in
             FAILSAFE_HOLD*|FAILSAFE*) ctl_phase="failsafe" ;;
-            HIGH_TEMP_RELEASE*|HIGH_TEMP_HOLD*) ctl_phase="high_temp" ;;
             *)
-                if [ "$ht_active" = "1" ]; then
+                if [ "$ht_active" = "1" ] || [ "$ht_hold" = "1" ]; then
                     ctl_phase="high_temp"
                 else
                     case "$last_note" in
@@ -158,7 +195,7 @@ EOF
         ctl_phase="boot_delay"
     fi
 
-    if [ "$UFCS_ENABLE" = "0" ] && ! lcffix_armed && [ "$ctl_phase" != "high_temp" ]; then
+    if [ "$UFCS_ENABLE" = "1" ] && ! lcffix_armed && [ "$ctl_phase" != "high_temp" ] && [ "$ht_hold" != "1" ]; then
         lcf_warn=1
     fi
 
@@ -172,6 +209,7 @@ EOF
     echo "WD_PID=$WD_PID"
     echo "CW_PID=$CW_PID"
     echo "CTL_PHASE=$ctl_phase"
+    echo "HT_HOLD=$ht_hold"
     echo "LCF_LOADED=$lcf_ld"
     echo "LCF_ENABLE=$lcf_en"
     echo "LCF_DEBUG=$lcf_dbg"
@@ -206,6 +244,10 @@ EOF
     echo "CURVE_CEILING=$curve_ceil"
     echo "UFCS_DIS_ACTIVE=$ufcs_dis_act"
     echo "UFCS_DIS_VAL=$ufcs_dis_val"
+    echo "VOOC_DIS_ACTIVE=$vooc_dis_act"
+    echo "VOOC_DIS_VAL=$vooc_dis_val"
+    echo "PPS_DIS_ACTIVE=$pps_dis_act"
+    echo "PPS_DIS_VAL=$pps_dis_val"
     echo "CHG_DIS_ACTIVE=$chg_dis_act"
     echo "CHG_DIS_VAL=$chg_dis_val"
     echo "LAST_CSV=${latest_csv##*/}"
@@ -223,6 +265,8 @@ EOF
     echo "CFG_ENGAGE_MAX_TEMP=$ENGAGE_MAX_TEMP"
     echo "CFG_ENGAGE_RESUME_TEMP=$ENGAGE_RESUME_TEMP"
     echo "CFG_UFCS_ENABLE=$UFCS_ENABLE"
+    echo "CFG_VOOC_ENABLE=$VOOC_ENABLE"
+    echo "CFG_PPS_ENABLE=$PPS_ENABLE"
     echo "CFG_CAP_MAX=$CAP_MAX"
     echo "CFG_PPS_CAP_MAX=$PPS_CAP_MAX"
     echo "CFG_SOC_CV_ONLY=$SOC_CV_ONLY"
@@ -320,8 +364,8 @@ cmd_diag() {
 cmd_set_conf() {
     [ $# -gt 0 ] || { printf 'RESULT=fail\nCODE=invalid_arg\nDETAIL=empty_args\n'; return 1; }
     conf_parse_file "$CONF"
-    local old_ufcs=$UFCS_ENABLE
-    local preset_set=0 curve_arg=0 ufcs_arg=0 replug=0 term_active=0 ht_active=0
+    local old_ufcs=$UFCS_ENABLE old_vooc=$VOOC_ENABLE old_pps=$PPS_ENABLE
+    local preset_set=0 curve_arg=0 replug=0 deferred_ht=0 term_active=0 ht_active=0 ht_hold=0
     local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
     local arg k v
 
@@ -341,21 +385,11 @@ cmd_set_conf() {
             return 1
         fi
         [ "$k" = "TEMP_PRESET" ] && preset_set=1
-        [ "$k" = "UFCS_ENABLE" ] && ufcs_arg=1
         [ "${_conf_is_curve:-0}" = "1" ] && curve_arg=1
     done
 
     if [ "$preset_set" = "1" ] && [ "$TEMP_PRESET" != "custom" ] && [ "$curve_arg" = "0" ]; then
         apply_temp_preset_vars "$TEMP_PRESET"
-    fi
-
-    if [ "$UFCS_ENABLE" = "0" ] && { [ "$old_ufcs" != "0" ] || [ "$ufcs_arg" = "1" ]; } && ! lcffix_armed; then
-        find_module_pids "$MODDIR"
-        read_log_phase_flags
-        if ! { lcffix_loaded && [ "$ZW_PID" != "0" ] && [ "$ht_active" = "1" ]; }; then
-            printf 'RESULT=fail\nCODE=lcffix_not_armed\nDETAIL=lcffix_required_for_ufcs_off\n'
-            return 1
-        fi
     fi
 
     if ! conf_validate_vars; then
@@ -381,19 +415,48 @@ cmd_set_conf() {
 
     conf_update_keys "$@" || { printf 'RESULT=fail\nCODE=write_failed\n'; return 1; }
 
-    if [ "$UFCS_ENABLE" != "$old_ufcs" ]; then
-        sync_protocol_disables "$UFCS_ENABLE"
+    find_module_pids "$MODDIR"
+    read_log_phase_flags
+    ht_hold_status && ht_hold=1
+
+    if [ "$UFCS_ENABLE" != "$old_ufcs" ] || [ "$VOOC_ENABLE" != "$old_vooc" ] || [ "$PPS_ENABLE" != "$old_pps" ]; then
+        if [ "$ht_hold" = "1" ]; then
+            deferred_ht=1
+        else
+            sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
+            deferred_ht=0
+        fi
         read_val /sys/class/power_supply/usb/online
         [ "$_rv" = "1" ] && replug=1
     fi
 
-    printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\n' "$replug"
+    printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
 }
 
 cmd_reset_conf() {
+    local old_ufcs=1 old_vooc=1 old_pps=1 replug=0 deferred_ht=0 term_active=0 ht_active=0
+    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    if [ -f "$CONF" ]; then
+        conf_parse_file "$CONF"
+        old_ufcs=$UFCS_ENABLE
+        old_vooc=$VOOC_ENABLE
+        old_pps=$PPS_ENABLE
+    fi
     conf_write_default "$CONF" || { printf 'RESULT=fail\nCODE=write_failed\n'; return 1; }
-    sync_protocol_disables 1
-    printf 'RESULT=ok\nCODE=ok\n'
+    conf_parse_file "$CONF"
+    find_module_pids "$MODDIR"
+    read_log_phase_flags
+    if ht_hold_status; then
+        deferred_ht=1
+    else
+        sync_protocol_disables 1 1 1
+        deferred_ht=0
+    fi
+    if [ "$old_ufcs" != "1" ] || [ "$old_vooc" != "1" ] || [ "$old_pps" != "1" ]; then
+        read_val /sys/class/power_supply/usb/online
+        [ "$_rv" = "1" ] && replug=1
+    fi
+    printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
 }
 
 stop_services_only() {
@@ -403,6 +466,10 @@ stop_services_only() {
 
 cmd_stop_and_clear() {
     stop_services_only
+    ht_hold_clear
+    if [ -f "$LOGFILE" ]; then
+        echo "[$(log_ts)] STOP_AND_CLEAR" >> "$LOGFILE" 2>/dev/null || true
+    fi
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
@@ -431,15 +498,13 @@ cmd_set_lcf() {
         printf 'RESULT=fail\nCODE=lcffix_not_loaded\n'
         return 1
     fi
-    if [ "$param" = "enable" ] && [ "$val" = "0" ]; then
+    if [ "$param" = "enable" ] && [ "$val" = "1" ]; then
         conf_parse_file "$CONF"
-        if [ "$UFCS_ENABLE" = "0" ]; then
-            conf_update_keys "UFCS_ENABLE=1" || {
-                printf 'RESULT=fail\nCODE=write_failed\n'
-                return 1
-            }
-            sync_protocol_disables 1
+        if ht_hold_is_active && read_batt_temp && [ "$_batt_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
+            printf 'RESULT=fail\nCODE=high_temp_hold\nDETAIL=%s\n' "$_batt_temp"
+            return 1
         fi
+        ht_hold_clear
     fi
     echo "$val" > "$LCF_PARAM_DIR/lcf_$param" 2>/dev/null || {
         printf 'RESULT=fail\nCODE=write_failed\n'

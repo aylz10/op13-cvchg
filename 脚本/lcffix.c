@@ -128,6 +128,229 @@ static int lcf_stat_val;
 module_param_cb(lcf_stat, &lcf_stat_ops, &lcf_stat_val, 0444);
 MODULE_PARM_DESC(lcf_stat, "read: seen forced nmissed");
 
+
+/* ============================================================================
+ * 满充投票屏蔽（full_hook）—— 把第三方 PPS / UFCS 的"满充退出"推迟到 4560mV
+ *
+ * 背景（见 报告/CI、BF）：
+ *   - PPS 满充判定内联在 oplus_pps_monitor_work，读 pps_full_*（cool/normal_sw=4500、
+ *     normal_hw=4540、warm=4130），去抖后向 PPS_DISABLE 投 CHG_FULL_VOTER=1，
+ *     并向 PPS_NOT_ALLOW 投 CHG_FULL_COOL_VOTER；这两票是"退出 PPS"的两道门。
+ *   - UFCS 满充判定在 oplus_ufcs_monitor_work（三方组 4500/4500/4540，原厂组 4600/4600/4610，
+ *     warm 4130），同样投 UFCS_DISABLE 的 CHG_FULL_VOTER。
+ *   - 这些阈值只在 probe 时解析进 chip 字段，运行期没有 sysfs 回写口；用户态 force 会
+ *     压掉整条 votable 的全部 voter（含安全保护），不可用于常驻。
+ *
+ * 注入点：vote(votable, client_name, en, val)（oplus_chg_v2 的 LOCAL 符号，kallsyms 可见）
+ *   过滤 client 名：CHG_FULL_VOTER → 入参 en(x2)=0；CHG_FULL_COOL_VOTER → val(x3)=0
+ *   ⇒ 只是"不让它投满"，其余 voter（IBAT_OVER/BATT_TEMP/BTB_TEMP/CP_OFFLINE/NO_DATA/
+ *     TIMEOUT/SWITCH_TEMP_RANGE/warm 的 CHG_FULL_WARM_VOTER …）全部保持原样。
+ *
+ * fail-safe：
+ *   - 默认 full_hook=0，必须用户态显式写 1；
+ *   - 若签名与预期不符（client 不是字符串），只累加 full_seen、不修改任何寄存器；
+ *   - 真正的电压收口仍由用户态负责（zwcv2.sh 的 FULL_HOOK_MV / FAILSAFE），
+ *     warm（≥42℃）由用户态把 full_hook 置 0 交还内核。
+ * ==========================================================================*/
+static bool full_hook;
+module_param(full_hook, bool, 0644);
+MODULE_PARM_DESC(full_hook, "1 = suppress CHG_FULL_VOTER / CHG_FULL_COOL_VOTER votes (default 0)");
+
+static bool full_debug;
+module_param(full_debug, bool, 0644);
+MODULE_PARM_DESC(full_debug, "1 = verbose kmsg for full_hook");
+
+static atomic_t full_seen    = ATOMIC_INIT(0); /* vote() 被调用次数 */
+static atomic_t full_blocked = ATOMIC_INIT(0); /* 实际改写次数 */
+
+#define KADDR_MIN 0xffff000000000000UL
+
+static bool kname_eq(const char *p, const char *lit, int len)
+{
+	int i;
+	char c;
+
+	/* 非内核地址一律视为签名不符，直接放弃（不动寄存器） */
+	if ((unsigned long)p < KADDR_MIN)
+		return false;
+	for (i = 0; i < len; i++) {
+		c = READ_ONCE(p[i]);
+		if (c != lit[i])
+			return false;
+	}
+	return true;
+}
+
+static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	const char *client = (const char *)regs->regs[1];	/* x1 = client name */
+
+	if (!READ_ONCE(full_hook))
+		return 0;
+
+	atomic_inc(&full_seen);
+
+	if (kname_eq(client, "CHG_FULL_VOTER", 15)) {
+		if (regs->regs[2]) {
+			regs->regs[2] = 0;			/* en = 0 */
+			atomic_inc(&full_blocked);
+			if (READ_ONCE(full_debug))
+				pr_info("lcffix: block CHG_FULL_VOTER (en->0)\n");
+		}
+		return 0;
+	}
+
+	if (kname_eq(client, "CHG_FULL_COOL_VOTER", 20)) {
+		if (regs->regs[3]) {
+			regs->regs[3] = 0;			/* val = 0 */
+			atomic_inc(&full_blocked);
+			if (READ_ONCE(full_debug))
+				pr_info("lcffix: block CHG_FULL_COOL_VOTER (val->0)\n");
+		}
+	}
+	return 0;
+}
+
+static struct kprobe vote_kp = {
+	.symbol_name = "vote",
+	.pre_handler = vote_pre,
+};
+
+static bool vote_kp_ok;
+
+static int full_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	n += lcf_itoa(buf + n, atomic_read(&full_seen));
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, atomic_read(&full_blocked));
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, vote_kp_ok ? 1 : 0);
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops full_stat_ops = { .get = full_stat_get };
+static int full_stat_val;
+module_param_cb(full_stat, &full_stat_ops, &full_stat_val, 0444);
+MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
+
+
+/* ============================================================================
+ * 阶梯表运行期改写参数（见下方 puc_kp：离线 RE 确定的注入点）
+ *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 zwcv2.sh 在 ENGAGE 后开启）
+ *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；合法 4400..4600）
+ *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
+ * ==========================================================================*/
+static bool ladder_hook;
+module_param(ladder_hook, bool, 0644);
+MODULE_PARM_DESC(ladder_hook, "1 = rewrite last-level target_vbat in puc_strategy table (default 0)");
+
+static int ladder_vbat = 4570;
+module_param(ladder_vbat, int, 0644);
+MODULE_PARM_DESC(ladder_vbat, "target mV for last level (4400..4600, default 4570)");
+
+static bool ladder_probe;
+module_param(ladder_probe, bool, 0644);
+MODULE_PARM_DESC(ladder_probe, "1 = log puc_strategy last row (read-only)");
+
+
+/* ============================================================================
+ * PPS/UFCS 阶梯表运行期改写（ladder_hook）—— 离线 RE 结论（见下）
+ *
+ * puc_strategy_get_data(puc, out):
+ *   puc+0x290 -> curve_desc { rows@+0x0, num@+0x8 }
+ *   puc+0x298 -> cur_level（档位索引）
+ *   row = rows + cur_level*0x14 ; row+0x04 = target_vbat ; row+0x0C = flag
+ *   推进条件：vbat > row[cur].target_vbat -> cur++；cur >= num -> "curve exit"
+ *
+ * 所以"改表"= 把**最后一行的 target_vbat** 抬高（默认 4560）：
+ *   index 到 num-1 就停住，不再越界 -> 不打印 curve exit -> PPS/UFCS 不退。
+ *
+ * 注入点：puc_strategy_get_data **第二份拷贝**（本 ko 里有两份同名函数，
+ *   kallsyms 解析到第一份，而 vtable 调第二份）：
+ *   第一份 0x1a15f8、第二份 0x1a4314，相差 0x2d1c -> 用 symbol_name + offset 定位。
+ * ==========================================================================*/
+#define PUC_DUP_DELTA   0x2d1c	/* 0x1a4314 - 0x1a15f8 */
+#define PUC_DESC_OFF    0x378	/* copy2（实际执行）用 0x378；copy1 是 0x290 */
+#define PUC_LEVEL_OFF   0x380
+#define PUC_ROW_SZ      0x14
+#define PUC_ROW_VBAT    0x04
+#define PUC_ROW_FLAG    0x0c
+
+static atomic_t puc_calls = ATOMIC_INIT(0);
+static atomic_t puc_patch = ATOMIC_INIT(0);
+
+static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long puc = (unsigned long)regs->regs[0];
+	unsigned long desc, rows;
+	u32 num, vbat, flg;
+	int want;
+	volatile u32 *last;
+
+	if (!READ_ONCE(ladder_hook) || puc < KADDR_MIN || (puc & 7))
+		return 0;
+
+	atomic_inc(&puc_calls);
+
+	desc = (unsigned long)READ_ONCE(*(unsigned long *)(puc + PUC_DESC_OFF));
+	if (desc < KADDR_MIN || (desc & 7)) {
+		desc = (unsigned long)READ_ONCE(*(unsigned long *)(puc + 0x290));
+		if (desc < KADDR_MIN || (desc & 7))
+			return 0;
+	}
+
+	rows = (unsigned long)READ_ONCE(*(unsigned long *)(desc + 0x0));
+	num  = READ_ONCE(*(u32 *)(desc + 0x8));
+	if (rows < KADDR_MIN || num < 2 || num > 64)
+		return 0;
+
+	last = (volatile u32 *)(rows + (num - 1) * PUC_ROW_SZ);
+	vbat = READ_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_VBAT));
+	flg  = READ_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_FLAG));
+	want = READ_ONCE(ladder_vbat);
+
+	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
+		pr_info("lcffix: puc num=%u last=[%u %u %u %u]\n", num,
+			READ_ONCE(last[0]), vbat, READ_ONCE(last[2]), flg);
+
+	/* 只认"末档 + 合理 mV"，避免误写 */
+	if (flg == 1 && vbat >= 4000 && vbat <= 4700 && want > (int)vbat && want <= 4600) {
+		WRITE_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_VBAT), (u32)want);
+		atomic_inc(&puc_patch);
+		pr_info("lcffix: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
+	}
+	return 0;
+}
+
+static struct kprobe puc_kp = {
+	.symbol_name = "puc_strategy_get_data",
+	.offset      = PUC_DUP_DELTA,
+	.pre_handler = puc_pre,
+};
+
+static bool puc_kp_ok;
+
+static int puc_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	n += lcf_itoa(buf + n, atomic_read(&puc_calls));
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, atomic_read(&puc_patch));
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, puc_kp_ok ? 1 : 0);
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops puc_stat_ops = { .get = puc_stat_get };
+static int puc_stat_val;
+module_param_cb(puc_stat, &puc_stat_ops, &puc_stat_val, 0444);
+MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok");
+
 static int __init lcffix_init(void)
 {
 	const char *chosen = NULL;
@@ -149,6 +372,27 @@ static int __init lcffix_init(void)
 		return -ENOENT;
 	}
 
+	/* 阶梯表改写钩子：失败不阻断其它钩子，只降级 */
+	ret = register_kprobe(&puc_kp);
+	if (!ret) {
+		puc_kp_ok = true;
+		pr_info("lcffix: puc kprobe @ %px (dup=%#x, hook=%d vbat=%d)\n",
+			puc_kp.addr, PUC_DUP_DELTA, ladder_hook, ladder_vbat);
+	} else {
+		pr_warn("lcffix: register_kprobe(puc_strategy_get_data+%#x) -> %d\n",
+			PUC_DUP_DELTA, ret);
+	}
+
+	/* 满充投票屏蔽钩子：失败不阻断 LCF，只降级 */
+	ret = register_kprobe(&vote_kp);
+	if (!ret) {
+		vote_kp_ok = true;
+		pr_info("lcffix: vote kprobe @ %px (full_hook=%d)\n",
+			vote_kp.addr, full_hook);
+	} else {
+		pr_warn("lcffix: register_kprobe(vote) -> %d (full_hook 不可用)\n", ret);
+	}
+
 	pr_info("lcffix: ready @ %s (addr=%px, enable=%d, maxactive=%d)\n",
 		chosen, lcf_krp.kp.addr, lcf_enable, LCF_MAXACTIVE);
 	pr_info("lcffix: 写入 /sys/module/lcffix/parameters/lcf_enable=1 才生效\n");
@@ -157,9 +401,20 @@ static int __init lcffix_init(void)
 
 static void __exit lcffix_exit(void)
 {
+	WRITE_ONCE(full_hook, false);
+	WRITE_ONCE(ladder_hook, false);
+	if (puc_kp_ok) {
+		unregister_kprobe(&puc_kp);
+		puc_kp_ok = false;
+	}
+	if (vote_kp_ok) {
+		unregister_kprobe(&vote_kp);
+		vote_kp_ok = false;
+	}
 	unregister_kretprobe(&lcf_krp);
-	pr_info("lcffix: unloaded (seen=%d forced=%d nmissed=%d)\n",
-		atomic_read(&lcf_seen), atomic_read(&lcf_forced), lcf_krp.nmissed);
+	pr_info("lcffix: unloaded (seen=%d forced=%d nmissed=%d full_seen=%d full_blocked=%d)\n",
+		atomic_read(&lcf_seen), atomic_read(&lcf_forced), lcf_krp.nmissed,
+		atomic_read(&full_seen), atomic_read(&full_blocked));
 }
 
 module_init(lcffix_init);

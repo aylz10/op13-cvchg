@@ -1,4 +1,8 @@
 #!/system/bin/sh
+
+# fail-safe：看门狗起手先清掉满充钩子，避免服务异常退出后钩子残留
+echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
+echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
 # zwcv2 runtime watchdog: if service dies (SIGKILL), kill controller/waiter
 # and clear active/handover force nodes + mmi_charging_enable=1.
 # usage: watchdog.sh <service_pid> <moddir>
@@ -17,8 +21,8 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
 else
     : "${VOT:=/proc/oplus-votable}"
     : "${MMI:=/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable}"
-    : "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE PPS_DISABLE CHG_DISABLE}"
-    : "${STOCK_HANDOVER_NODES:=VOOC_CURR WIRED_FCC WIRED_ICL VOOC_DISABLE}"
+    : "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE}"
+    : "${STOCK_HANDOVER_NODES:=VOOC_CURR WIRED_FCC WIRED_ICL}"
     log_ts() { date '+%F %T'; }
     clear_all_forces() {
         local v

@@ -567,6 +567,38 @@ html, body {
   color: var(--mx-text-sec);
   line-height: 1.4;
 }
+.row-title-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.row-title-line b {
+  display: inline-block;
+}
+.node-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  background: var(--mx-surface-2);
+  color: var(--mx-text-sec);
+}
+.node-pill.ok {
+  background: var(--mx-green-tint);
+  color: var(--mx-green);
+}
+.node-pill.warn {
+  background: var(--mx-amber-tint);
+  color: var(--mx-amber);
+}
+.node-pill.offline {
+  background: var(--mx-surface-2);
+  color: var(--mx-text-sec);
+}
 
 .miuix-switch {
   position: relative;

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -131,16 +131,41 @@
         <div class="card-head">
           <div>
             <h2>协议与实验策略</h2>
-            <p>控制协议握手倾向与分支伪插拔策略</p>
+            <p>控制协议握手开关与分支伪插拔策略（协议变更需重新拔插生效）</p>
           </div>
         </div>
 
         <div class="miuix-row">
           <div class="row-text">
-            <b>UFCS 协议优先 (UFCS_ENABLE)</b>
-            <span id="ufcsHint">开：优先 UFCS 100W/33W；关：禁 UFCS，由充电器握手 PPS（受控）或原厂协议（需拔插）</span>
+            <div class="row-title-line">
+              <b>UFCS 协议 (UFCS_ENABLE)</b>
+              <small class="node-pill" id="ufcsNodePill">—</small>
+            </div>
+            <span id="ufcsHint">开启：允许协商 UFCS（由本模块控流）；关闭：禁止协商 UFCS，多协议头将按优先级尝试 SVOOC 或 PPS</span>
           </div>
           <button class="miuix-switch" id="ufcsSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+
+        <div class="miuix-row">
+          <div class="row-text">
+            <div class="row-title-line">
+              <b>SVOOC / VOOC 协议 (VOOC_ENABLE)</b>
+              <small class="node-pill" id="voocNodePill">—</small>
+            </div>
+            <span id="voocHint">关闭可禁止协商 SVOOC，与 UFCS 同时关闭可让多协议充电头走 PPS；开启时 SVOOC 仍交还原厂控制</span>
+          </div>
+          <button class="miuix-switch" id="voocSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+
+        <div class="miuix-row">
+          <div class="row-text">
+            <div class="row-title-line">
+              <b>PPS 协议 (PPS_ENABLE)</b>
+              <small class="node-pill" id="ppsNodePill">—</small>
+            </div>
+            <span id="ppsHint">关闭后禁止协商 PPS；至少需保留一种快充协议开启</span>
+          </div>
+          <button class="miuix-switch" id="ppsSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
 
         <div class="miuix-row">
@@ -225,7 +250,7 @@
         <div class="card-head">
           <div>
             <h2>电流封顶、CV_ONLY 与重接管</h2>
-            <p>CAP_MAX 为全局上限，运行中另叠加 UFCS≤9100 / PPS≤PPS_CAP_MAX 与协议功率查表封顶</p>
+            <p>CAP_MAX 范围 500–13700 mA：原厂 100W DTBO 下 CAP 自动封顶 9100 mA，刷入 150W DTBO / 解锁驱动 (CPA &gt; 100W) 时最高支持至 13700 mA（约 124W）；PPS 受 PPS_CAP_MAX 限制</p>
           </div>
         </div>
         <div class="form-grid">
@@ -374,7 +399,7 @@
           </label>
           <label class="field">
             <span>解锁电压 FAILSAFE_RECOVER (mV)</span>
-            <input id="inFsRecover" type="number" step="10" min="3800" max="4580" disabled>
+            <input id="inFsRecover" type="number" step="10" min="3800" max="4500" disabled>
           </label>
         </div>
       </section>
@@ -411,7 +436,7 @@
         <div class="miuix-row compact">
           <div class="row-text">
             <b>启用 LCF 屏蔽 (lcf_enable)</b>
-            <span>手动关闭会联动恢复 UFCS_ENABLE=1；50°C 交还原厂时自动关闭</span>
+            <span>UFCS 满电防断充内核钩子；50°C 交还原厂时自动关闭，降温后恢复（与协议开关解耦）</span>
           </div>
           <button class="miuix-switch" id="lcfEnableSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
@@ -428,7 +453,7 @@
         <div class="card-head">
           <div>
             <h2>Votable 节点与 MMI 监视</h2>
-            <p id="nodesSubtitle">8 个核心强控节点实时状态</p>
+            <p id="nodesSubtitle">9 个核心强控节点实时状态</p>
           </div>
           <button class="text-btn" id="reloadNodesBtn" type="button">刷新节点</button>
         </div>
@@ -569,6 +594,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

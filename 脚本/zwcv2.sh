@@ -1,15 +1,16 @@
 #!/system/bin/sh
 # =============================================================================
 # zwcv2.sh v1.4.2-timer — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器（timer reset）
-#   UFCS(15) / PPS(8)；动态 cap；主动 CV_ONLY；FAILSAFE 地板锁存；SVOOC(14) 交还原厂。
-#   控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/DISABLE）
-#   清理节点：8 个模块活动节点 (VOT_NODES) + 4 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
-#   UFCS_ENABLE=1 默认：UFCS 优先；=0：UFCS_DISABLE=1，PPS/SVOOC 由充电器选择（仅控 PPS，SVOOC 由原厂控制）。
+#   UFCS(15) / PPS(8) 恒压控流；动态 cap；主动 CV_ONLY；FAILSAFE 地板锁存；SVOOC(14) 旁路交还原厂。
+#   控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
+#   清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
+#   协议开关：UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE（均默认 1，不可同时为 0；禁用对应置 *_DISABLE=1，
+#   需物理重新拔插生效；模块仅对 UFCS(15) 与 PPS(8) 调流，SVOOC(14) 开启时仍旁路交还原厂控制）。
 #   功率自适应：按 min(adapter_power, cpa_power) 计算上限，受全局 CAP_MAX(默认12500, 500..13700)
-#   及协议封顶约束：PPS<=PPS_CAP_MAX(5000)、UFCS<=UFCS_CAP_MAX(9100)。
+#   及协议封顶约束：PPS<=PPS_CAP_MAX(5000)、UFCS 原厂 100W DTBO 下封顶 9100（150W DTBO 下 <=UFCS_CAP_MAX=13700）。
 #   UFCS 目标 4560mV；PPS 目标 PPS_SETPOINT=4480mV（<4500mV DT 回落点，已移除 PPS 5V）。
-#   温控模型：<=50°C 走可定制折线降流；>=50°C(ENGAGE_MAX_TEMP=500) 释放全部节点并
-#   置 lcf_enable=0 完整交还原厂，降至 <=ENGAGE_RESUME_TEMP(480) 后恢复接管。
+#   温控模型：<=50°C 走可定制折线降流；>=50°C(ENGAGE_MAX_TEMP=500) 释放全部节点、置位 $HT_HOLD_FILE 并
+#   置 lcf_enable=0 完整交还原厂（高温退出/重启均保持挂起），降至 <=ENGAGE_RESUME_TEMP(480) 后恢复接管。
 #   FAILSAFE(4575mV)：电芯安全红线对全协议保持 4575mV，锁存优先级高于高温退出。
 # =============================================================================
 
@@ -82,10 +83,15 @@ zero_ibat_hits=0
 write_fail=0
 last_chgtype=0
 ufcs_last=""
+vooc_last=""
+pps_last=""
 fv_last=""
 gauge_last=""
-lcf_missing_logged=0
+proto_safety_logged=0
 high_temp_hold=0
+full_hook_on=0
+ladder_hook_on=0
+LADDER_MV=4570
 high_temp_logged=0
 
 eff_setpoint=4560
@@ -172,10 +178,14 @@ compute_eff_thresholds() {
         eff_hard_red=$HARD_RED
         eff_vbat_cv_only=$VBAT_CV_ONLY
     fi
+    # 阶梯末档目标：SETPOINT + margin，钳在 4400..4590
+    LADDER_MV=$((eff_setpoint + LADDER_MV_MARGIN))
+    [ "$LADDER_MV" -gt 4590 ] && LADDER_MV=4590
+    [ "$LADDER_MV" -lt 4400 ] && LADDER_MV=4400
 }
 
-apply_ufcs_switch() {
-    sync_protocol_disables "$UFCS_ENABLE"
+apply_protocol_switches() {
+    sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
 }
 
 apply_forces() {
@@ -185,10 +195,18 @@ apply_forces() {
     vset $VOT/FV_MAX/force_active 1 || write_fail=1
     vset $VOT/GAUGE_UPDATE/force_val "$GAUGE_RATE" || write_fail=1
     vset $VOT/GAUGE_UPDATE/force_active 1 || write_fail=1
-    apply_ufcs_switch
+    apply_protocol_switches
 }
 
 release_all() {
+    if [ "$full_hook_on" = "1" ]; then
+        lcf_set full_hook 0 || true
+        full_hook_on=0
+    fi
+    if [ "$ladder_hook_on" = "1" ]; then
+        lcf_set ladder_hook 0 || true
+        ladder_hook_on=0
+    fi
     log "RELEASE_ALL forces"
     clear_all_forces
     engaged=0
@@ -233,11 +251,11 @@ write_current() {
     return 0
 }
 
-# PPS 的 vbus 跟随 2×vbat（低 SOC 只有 7–8V）；UFCS 为 ~9–11V。
+# PPS 的 vbus 跟随 2×vbat（低 SOC 约 7–8V）；UFCS 低 SOC 约 7.3–7.7V、中高段 ~9–11V。
 high_v_mv() {
     case "$g_chgtype" in
         8) echo 5500 ;;
-        15) echo 8000 ;;
+        15) echo 6500 ;;
         *) echo 5000 ;;
     esac
 }
@@ -397,42 +415,39 @@ timer_reset() {
 
 cleanup_done=0
 cleanup() {
+    lcf_set full_hook 0 || true
+    full_hook_on=0
+    lcf_set ladder_hook 0 || true
+    ladder_hook_on=0
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
     log "CLEANUP"
     release_all
     mmi_restore
-    if [ "$high_temp_hold" = "1" ]; then
-        lcf_set lcf_enable 1 || true
-        high_temp_hold=0
-    fi
 }
 trap 'cleanup; exit 0' INT TERM HUP
 trap cleanup EXIT
 
-enforce_ufcs_failclosed() {
-    if [ "$UFCS_ENABLE" = "0" ] && [ "$high_temp_hold" = "0" ]; then
-        if ! lcffix_armed; then
-            if [ "$lcf_missing_logged" = "0" ]; then
-                log "LCFFIX_MISSING fail-closed -> UFCS_ENABLE=1"
-                lcf_missing_logged=1
-            fi
-            UFCS_ENABLE=1
-        else
-            lcf_missing_logged=0
+check_protocol_safety() {
+    if ! enforce_protocol_safety; then
+        if [ "$proto_safety_logged" = "0" ]; then
+            log "ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1"
+            proto_safety_logged=1
         fi
-    elif [ "$UFCS_ENABLE" != "0" ]; then
-        lcf_missing_logged=0
+    else
+        proto_safety_logged=0
     fi
 }
 
 load_conf() {
     conf_parse_file "$CONF"
-    enforce_ufcs_failclosed
+    check_protocol_safety
 }
 
 load_conf
 ufcs_last=$UFCS_ENABLE
+vooc_last=$VOOC_ENABLE
+pps_last=$PPS_ENABLE
 fv_last=$FV_TARGET
 gauge_last=$GAUGE_RATE
 
@@ -441,25 +456,56 @@ if ! check_nodes; then
     exit 1
 fi
 
-log "zwcv2 v1.4.2-timer start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "zwcv2 v1.5.0-ladder start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 
+_init_temp=""
+if read_batt_temp; then
+    _init_temp=$_batt_temp
+    ht_hold_is_active "$_init_temp" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"
+    _ht_active=$?
+else
+    ht_hold_is_active
+    _ht_active=$?
+fi
+
 log "STARTUP_CLEANUP stale forces"
-release_all
-mmi_restore
-apply_ufcs_switch
-log "UFCS_ENABLE=$UFCS_ENABLE (replug required after change)"
+if [ "$_ht_active" = "0" ]; then
+    high_temp_hold=1
+    high_temp_logged=1
+    if is_num "$_init_temp" && [ "$_init_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
+        ht_hold_set
+    fi
+    lcf_set lcf_enable 0 || true
+    release_all
+    mmi_restore
+    log "STARTUP_HIGH_TEMP_HOLD temp=${_init_temp:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP -> stock (protocol switches deferred)"
+elif ht_hold_exists; then
+    ht_hold_clear
+    lcf_set lcf_enable 1 || true
+    release_all
+    mmi_restore
+    apply_protocol_switches
+    log "HIGH_TEMP_RESUME_STARTUP temp=${_init_temp:-NA} <= $ENGAGE_RESUME_TEMP ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE"
+else
+    release_all
+    mmi_restore
+    apply_protocol_switches
+    log "PROTO_SWITCHES ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE (replug required after change)"
+fi
 
 while true; do
     load_conf
-    if [ "$UFCS_ENABLE" != "$ufcs_last" ]; then
+    if [ "$UFCS_ENABLE" != "$ufcs_last" ] || [ "$VOOC_ENABLE" != "$vooc_last" ] || [ "$PPS_ENABLE" != "$pps_last" ]; then
         ufcs_last=$UFCS_ENABLE
+        vooc_last=$VOOC_ENABLE
+        pps_last=$PPS_ENABLE
         if [ "$high_temp_hold" = "0" ]; then
-            apply_ufcs_switch
-            log "UFCS_ENABLE=$UFCS_ENABLE changed -> replug required"
+            apply_protocol_switches
+            log "PROTO_SWITCHES changed ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE -> replug required"
         else
-            log "UFCS_ENABLE=$UFCS_ENABLE changed during high_temp_hold (deferred)"
+            log "PROTO_SWITCHES changed ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE during high_temp_hold (deferred)"
         fi
     fi
     if [ "$FV_TARGET" != "$fv_last" ]; then
@@ -493,6 +539,24 @@ while true; do
     fetch_fail=0
     update_cap
     compute_eff_thresholds
+
+    # FULL_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 立刻把满充判定还给内核
+    if [ "$full_hook_on" = "1" ]; then
+        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || [ "$g_vbat_mv" -ge $((FULL_HOOK_MV + 5)) ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
+            lcf_set full_hook 0 || true
+            full_hook_on=0
+            log "FULL_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (kernel full-vote restored)"
+        fi
+    fi
+
+    # LADDER_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 把阶梯表末档还给内核
+    if [ "$ladder_hook_on" = "1" ]; then
+        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || [ "$g_vbat_mv" -ge "$LADDER_MV" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
+            lcf_set ladder_hook 0 || true
+            ladder_hook_on=0
+            log "LADDER_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (ladder table restored)"
+        fi
+    fi
 
     if [ "$write_fail" = "1" ]; then
         log "WRITE_FAIL -> release/exit"
@@ -576,29 +640,41 @@ while true; do
         if [ "$engaged" = "1" ]; then
             log "HIGH_TEMP_RELEASE temp=$g_temp >= $ENGAGE_MAX_TEMP (proto=$active_proto) -> stock"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_RELEASE"
+            high_temp_logged=0
+        fi
+        if [ "$high_temp_logged" = "0" ]; then
+            [ "$engaged" = "1" ] || {
+                log "HIGH_TEMP_HOLD temp=$g_temp >= $ENGAGE_MAX_TEMP -> wait <= $ENGAGE_RESUME_TEMP"
+                csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_HOLD"
+            }
             release_all
-            high_temp_hold=1
+            ht_hold_set
             lcf_set lcf_enable 0 || true
             high_temp_logged=1
-        elif [ "$high_temp_logged" = "0" ]; then
-            log "HIGH_TEMP_HOLD temp=$g_temp >= $ENGAGE_MAX_TEMP -> wait <= $ENGAGE_RESUME_TEMP"
+        elif ! ht_hold_exists; then
+            log "HIGH_TEMP_HOLD temp=$g_temp >= $ENGAGE_MAX_TEMP -> wait <= $ENGAGE_RESUME_TEMP (re-hold)"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_HOLD"
             release_all
-            high_temp_hold=1
+            ht_hold_set
             lcf_set lcf_enable 0 || true
-            high_temp_logged=1
+        else
+            read_val "$LCF_PARAM_DIR/lcf_enable"
+            if [ "$_rv" = "1" ] || [ "$_rv" = "Y" ]; then
+                lcf_set lcf_enable 0 || true
+            fi
         fi
         high_temp_hold=1
         sleep 5
         continue
     elif [ "$high_temp_hold" = "1" ]; then
         if [ "$g_temp" -le "$ENGAGE_RESUME_TEMP" ]; then
+            ht_hold_clear
             high_temp_hold=0
             high_temp_logged=0
             lcf_set lcf_enable 1 || true
-            enforce_ufcs_failclosed
-            apply_ufcs_switch
-            log "HIGH_TEMP_RESUME temp=$g_temp <= $ENGAGE_RESUME_TEMP"
+            check_protocol_safety
+            apply_protocol_switches
+            log "HIGH_TEMP_RESUME temp=$g_temp <= $ENGAGE_RESUME_TEMP ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE"
         else
             if [ "$engaged" = "1" ]; then
                 release_all
@@ -615,7 +691,7 @@ while true; do
             if [ "$engaged" = "1" ]; then
                 log "unsupported protocol type=$g_chgtype -> release"
                 release_all
-                apply_ufcs_switch
+                [ "$high_temp_hold" = "0" ] && apply_protocol_switches
             fi
             sleep 5
             continue
@@ -626,7 +702,7 @@ while true; do
         if [ "$engaged" = "1" ]; then
             log "cap invalid -> release"
             release_all
-            apply_ufcs_switch
+            [ "$high_temp_hold" = "0" ] && apply_protocol_switches
         fi
         sleep 1
         continue
@@ -665,6 +741,20 @@ while true; do
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
         else
             log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current sp=$eff_setpoint cv=$cv_only target=$target_current"
+        fi
+        if [ "$FULL_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } && [ "$full_hook_on" = "0" ]; then
+            if lcf_set full_hook 1; then
+                full_hook_on=1
+                log "FULL_HOOK on type=$g_chgtype target=$FULL_HOOK_MV max_temp=$FULL_HOOK_MAX_TEMP (kernel full-vote suppressed)"
+            fi
+        fi
+        # 阶梯末档改写：把三方 PPS/UFCS 曲线末档从 4500 抬到 SETPOINT+margin（默认 4570）
+        if [ "$LADDER_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } \
+           && [ "$eff_setpoint" -ge 4500 ] && [ "$ladder_hook_on" = "0" ]; then
+            if lcf_set ladder_vbat "$LADDER_MV" && lcf_set ladder_hook 1; then
+                ladder_hook_on=1
+                log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV setpoint=$eff_setpoint (curve end raised)"
+            fi
         fi
     fi
 
@@ -753,7 +843,7 @@ while true; do
         log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc vbus=$g_vbus_mv -> RELEASE_ALL"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,BUS_DROP"
         release_all
-        apply_ufcs_switch
+        [ "$high_temp_hold" = "0" ] && apply_protocol_switches
         sleep 2
         continue
     fi
@@ -764,7 +854,7 @@ while true; do
             log "TERMINATE soc=$g_soc ibat=$g_ibat_ma -> release all"
             done_full=1
             release_all
-            apply_ufcs_switch
+            [ "$high_temp_hold" = "0" ] && apply_protocol_switches
             continue
         fi
     else

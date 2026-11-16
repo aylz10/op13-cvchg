@@ -41,7 +41,7 @@
   };
 
   var ERR_MAP = {
-    lcffix_not_armed: "lcffix 内核模块未启用或未加载，禁止关闭 UFCS（fail-closed）",
+    lcffix_not_armed: "lcffix 内核模块未启用或未加载",
     lcffix_not_loaded: "lcffix 内核模块未加载",
     invalid_curve: "温控曲线无效：需满足 20°C ≤ TLO < TMID < THI ≤ 50°C 且 地板 ≤ I* ≤ 13700",
     invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 50°C",
@@ -50,7 +50,14 @@
     not_found: "目标文件不存在",
     mkdir_failed: "创建 Download 导出目录失败",
     copy_failed: "导出复制失败",
-    no_ksu: "未检测到 KernelSU WebUI 环境"
+    no_ksu: "未检测到 KernelSU WebUI 环境",
+    unknown_key: "未知配置键名",
+    invalid_arg: "命令参数无效",
+    unknown_cmd: "未知后端命令",
+    missing_common_sh: "缺少公共库 lib/common.sh，模块文件可能不完整",
+    timeout: "命令执行超时，请稍后重试",
+    all_protocols_disabled: "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS",
+    high_temp_hold: "当前处于高温退回原厂保护期（≥MAX_TEMP），禁止手动开启 lcf_enable"
   };
 
   var CSV_SERIES_META = [
@@ -252,6 +259,41 @@
     el.setAttribute("aria-checked", on ? "true" : "false");
   }
 
+  function formatCmdError(res, kv, fallbackMsg) {
+    var code = (kv && kv.CODE) || (res && res.err) || "";
+    var base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : ""));
+    if (kv && kv.DETAIL) return base + " (" + kv.DETAIL + ")";
+    return base;
+  }
+
+  function syncFsRecoverMax(warnMv) {
+    var fsEl = $("inFsRecover");
+    if (!fsEl) return;
+    var w = num(warnMv, 4500);
+    if (w < 4200 || w > 4580) w = 4500;
+    fsEl.max = String(w);
+  }
+
+  function updateProtoRowNodeState(pillId, enabled, disActive, disVal, isHt) {
+    var el = $(pillId);
+    if (!el) return;
+    var forcedOff = (disActive === "1" && disVal === "1");
+    el.className = "node-pill";
+    if (forcedOff) {
+      el.classList.add("warn");
+      el.textContent = enabled ? "节点仍禁用(待同步)" : "节点已禁用";
+    } else if (!enabled && isHt) {
+      el.classList.add("warn");
+      el.textContent = "高温放行(延迟生效)";
+    } else if (!enabled) {
+      el.classList.add("offline");
+      el.textContent = "节点未禁用(待同步)";
+    } else {
+      el.classList.add("ok");
+      el.textContent = "节点已放行";
+    }
+  }
+
   function addNotice(kind, text) {
     var host = $("notices");
     if (!host) return;
@@ -271,13 +313,17 @@
 
   function renderNotices(d) {
     var hasK = hasKsu();
+    var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
     var key = [
       hasK ? 1 : 0,
       d.MOD_DISABLED || "",
       d.LCF_LOADED || "",
       d.LCF_ENABLE || "",
       d.CTL_PHASE || "",
+      d.HT_HOLD || "",
       d.CFG_UFCS_ENABLE || "",
+      d.CFG_VOOC_ENABLE || "",
+      d.CFG_PPS_ENABLE || "",
       d.WIRED_ONLINE || "",
       d.CHARGE_TYPE || "",
       d.CFG_PRESET_OVERRIDE || "",
@@ -298,12 +344,14 @@
     if (d.MOD_DISABLED === "1") {
       addNotice("warn", "模块在 KernelSU 中处于禁用状态。");
     }
-    if (d.LCF_LOADED !== "1") {
-      addNotice("danger", "lcffix 内核模块未加载，UFCS 禁用已 fail-closed 锁回 UFCS_ENABLE=1。");
-    } else if (d.LCF_ENABLE !== "Y" && d.CTL_PHASE !== "high_temp") {
-      addNotice("danger", "lcffix 内核开关未启用（lcf_enable=N），UFCS 禁用功能已 fail-closed 锁回 UFCS_ENABLE=1。");
+    if (!isHt && d.CFG_UFCS_ENABLE === "1") {
+      if (d.LCF_LOADED !== "1") {
+        addNotice("warn", "lcffix 内核模块未加载，UFCS 满电防断充钩子未启用（不影响关闭 UFCS）。");
+      } else if (d.LCF_ENABLE !== "Y") {
+        addNotice("warn", "lcffix 内核开关未激活（lcf_enable=N），UFCS 满电防断充钩子未启用。");
+      }
     }
-    if (d.CTL_PHASE === "high_temp") {
+    if (isHt) {
       var mxT = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
       var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
       addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭 lcffix，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
@@ -312,8 +360,18 @@
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
       addNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
     }
-    if (d.CFG_UFCS_ENABLE === "0" && d.WIRED_ONLINE === "1" && d.CHARGE_TYPE === "15") {
-      addNotice("warn", "UFCS 已配置禁用但当前仍处于 UFCS 握手，请物理拔插充电器以重新握手 PPS 或原厂协议。");
+    var protoConflict = d.WIRED_ONLINE === "1" && (
+      (d.CHARGE_TYPE === "15" && d.CFG_UFCS_ENABLE === "0") ||
+      (d.CHARGE_TYPE === "14" && d.CFG_VOOC_ENABLE === "0") ||
+      (d.CHARGE_TYPE === "8"  && d.CFG_PPS_ENABLE === "0")
+    );
+    if (protoConflict) {
+      var curProtoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
+      if (isHt) {
+        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
+      } else {
+        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
+      }
     }
     if (d.CFG_PRESET_OVERRIDE === "1" && d.CFG_TEMP_PRESET !== "custom") {
       addNotice("info", "检测到 zwcv1.conf 存在未注释的曲线覆盖项，当前温度拐点已被手动覆盖。");
@@ -420,6 +478,11 @@
   }
 
   function renderStatus(d) {
+    d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
+    d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
+    d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
+
     state.status = d;
     $("verText").textContent = d.MOD_VERSION || "—";
 
@@ -437,7 +500,7 @@
     var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
     $("protoChip").textContent = "协议 " + protoName;
     $("socChip").textContent = "真实SOC " + (d.BATT_SOC || "—") + "%";
-    $("lcfChip").textContent = d.LCF_ENABLE === "Y" ? ("LCF 拦截 " + (d.LCF_FORCED || 0)) : (d.CTL_PHASE === "high_temp" ? "LCF 高温退回" : "LCF 未生效");
+    $("lcfChip").textContent = d.LCF_ENABLE === "Y" ? ("LCF 拦截 " + (d.LCF_FORCED || 0)) : (isHt ? "LCF 高温退回" : "LCF 未生效");
 
     var uiSoc = Math.max(0, Math.min(100, num(d.UI_SOC, 0)));
     $("socRing").style.setProperty("--soc", String(uiSoc));
@@ -477,10 +540,20 @@
       num(d.CFG_ENGAGE_RESUME_TEMP, 480)
     );
 
-    // Overview Switches
-    setSwitch("ufcsSwitch", d.CFG_UFCS_ENABLE === "1");
+    // Overview Switches & Protocol Disable Node States
+    var ufcsOn = d.CFG_UFCS_ENABLE === "1";
+    var voocOn = d.CFG_VOOC_ENABLE === "1";
+    var ppsOn  = d.CFG_PPS_ENABLE === "1";
+    setSwitch("ufcsSwitch", ufcsOn);
+    setSwitch("voocSwitch", voocOn);
+    setSwitch("ppsSwitch", ppsOn);
     setSwitch("timerResetSwitch", d.CFG_TIMER_RESET_ENABLE === "1");
-    $("ufcsSwitch").disabled = (d.LCF_LOADED !== "1" || (d.LCF_ENABLE !== "Y" && d.CTL_PHASE !== "high_temp")) && d.CFG_UFCS_ENABLE === "1";
+    $("ufcsSwitch").disabled = false;
+    $("voocSwitch").disabled = false;
+    $("ppsSwitch").disabled = false;
+    updateProtoRowNodeState("ufcsNodePill", ufcsOn, d.UFCS_DIS_ACTIVE, d.UFCS_DIS_VAL, isHt);
+    updateProtoRowNodeState("voocNodePill", voocOn, d.VOOC_DIS_ACTIVE, d.VOOC_DIS_VAL, isHt);
+    updateProtoRowNodeState("ppsNodePill",  ppsOn,  d.PPS_DIS_ACTIVE,  d.PPS_DIS_VAL,  isHt);
 
     // Service Summary
     var svcUp = num(d.SVC_PID, 0) > 0;
@@ -532,15 +605,17 @@
 
   function fillHvFields(d) {
     if (!d) return;
+    var warnZone = valOr(d.CFG_WARN_ZONE, 4500);
     $("inSetpoint").value = valOr(d.CFG_SETPOINT, 4560);
     $("inPpsSetpoint").value = valOr(d.CFG_PPS_SETPOINT, 4480);
     $("inFvTarget").value = valOr(d.CFG_FV_TARGET, 4500);
-    $("inWarnZone").value = valOr(d.CFG_WARN_ZONE, 4500);
+    $("inWarnZone").value = warnZone;
     $("inStopZone").value = valOr(d.CFG_STOP_ZONE, 4530);
     $("inVoltMax").value = valOr(d.CFG_VOLT_MAX, 4565);
     $("inHardRed").value = valOr(d.CFG_HARD_RED, 4570);
     $("inFailsafe").value = valOr(d.CFG_FAILSAFE, 4575);
     $("inFsHold").value = valOr(d.CFG_FAILSAFE_HOLD_TICKS, 3);
+    syncFsRecoverMax(warnZone);
     $("inFsRecover").value = valOr(d.CFG_FAILSAFE_RECOVER_MV, 4200);
   }
 
@@ -612,8 +687,10 @@
       var res = await execAsync(sh("set_conf " + pairs.join(" ")));
       var kv = parseKV(res.out);
       if (kv.RESULT === "ok") {
-        if (kv.REPLUG_REQUIRED === "1") {
-          toast("已保存；请物理拔插充电器切换协议");
+        if (kv.DEFERRED_HIGH_TEMP === "1") {
+          toast("配置已保存；当前处于高温退回原厂状态，降温恢复后自动生效");
+        } else if (kv.REPLUG_REQUIRED === "1") {
+          toast("配置已保存，请物理重新拔插充电器使其生效");
         } else {
           toast("配置已应用并生效");
         }
@@ -621,9 +698,7 @@
         await loadStatus(true);
         return true;
       } else {
-        var code = kv.CODE || res.err;
-        var baseErr = ERR_MAP[code] || ("保存失败: " + code);
-        toast(kv.DETAIL ? (baseErr + " (" + kv.DETAIL + ")") : baseErr);
+        toast(formatCmdError(res, kv, "保存失败"));
         if (opts.revertOnFail) await loadStatus(true);
         return false;
       }
@@ -725,6 +800,11 @@
 
   async function loadDiag(includeCsvChart) {
     var res = await execAsync(sh("diag"));
+    var kv = parseKV(res.out);
+    if (kv.RESULT !== "ok") {
+      if (hasKsu()) toast(formatCmdError(res, kv, "加载诊断信息失败"));
+      return;
+    }
     var raw = String(res.out || "");
     var split = raw.split(/\r?\n---BEGIN---\r?\n/);
     var headLines = split[0].split(/\r?\n/);
@@ -739,14 +819,25 @@
 
   async function loadNodes() {
     var res = await execAsync(sh("nodes"));
+    var kv = parseKV(res.out);
+    if (kv.RESULT !== "ok") {
+      if (hasKsu()) toast(formatCmdError(res, kv, "读取节点失败"));
+      return false;
+    }
     renderNodesFromLines(String(res.out || "").split(/\r?\n/));
+    return true;
   }
 
   async function loadLogs() {
     var res = await execAsync(sh("logs 120"));
     var kv = parseKV(res.out);
+    if (kv.RESULT !== "ok") {
+      if (hasKsu()) toast(formatCmdError(res, kv, "读取日志失败"));
+      return false;
+    }
     state.rawLogs = kv._BODY || "(暂无日志)";
     renderLogs();
+    return true;
   }
 
   function renderLogs() {
@@ -757,9 +848,9 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|CAP |CV_ONLY|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_RESUME|TIMER_RESET|TERMINATE|PROTO_SWITCH|UFCS_ENABLE|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|CAP |CV_ONLY|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|TIMER_RESET|TERMINATE|PROTO_SWITCH|PROTOCOLS_SWITCH|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
-        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP/.test(l)) filtered.push(l);
+        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }
@@ -1306,13 +1397,41 @@
       applyConfPairs(["TEMP_PRESET=custom"], { keepDirty: state.dirty });
     });
 
+    function handleProtoSwitchClick(cfgKey, switchId) {
+      if (!state.status) return;
+      var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
+      var curV = state.status.CFG_VOOC_ENABLE === "0" ? "0" : "1";
+      var curP = state.status.CFG_PPS_ENABLE === "0" ? "0" : "1";
+      var curVal = state.status[cfgKey] === "0" ? "0" : "1";
+      var next = curVal === "1" ? "0" : "1";
+
+      var nextU = cfgKey === "CFG_UFCS_ENABLE" ? next : curU;
+      var nextV = cfgKey === "CFG_VOOC_ENABLE" ? next : curV;
+      var nextP = cfgKey === "CFG_PPS_ENABLE" ? next : curP;
+
+      if (nextU === "0" && nextV === "0" && nextP === "0") {
+        setSwitch(switchId, curVal === "1");
+        toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
+        return;
+      }
+
+      setSwitch(switchId, next === "1");
+      state.status[cfgKey] = next;
+      var confKey = cfgKey.replace(/^CFG_/, "");
+      applyConfPairs([confKey + "=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
+    }
+
     // Overview Switches (optimistic UI, isolated from Tab 2 dirty state)
     $("ufcsSwitch").addEventListener("click", function () {
-      if (!state.status) return;
-      var next = state.status.CFG_UFCS_ENABLE === "1" ? "0" : "1";
-      setSwitch("ufcsSwitch", next === "1");
-      state.status.CFG_UFCS_ENABLE = next;
-      applyConfPairs(["UFCS_ENABLE=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
+      handleProtoSwitchClick("CFG_UFCS_ENABLE", "ufcsSwitch");
+    });
+
+    $("voocSwitch").addEventListener("click", function () {
+      handleProtoSwitchClick("CFG_VOOC_ENABLE", "voocSwitch");
+    });
+
+    $("ppsSwitch").addEventListener("click", function () {
+      handleProtoSwitchClick("CFG_PPS_ENABLE", "ppsSwitch");
     });
 
     $("timerResetSwitch").addEventListener("click", function () {
@@ -1329,7 +1448,12 @@
         setBusy(true);
         mutationGen++;
         try {
-          await execAsync(sh("restart_service"));
+          var res = await execAsync(sh("restart_service"));
+          var kv = parseKV(res.out);
+          if (kv.RESULT !== "ok") {
+            toast(formatCmdError(res, kv, "重启控制服务失败"));
+            return;
+          }
           toast("服务已重启，约 25 秒后重新接入监听");
           setTimeout(function () { loadStatus(true); }, 1500);
         } finally { setBusy(false); }
@@ -1341,7 +1465,13 @@
         setBusy(true);
         mutationGen++;
         try {
-          await execAsync(sh("stop_and_clear"));
+          var res = await execAsync(sh("stop_and_clear"));
+          var kv = parseKV(res.out);
+          if (kv.RESULT !== "ok") {
+            toast(formatCmdError(res, kv, "停用控充失败"));
+            await loadStatus(true);
+            return;
+          }
           toast("已停用控充并释放全部强控节点");
           await loadStatus(true);
         } finally { setBusy(false); }
@@ -1350,21 +1480,40 @@
 
     $("clearNodesBtn").addEventListener("click", async function () {
       setBusy(true);
+      mutationGen++;
       try {
-        await execAsync(sh("clear_forces"));
+        var res = await execAsync(sh("clear_forces"));
+        var kv = parseKV(res.out);
+        if (kv.RESULT !== "ok") {
+          toast(formatCmdError(res, kv, "清理节点失败"));
+          return;
+        }
         toast("已清理全部强控节点并恢复 mmi=1");
+        await loadStatus(true);
         if (state.tab === "diag") loadNodes();
       } finally { setBusy(false); }
     });
 
     $("resetConfBtn").addEventListener("click", function () {
-      openModal("恢复默认配置", "将把 zwcv1.conf 重置为默认参数（balanced + UFCS_ENABLE=1）。确认重置？", async function () {
+      openModal("恢复默认配置", "将把 zwcv1.conf 重置为默认参数（balanced + UFCS/VOOC/PPS 全开）。确认重置？", async function () {
         setBusy(true);
         mutationGen++;
         try {
-          await execAsync(sh("reset_conf"));
+          var res = await execAsync(sh("reset_conf"));
+          var kv = parseKV(res.out);
+          if (kv.RESULT !== "ok") {
+            toast(formatCmdError(res, kv, "恢复默认配置失败"));
+            await loadStatus(true);
+            return;
+          }
           state.dirty = false;
-          toast("已恢复默认配置");
+          if (kv.DEFERRED_HIGH_TEMP === "1") {
+            toast("已恢复默认配置；当前处于高温退回原厂状态，降温恢复后自动生效");
+          } else if (kv.REPLUG_REQUIRED === "1") {
+            toast("已恢复默认配置，请物理重新拔插充电器使其生效");
+          } else {
+            toast("已恢复默认配置");
+          }
           await loadStatus(true);
         } finally { setBusy(false); }
       });
@@ -1375,6 +1524,12 @@
     for (var k = 0; k < inputs.length; k++) {
       inputs[k].addEventListener("input", function () { setDirty(true); });
     }
+    $("inWarnZone").addEventListener("input", function () {
+      var w = Number(String(this.value || "").trim());
+      if (isFinite(w) && w >= 4200 && w <= 4580) {
+        syncFsRecoverMax(Math.round(w));
+      }
+    });
 
     $("discardBtn").addEventListener("click", function () {
       if (state.status) fillTuningForm(state.status);
@@ -1430,12 +1585,18 @@
         );
       }
       var pairs = [];
+      var vals = {};
       if (d.CFG_TEMP_PRESET === "custom") pairs.push("TEMP_PRESET=custom");
       for (var sIdx = 0; sIdx < spec.length; sIdx++) {
         var row = spec[sIdx];
         var val = readNumInput(row[1], row[2], row[3]);
         if (val === null) return;
+        vals[row[0]] = val;
         pairs.push(row[0] + "=" + val);
+      }
+      if (state.hvUnlocked && vals.FAILSAFE_RECOVER_MV > vals.WARN_ZONE) {
+        toast("解锁电压 FAILSAFE_RECOVER_MV (" + vals.FAILSAFE_RECOVER_MV + "mV) 不能大于慢升区 WARN_ZONE (" + vals.WARN_ZONE + "mV)");
+        return;
       }
       applyConfPairs(pairs);
     });
@@ -1463,11 +1624,17 @@
       if (!state.status) return;
       var currentlyOn = state.status.LCF_ENABLE === "Y";
       if (currentlyOn) {
-        openModal("关闭 LCF 屏蔽", "关闭 lcf_enable 后，若当前 UFCS_ENABLE=0 会自动恢复 UFCS_ENABLE=1，防止无 LCF 保护下断充。确认关闭？", async function () {
+        openModal("关闭 LCF 屏蔽", "关闭 lcf_enable 将停用 UFCS 满电防断充钩子（不会改动你的协议开关配置）。确认关闭？", async function () {
           setBusy(true);
           mutationGen++;
           try {
-            await execAsync(sh("set_lcf enable 0"));
+            var res = await execAsync(sh("set_lcf enable 0"));
+            var kv = parseKV(res.out);
+            if (kv.RESULT !== "ok") {
+              toast(formatCmdError(res, kv, "关闭 lcf_enable 失败"));
+              await loadStatus(true);
+              return;
+            }
             toast("已关闭 lcf_enable");
             await loadStatus(true);
           } finally { setBusy(false); }
@@ -1477,7 +1644,13 @@
           setBusy(true);
           mutationGen++;
           try {
-            await execAsync(sh("set_lcf enable 1"));
+            var res = await execAsync(sh("set_lcf enable 1"));
+            var kv = parseKV(res.out);
+            if (kv.RESULT !== "ok") {
+              toast(formatCmdError(res, kv, "启用 lcf_enable 失败"));
+              await loadStatus(true);
+              return;
+            }
             toast("已启用 lcf_enable");
             await loadStatus(true);
           } finally { setBusy(false); }
@@ -1491,15 +1664,20 @@
       setBusy(true);
       mutationGen++;
       try {
-        await execAsync(sh("set_lcf debug " + next));
+        var res = await execAsync(sh("set_lcf debug " + next));
+        var kv = parseKV(res.out);
+        if (kv.RESULT !== "ok") {
+          toast(formatCmdError(res, kv, "切换 lcf_debug 失败"));
+          await loadStatus(true);
+          return;
+        }
         toast(next === "1" ? "已开启 LCF 内核调试日志" : "已关闭 LCF 内核调试日志");
         await loadStatus(true);
       } finally { setBusy(false); }
     });
 
-    $("reloadNodesBtn").addEventListener("click", function () {
-      loadNodes();
-      toast("节点已刷新");
+    $("reloadNodesBtn").addEventListener("click", async function () {
+      if (await loadNodes()) toast("节点已刷新");
     });
 
     $("csvSelect").addEventListener("change", function () {
@@ -1571,18 +1749,17 @@
       if (!bn) { toast("暂无可导出的 CSV"); return; }
       var res = await execAsync(sh("export csv " + bn));
       var kv = parseKV(res.out);
-      toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : (ERR_MAP[kv.CODE] || "导出失败"));
+      toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
     });
 
-    $("reloadLogBtn").addEventListener("click", function () {
-      loadLogs();
-      toast("日志已刷新");
+    $("reloadLogBtn").addEventListener("click", async function () {
+      if (await loadLogs()) toast("日志已刷新");
     });
 
     $("exportLogBtn").addEventListener("click", async function () {
       var res = await execAsync(sh("export log"));
       var kv = parseKV(res.out);
-      toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : (ERR_MAP[kv.CODE] || "导出失败"));
+      toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
     });
 
     var fBtns = $("logFilters").querySelectorAll(".chip-btn");

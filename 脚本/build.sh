@@ -147,6 +147,9 @@ if [ "$DO_PACK" = "1" ]; then
         "$MODPKG/bin/webui.sh"; do
         [ -f "$shf" ] && sh -n "$shf"
     done
+    if [ -f "$MODPKG/webroot/app.js" ] && command -v node >/dev/null 2>&1; then
+        node -c "$MODPKG/webroot/app.js"
+    fi
     VER="$(awk -F= '$1=="version"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
     [ -n "$VER" ] || VER=v1.4.2-timer
     [ -n "$ZIP_NAME" ] || ZIP_NAME="zwcv2_lcffix-${VER}.zip"
