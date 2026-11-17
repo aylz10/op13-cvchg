@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=恒压充电模块
-version=v1.5.3-harden2
-versionCode=23
+version=v1.6.0-trim
+versionCode=24
 author=枫落1911
-description=v1.5.3-harden2：内核钩子第三轮加固（按二次审查复核）——恢复表容量 256 且满即停写（避免"改了但记不下原值"）、并发改 atomic_inc_return 预约下标、恢复前反校验（当前值≠我写入的值则跳过，绝不盲写）、poison 通过 puc_stat 第 4 字段暴露 + 新增 ladder_reset 显式重置（不再被 ladder_hook=1 自动清除）、入口序言判据改精确掩码、flag 按位域处理、MAXROWS 16、__exit 先反注册再恢复。shell 侧：死 pid/pid 复用自动回收陈旧锁（修 LOCK_FAIL 死锁）、ladder_health 每 60s 检测 poison 并关钩子、钩子开启链失败有日志、清钩子前判 -w（去掉开机报错）。
+description=v1.6.0-trim：按"只留真有用"精简——删除 APDO 自适应全套（塌陷闭环/跳闸学习/.apdo_learn/apdo_pin）、LADDER_VBAT_SHIFT、LADDER_IBUS_FLOOR、PPS_APDO_MAX 及为其服务的防御代码（净减约 150 行、参数 12 个）。保留：puc 阶梯末档改写（4500→4570）、vote 满充票拦截、LCF kretprobe、单实例锁、钩子健康自检。一加13(PJZ110) UFCS/PPS 恒压 4560mV/芯；实测三方 PPS 1→100% 44.1 分钟、零掉压零 curve exit。
 updateJson=

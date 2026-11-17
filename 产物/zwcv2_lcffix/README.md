@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.5.3-harden2
+# 恒压充电模块（KernelSU / Magisk）v1.6.0-trim
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -111,6 +111,24 @@ zwcv2_lcffix/
 ---
 
 ## 变更记录
+
+### v1.6.0-trim（versionCode=24）
+
+**精简（按"只留能产生功能的改动"）**
+
+删除：
+
+| 项 | 理由 |
+|---|---|
+| APDO 自适应全套（`init_apdo_cap`/`apdo_check`/`apdo_learn_trip`/`.apdo_learn`/`bin/apdo_pin.sh`） | 前提被否证：跳闸是**充电头热保护**（外部散热后 20.2min 零跳闸），与请求电流无因果；且 `adapter_power = 11000 × APDO_Imax`，`cap_from_power` 已经算对，不存在越限 |
+| `LADDER_VBAT_SHIFT`（4490→4530） | 电流被 force 覆盖，阶梯 ibus 不生效；shift 只影响档位推进，末档已抬到 4570，无实际收益 |
+| `LADDER_IBUS_FLOOR` | 恒 0 的死旋钮 |
+| `PPS_APDO_MAX` | 与 `CAP_MAX`/`PPS_CAP_MAX` 三重 min 语义重叠，且默认关闭等于不存在 |
+| 为其服务的防御代码（`apdo_peak`/`apdo_hits`/`apdo_backoffs`/`adapter_id` 解析等） | 随功能一起删 |
+
+保留：**puc 阶梯末档改写**、**vote 满充票拦截**、**LCF kretprobe**、单实例锁、钩子健康自检（`puc_stat` 4 列 + `ladder_health`）、电压三层保护（EMERG/HARD_RED/FAILSAFE）、`CV_ONLY` 与 `CV_UNLATCH`。
+
+规模：`zwcv2.sh` 1043→931 行，`lcffix.c` 670→635 行，内核参数 14→12，`lcffix.ko` 38344→36336 B。
 
 ### v1.5.3-harden2（versionCode=23）
 

@@ -261,16 +261,6 @@ static bool ladder_probe;
 module_param(ladder_probe, bool, 0644);
 MODULE_PARM_DESC(ladder_probe, "1 = log puc_strategy last row (read-only)");
 
-/* 阶梯表"推迟降流点"：把非末档行的 target_vbat 整体上移（官方 4490 -> 4530）。
- * 幂等实现：只处理 vbat <= 4500 的行，上移后 > 4500，不会重复叠加。*/
-static int ladder_shift = 40;
-module_param(ladder_shift, int, 0644);
-MODULE_PARM_DESC(ladder_shift, "mV added to non-last ladder rows (0..80, default 40)");
-
-/* 阶梯表最小电流地板：把非末档行的 target_ibus 抬到该值（0=不改） */
-static int ladder_ibus_floor;
-module_param(ladder_ibus_floor, int, 0644);
-MODULE_PARM_DESC(ladder_ibus_floor, "min target_ibus for non-last rows, mA (0=off)");
 
 /* 调试用：忽略校验中毒状态强制改写（默认 0）*/
 static bool ladder_force;
@@ -508,47 +498,6 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		pr_info("lcffix: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
 	}
 
-	/* (2) 非末档行：推迟降流点 + 电流地板 */
-	{
-		int shift = READ_ONCE(ladder_shift);
-		int floor_ma = READ_ONCE(ladder_ibus_floor);
-
-		if (shift < 0)
-			shift = 0;
-		if (shift > 80)
-			shift = 80;
-
-		for (i = 0; i < (int)num - 1; i++) {
-			u32 *r = &buf[i * 5];
-			unsigned long rowa = rows + i * PUC_ROW_SZ;
-			u32 rv = r[1], rf = r[3], ri = r[2];
-
-			if ((rf & 1u) || rv < 4400 || rv > 4500)
-				continue;
-			if (shift > 0) {
-				u32 nv = rv + (u32)shift;
-
-				if (nv > 4550)
-					nv = 4550;
-				if (nv > rv) {
-					unsigned long a = rowa + PUC_ROW_VBAT;
-
-					puc_save_orig(a, rv, nv);
-					WRITE_ONCE(*(u32 *)a, nv);
-					atomic_inc(&puc_patch);
-					pr_info("lcffix: puc row[%d] vbat %u -> %u (shift)\n", i, rv, nv);
-				}
-			}
-			if (floor_ma > 0 && ri < (u32)floor_ma) {
-				unsigned long a = rowa + 0x8;
-
-				puc_save_orig(a, ri, (u32)floor_ma);
-				WRITE_ONCE(*(u32 *)a, (u32)floor_ma);
-				atomic_inc(&puc_patch);
-				pr_info("lcffix: puc row[%d] ibus %u -> %d (floor)\n", i, ri, floor_ma);
-			}
-		}
-	}
 	return 0;
 }
 

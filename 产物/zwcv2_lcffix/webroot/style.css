@@ -945,6 +945,15 @@ html, body {
 html.modal-open,
 body.modal-open {
   overflow: hidden;
+  /* [fix] 同时隐藏滚动条：overflow:hidden 后仍可能残留一条"动不了"的滚动条，影响观感 */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+html.modal-open::-webkit-scrollbar,
+body.modal-open::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
 }
 .modal-backdrop[hidden] { display: none; }
 .miuix-dialog {

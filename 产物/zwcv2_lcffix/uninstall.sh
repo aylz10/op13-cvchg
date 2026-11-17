@@ -48,5 +48,4 @@ else
     rm -f "$HT_HOLD_FILE" "$MODDIR/logs/.ht_hold" 2>/dev/null
 fi
 
-rm -f "$MODDIR/logs/.apdo_learn" 2>/dev/null || true
 rm -rf "$MODDIR/logs/.zwcv2.lock" 2>/dev/null || true
