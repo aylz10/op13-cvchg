@@ -137,13 +137,18 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
         [ -n "$_lp" ] && break
         sleep 0.3
     done
+    # 只有"pid 活着 且 cmdline 确实是 zwcv2.sh"才算别人在跑；
+    # 否则一律视为陈旧锁（覆盖：进程已死 / pid 被复用 / 1.2s 内没写 pid）
     if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
-        log "ALREADY_RUNNING pid=$_lp, exit"
-        exit 0
+        if tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'zwcv2'; then
+            log "ALREADY_RUNNING pid=$_lp, exit"
+            exit 0
+        fi
+        log "STALE_LOCK pid=$_lp alive but not zwcv2 (pid reused) -> reclaim"
+    elif [ -n "$_lp" ]; then
+        log "STALE_LOCK pid=$_lp dead -> reclaim"
     fi
-    if [ -z "$_lp" ]; then
-        rm -rf "$LOCKD" 2>/dev/null   # 等了 1.2s 仍无人写 pid -> 陈旧锁
-    fi
+    rm -rf "$LOCKD" 2>/dev/null
     mkdir "$LOCKD" 2>/dev/null || { log "LOCK_FAIL, exit"; exit 0; }
 fi
 printf "%s\n" "$$" > "$LOCKD/pid" 2>/dev/null
@@ -209,6 +214,22 @@ update_cap() {
 }
 
 
+# 钩子健康检查：puc_stat="calls patched kprobe_ok poisoned"
+# poisoned=1 表示内核侧校验失败已永久停写 —— 此时必须显式关闭钩子，
+# 否则会出现"LADDER_HOOK on 但实际没改写"的假成功。
+ladder_health() {
+    [ "$ladder_hook_on" = "1" ] || return 0
+    _ps=$(cat /sys/module/lcffix/parameters/puc_stat 2>/dev/null)
+    [ -n "$_ps" ] || return 0
+    _poison=$(echo "$_ps" | awk '{print $4}')
+    if [ "$_poison" = "1" ]; then
+        log "LADDER_HOOK_DEAD poisoned=1 puc_stat=[$_ps] -> off; 需 echo 1 > /sys/module/lcffix/parameters/ladder_reset 后拔插"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_DEAD"
+        lcf_set ladder_hook 0 || true
+        ladder_hook_on=0
+    fi
+}
+
 # 初始化 APDO 动态上限（PPS 会话开始时调用）
 init_apdo_cap() {
     apdo_hits=0; apdo_backoffs=0; apdo_cap=0; apdo_learn_key=""; apdo_peak=$g_ibat_ma
@@ -224,7 +245,7 @@ init_apdo_cap() {
         lv=$(grep -m1 "^${apdo_learn_key}=" "$APDO_LEARN_FILE" 2>/dev/null | cut -d= -f2)
         if is_num "$lv" && [ "$lv" -ge "$APDO_FLOOR_MA" ] && [ "$lv" -lt "$apdo_cap" ]; then
             apdo_cap=$lv
-            log "APDO_LEARN hit key=$apdo_learn_key cap=$apdo_cap"
+            log "APDO_PIN key=$apdo_learn_key cap=$apdo_cap (人工 pin, 来自 .apdo_learn)"
         fi
     fi
     log "APDO_INIT cap=$apdo_cap key=$apdo_learn_key (pps_apdo_static=$PPS_APDO_MAX)"
@@ -676,6 +697,15 @@ while true; do
     update_cap
     compute_eff_thresholds
 
+    # 钩子健康检查（每 60s 一次）
+    if [ "$ladder_hook_on" = "1" ]; then
+        _nowh=$(now_ms)
+        if [ $(( _nowh - ${ladder_health_ms:-0} )) -ge 60000 ]; then
+            ladder_health_ms=$_nowh
+            ladder_health
+        fi
+    fi
+
     # FULL_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 立刻把满充判定还给内核
     if [ "$full_hook_on" = "1" ]; then
         # 注意：这里**不再**用 vbat 触发。端压越限由 HARD_RED(冻升) / EMERG(降流) / FAILSAFE(锁存) 处理；
@@ -897,6 +927,9 @@ while true; do
                && lcf_set ladder_ibus_floor "$LADDER_IBUS_FLOOR" && lcf_set ladder_hook 1; then
                 ladder_hook_on=1
                 log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV shift=$LADDER_VBAT_SHIFT floor=$LADDER_IBUS_FLOOR setpoint=$eff_setpoint"
+                ladder_health
+            else
+                log "LADDER_HOOK on FAILED type=$g_chgtype（ko 缺 ladder_vbat/shift/ibus_floor 参数或写入失败）"
             fi
         fi
     fi

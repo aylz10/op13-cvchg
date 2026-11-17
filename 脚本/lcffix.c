@@ -305,15 +305,15 @@ static atomic_t puc_calls = ATOMIC_INIT(0);
 static atomic_t puc_patch = ATOMIC_INIT(0);
 
 /* ---- P1：安全读取（OTA 偏移漂移时不得在 kprobe 上下文踩野地址）---- */
-#define PUC_MAXROWS   8
-#define PUC_MAXSAVE   48
+#define PUC_MAXROWS   16
+#define PUC_MAXSAVE   256
 
 /* 注意：本内核的 Module.symvers 只有 9 个符号（手工 CRC 表），
  * copy_from_kernel_nofault / spinlock / scnprintf / memcpy 全部不可链接。
  * 因此这里只用内联原子操作 + 自写字节拷贝；读取无法做到 fault-safe，
  * 风险靠"一次性严格校验 + 校验失败永久停写"收敛（见文件头说明）。*/
 
-struct puc_save { unsigned long addr; u32 orig; };
+struct puc_save { unsigned long addr; u32 orig; u32 patched; };
 static struct puc_save puc_saved[PUC_MAXSAVE];
 static atomic_t puc_saved_n = ATOMIC_INIT(0);
 static atomic_t puc_poisoned = ATOMIC_INIT(0);   /* 1 = 校验失败，永久停写（fail-closed）*/
@@ -323,6 +323,24 @@ static void puc_poison(const char *why)
 	if (atomic_xchg(&puc_poisoned, 1) == 0)
 		pr_err("lcffix: puc disabled (%s) -> 停写；调试可写 ladder_force=1\n", why);
 }
+/* 显式清除 poison（默认 fail-closed：校验失败即永久停写，必须人工 reset）*/
+static int ladder_reset_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v) {
+		atomic_set(&puc_poisoned, 0);
+		pr_info("lcffix: puc poison cleared by user\n");
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops ladder_reset_ops = { .set = ladder_reset_set };
+static int ladder_reset_val;
+module_param_cb(ladder_reset, &ladder_reset_ops, &ladder_reset_val, 0200);
+MODULE_PARM_DESC(ladder_reset, "write 1 to clear poison flag (fail-closed by default)");
 
 static int puc_rd(void *dst, const void *src, size_t n)
 {
@@ -352,18 +370,28 @@ static u32 puc_rd_u32(const void *src)
 }
 
 /* 写前保存原值（按地址去重）；恢复时写回 —— M1 */
-static void puc_save_orig(unsigned long addr, u32 orig)
+static void puc_save_orig(unsigned long addr, u32 orig, u32 patched)
 {
 	int i, n = atomic_read(&puc_saved_n);
 
 	for (i = 0; i < n && i < PUC_MAXSAVE; i++)
 		if (puc_saved[i].addr == addr)
 			return;
-	if (n >= PUC_MAXSAVE)
+	/* N6：满了必须停写，不能"继续改但记不下原值"（否则永远无法恢复）*/
+	if (n >= PUC_MAXSAVE) {
+		puc_poison("save table full");
 		return;
+	}
+	/* N7：atomic_inc_return 预约下标，避免并发首次改写撞车丢记录 */
+	n = atomic_inc_return(&puc_saved_n) - 1;
+	if (n >= PUC_MAXSAVE) {
+		atomic_dec(&puc_saved_n);
+		puc_poison("save table full");
+		return;
+	}
 	puc_saved[n].addr = addr;
 	puc_saved[n].orig = orig;
-	atomic_set(&puc_saved_n, n + 1);
+	puc_saved[n].patched = patched;
 }
 
 static void puc_restore_all(void)
@@ -373,6 +401,12 @@ static void puc_restore_all(void)
 	for (i = 0; i < n && i < PUC_MAXSAVE; i++) {
 		if (!puc_saved[i].addr)
 			continue;
+		/* N8：只有"当前值仍是我写进去的那个"才回写，避免写到已释放/被复用的内存 */
+		if (puc_rd_u32((const void *)puc_saved[i].addr) != puc_saved[i].patched) {
+			pr_warn("lcffix: restore skip %px (value changed)\n", (void *)puc_saved[i].addr);
+			puc_saved[i].addr = 0;
+			continue;
+		}
 		WRITE_ONCE(*(u32 *)puc_saved[i].addr, puc_saved[i].orig);
 		puc_saved[i].addr = 0;
 		done++;
@@ -390,7 +424,6 @@ static int puc_hook_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 	if (v) {
-		atomic_set(&puc_poisoned, 0);
 		WRITE_ONCE(ladder_hook, 1);
 	} else {
 		WRITE_ONCE(ladder_hook, 0);
@@ -443,7 +476,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	for (i = 0; i < (int)num; i++) {
 		u32 *r = &buf[i * 5];
 
-		if (r[1] < 3800 || r[1] > 4700 || r[2] > 20000 || r[0] > 12000 || r[3] > 1) {
+		if (r[1] < 3800 || r[1] > 4700 || r[2] > 20000 || r[0] > 12000 || (r[3] & ~7u)) {
 			puc_poison("row range");
 			return 0;
 		}
@@ -452,8 +485,8 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 			return 0;
 		}
 	}
-	if (buf[(num - 1) * 5 + 3] != 1) {
-		puc_poison("last flag != 1");
+	if (!(buf[(num - 1) * 5 + 3] & 1u)) {
+		puc_poison("last flag bit0 not set");
 		return 0;
 	}
 
@@ -466,10 +499,10 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 			buf[(num - 1) * 5], vbat, buf[(num - 1) * 5 + 2], flg);
 
 	/* (1) 末档：抬 target_vbat（解除 curve exit）*/
-	if (flg == 1 && vbat >= 4000 && want > (int)vbat && want <= 4600) {
+	if ((flg & 1u) && vbat >= 4000 && want > (int)vbat && want <= 4600) {
 		unsigned long a = rows + (num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
 
-		puc_save_orig(a, vbat);
+		puc_save_orig(a, vbat, (u32)want);
 		WRITE_ONCE(*(u32 *)a, (u32)want);
 		atomic_inc(&puc_patch);
 		pr_info("lcffix: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
@@ -490,7 +523,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 			unsigned long rowa = rows + i * PUC_ROW_SZ;
 			u32 rv = r[1], rf = r[3], ri = r[2];
 
-			if (rf != 0 || rv < 4400 || rv > 4500)
+			if ((rf & 1u) || rv < 4400 || rv > 4500)
 				continue;
 			if (shift > 0) {
 				u32 nv = rv + (u32)shift;
@@ -500,7 +533,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 				if (nv > rv) {
 					unsigned long a = rowa + PUC_ROW_VBAT;
 
-					puc_save_orig(a, rv);
+					puc_save_orig(a, rv, nv);
 					WRITE_ONCE(*(u32 *)a, nv);
 					atomic_inc(&puc_patch);
 					pr_info("lcffix: puc row[%d] vbat %u -> %u (shift)\n", i, rv, nv);
@@ -509,7 +542,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 			if (floor_ma > 0 && ri < (u32)floor_ma) {
 				unsigned long a = rowa + 0x8;
 
-				puc_save_orig(a, ri);
+				puc_save_orig(a, ri, (u32)floor_ma);
 				WRITE_ONCE(*(u32 *)a, (u32)floor_ma);
 				atomic_inc(&puc_patch);
 				pr_info("lcffix: puc row[%d] ibus %u -> %d (floor)\n", i, ri, floor_ma);
@@ -522,15 +555,28 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 /* P1：确认注入点确实落在函数入口（避免 OTA 后 offset 落到函数中段）*/
 static bool puc_entry_ok(u32 insn)
 {
-	/* 只校验"是不是函数入口风格的首指令"：
-	 *   paciasp / bti c / stp x29,x30,[sp,#-N]! / sub sp,sp,#N
-	 * 注意必须用 kp->opcode（kprobes 保存的原指令，标量不是数组），
-	 * 注册后 puc_kp.addr 处已是 BRK。*/
-	if (insn == 0xD503233F || insn == 0xD503245F)
+	/* 只接受"函数入口风格"的首指令（AArch64 编码精确掩码）：
+	 *   paciasp 0xD503233F / pacibsp 0xD503237F
+	 *   bti c 0xD503245F / bti j 0xD503249F / bti jc 0xD50324DF
+	 *   stp x29,x30,[sp,#-N]!  (insn & 0xFFC07FFF) == 0xA9807BFD
+	 *   sub sp,sp,#N           (insn & 0xFF8003FF) == 0xD10003FF  <- 必须 Rn=Rd=SP
+	 *   mov x29,sp             0x910003FD
+	 * v1.5.2 原用 (insn & 0xFF800000)==0xD1000000，会接受任意 sub Xd,Xn,#imm
+	 * （如 "sub x0,x29,#0xc"），等于把函数中段当入口。*/
+	switch (insn) {
+	case 0xD503233F:
+	case 0xD503237F:
+	case 0xD503245F:
+	case 0xD503249F:
+	case 0xD50324DF:
+	case 0x910003FD:
 		return true;
-	if ((insn & 0xFFC00000) == 0xA9800000)
+	default:
+		break;
+	}
+	if ((insn & 0xFFC07FFFu) == 0xA9807BFDu)
 		return true;
-	if ((insn & 0xFF800000) == 0xD1000000)
+	if ((insn & 0xFF8003FFu) == 0xD10003FFu)
 		return true;
 	return false;
 }
@@ -552,6 +598,8 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 	n += lcf_itoa(buf + n, atomic_read(&puc_patch));
 	buf[n++] = ' ';
 	n += lcf_itoa(buf + n, puc_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, atomic_read(&puc_poisoned));
 	buf[n++] = '\n';
 	return n;
 }
@@ -559,7 +607,7 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops puc_stat_ops = { .get = puc_stat_get };
 static int puc_stat_val;
 module_param_cb(puc_stat, &puc_stat_ops, &puc_stat_val, 0444);
-MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok");
+MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned");
 
 static int __init lcffix_init(void)
 {
@@ -615,11 +663,12 @@ static void __exit lcffix_exit(void)
 {
 	WRITE_ONCE(full_hook, false);
 	WRITE_ONCE(ladder_hook, false);
-	puc_restore_all();
+	/* 先反注册，确保没有在途 puc_pre 会在 restore 之后把改写值再写回去 */
 	if (puc_kp_ok) {
 		unregister_kprobe(&puc_kp);
 		puc_kp_ok = false;
 	}
+	puc_restore_all();
 	if (vote_kp_ok) {
 		unregister_kprobe(&vote_kp);
 		vote_kp_ok = false;

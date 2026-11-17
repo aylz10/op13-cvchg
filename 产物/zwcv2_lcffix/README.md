@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.5.2-harden
+# 恒压充电模块（KernelSU / Magisk）v1.5.3-harden2
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -103,7 +103,7 @@ zwcv2_lcffix/
 
 ## 安装与日志
 
-1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.2-harden.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
+1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.3-harden2.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
 2. 主日志路径：`/data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log`；每次会话采样保存于 `logs/zwcv2-run-<epoch>.csv`（保留最近 10 份）。
 3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_BOOT_HOLD`、`STARTUP_HIGH_TEMP_HOLD`、`HIGH_TEMP_HOLD_SERVICE`、`HIGH_TEMP_RESUME`、`HIGH_TEMP_RESUME_STARTUP`、`HIGH_TEMP_RESUME_SERVICE`、`PROTO_SWITCHES`、`ALL_PROTOCOLS_DISABLED`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`STOP_AND_CLEAR`、`CLEANUP`。
 4. 如需回滚或停用，可在 WebUI 点击「停用并释放节点」立即恢复原厂，或直接在 KSU 管理器禁用/卸载模块（卸载脚本会自动停止进程并清零强控节点）。
@@ -111,6 +111,26 @@ zwcv2_lcffix/
 ---
 
 ## 变更记录
+
+### v1.5.3-harden2（versionCode=23）
+
+第二轮审查（含对 v1.5.1/v1.5.2 的复审）后的整改：
+
+**内核侧**
+- **M1 闭环补完**：恢复表容量 48→**256**；满了 `puc_poison("save table full")` **停写**（原实现满后静默继续改，导致那些行永远无法恢复）；下标改 `atomic_inc_return` 预约，避免并发首次改写丢记录。
+- **恢复前反校验**：`struct puc_save` 增加 `patched` 字段，`puc_restore_all()` 只在"当前值仍是我写进去的那个"时才回写，否则 `pr_warn` 跳过 —— 把"写到已释放/被复用的内存"降级为"不写"。
+- **poison 可观测**：`puc_stat` 变 4 列 `calls patched kprobe_ok poisoned`；新增 `ladder_reset`（只写）显式清 poison；`ladder_hook=1` **不再**自动清 poison（fail-closed 才成立）。
+- **入口判据精确化**：`stp x29,x30,[sp,#-N]!` 用 `(insn&0xFFC07FFF)==0xA9807BFD`、`sub sp,sp,#N` 用 `(insn&0xFF8003FF)==0xD10003FF`（原掩码会接受任意 `sub Xd,Xn,#imm`，把中段当入口）；补 `bti j/jc`、`pacibsp`、`mov x29,sp`。
+- `PUC_MAXROWS` 8→**16**（官方 UFCS `normal_low` 实为 **10 行**，8 会让整表判毒）；`flag` 按**位域**处理（驱动用 bit0/bit1/bit2，原来 `>1` 就判毒）。
+- `__exit` 改为**先 `unregister_kprobe` 再 `puc_restore_all()`**，避免在途 `puc_pre` 在恢复后又写回。
+- `脚本/lcffix.symvers` 补 `memset`（CRC `0xdcb764ad`，取自真机 `oplus_chg_v2.ko` 的 `__versions`）。
+
+**用户态**
+- **修 LOCK_FAIL 死锁**：锁只认"pid 活着 且 `/proc/$pid/cmdline` 含 zwcv2"；死 pid / pid 复用 / 1.2s 内没写 pid 一律回收陈旧锁。原实现遇到"pid 文件存在但进程已死"会永久 `LOCK_FAIL`（`kill -9`、OOM、管理器强杀都会触发），充电全程失去模块控制。
+- `ladder_health`：每 60s 读 `puc_stat`，`poisoned=1` → 记 `LADDER_HOOK_DEAD` 并自动关钩子（不再出现"on 但没改写"的假成功）。
+- 钩子开启链补 `else` 日志；清钩子前判 `[ -w ]`（去掉每次开机的 can not create 报错）；学习表命中日志改为 `APDO_PIN`（明确是人工 pin）。
+
+**符号可用性的更正**：v1.5.2 README 写"`memcpy` 不可链接"是**错的**（`memcpy` 一直在内核 `Module.symvers` 里）；`copy_from_kernel_nofault` 实际**已被内核导出**（`/proc/kallsyms` 有 `__ksymtab_`），只是本项目的 `Module.symvers` 被裁剪成 9 行，缺 CRC。拿到 CRC 后即可改用官方 fault-safe 读（列为下一步）。
 
 ### v1.5.2-harden（versionCode=22）
 

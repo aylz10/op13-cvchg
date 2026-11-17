@@ -1,8 +1,8 @@
 #!/system/bin/sh
 
 # fail-safe：看门狗起手先清掉满充钩子，避免服务异常退出后钩子残留
-echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
-echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
+P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 # zwcv2 runtime watchdog: if service dies (SIGKILL), kill controller/waiter
 # and clear active/handover force nodes + mmi_charging_enable=1.
 # usage: watchdog.sh <service_pid> <moddir>
@@ -64,7 +64,7 @@ fi
 
 clear_all_forces
 # watchdog: clear lcffix hooks (zwcv2 被 SIGKILL 时钩子会残留)
-echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
-echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
+P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 rm -rf "$MODDIR/logs/.zwcv2.lock" 2>/dev/null
 log "watchdog cleanup done"

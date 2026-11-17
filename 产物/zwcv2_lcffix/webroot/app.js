@@ -245,11 +245,34 @@
     $("modalBody").textContent = body;
     modalCallback = onConfirm;
     $("modalBackdrop").hidden = false;
+    syncScrollLock();
   }
 
-  function closeModal() {
+  /* [fix] 二级界面打开时锁住一级界面滚动（见 style.css 的 html.modal-open）*/
+function syncScrollLock() {
+    var anyOpen = !$("csvModalBackdrop").hidden || !$("modalBackdrop").hidden;
+    document.documentElement.classList.toggle("modal-open", anyOpen);
+    document.body.classList.toggle("modal-open", anyOpen);
+}
+
+  /* [fix] touchmove guard：弹窗打开时，起点在弹窗外（backdrop 空白处）的拖动直接吞掉，
+   * 双保险，避免 WebView 把事件当作 document 滚动（旧实现会带动一级界面）。*/
+  document.addEventListener("touchmove", function (e) {
+    var bd = document.getElementById("csvModalBackdrop");
+    var mb = document.getElementById("modalBackdrop");
+    var open = (bd && !bd.hidden) || (mb && !mb.hidden);
+    if (!open) return;
+    var sheet = document.querySelector(".csv-modal-sheet");
+    var dlg = document.querySelector("#modalBackdrop .miuix-dialog");
+    var t = e.target;
+    var inside = (sheet && sheet.contains(t)) || (dlg && dlg.contains(t));
+    if (!inside && e.cancelable) e.preventDefault();
+  }, { passive: false });
+
+function closeModal() {
     $("modalBackdrop").hidden = true;
     modalCallback = null;
+    syncScrollLock();
   }
 
   function setSwitch(id, on) {
@@ -1208,12 +1231,14 @@
     renderCsvDetailKpis(kv, detail.points);
     renderCsvDetailChart();
     $("csvModalBackdrop").hidden = false;
+    syncScrollLock();
   }
 
   function closeCsvModal() {
     var bd = $("csvModalBackdrop");
     if (bd) bd.hidden = true;
     csvScrubbing = false;
+    syncScrollLock();
   }
 
   function scrubCsvAtClientX(clientX) {

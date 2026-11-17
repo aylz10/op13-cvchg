@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # fail-safe：服务起手清满充钩子
-echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
-echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
+P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 # zwcv2 + lcffix 开机自启服务 v1.4.2-timer（UFCS/PPS 非 SVOOC 多协议恒压 + >=50°C 交还原厂 + watchdog）
 case "$0" in
     */*) _sdir=${0%/*} ;;

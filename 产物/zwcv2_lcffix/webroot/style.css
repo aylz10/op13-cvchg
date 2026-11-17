@@ -938,6 +938,14 @@ html, body {
   padding: 20px;
   z-index: 70;
 }
+/* [fix] 弹窗打开时锁住底层页面滚动：
+ * 页面滚动发生在 html/body（没有内层滚动容器），而 .modal-backdrop 是 position:fixed，
+ * 触摸拖动落在弹窗空白处时浏览器会滚"最近的可滚动祖先"= document -> 一级界面跟着动。
+ * 锁 html/body 的 overflow 后，document 不可滚；弹窗自身(.csv-modal-sheet)仍是独立滚动容器。*/
+html.modal-open,
+body.modal-open {
+  overflow: hidden;
+}
 .modal-backdrop[hidden] { display: none; }
 .miuix-dialog {
   width: 100%;
@@ -968,6 +976,8 @@ html, body {
 .csv-modal-backdrop {
   padding: 12px;
   z-index: 72;
+  /* [fix] 阻止滚动链：backdrop 本身不滚，但显式声明避免向 document 传递 */
+  overscroll-behavior: contain;
 }
 .csv-modal-sheet {
   width: 100%;

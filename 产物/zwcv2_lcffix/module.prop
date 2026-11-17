@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=恒压充电模块
-version=v1.5.2-harden
-versionCode=22
+version=v1.5.3-harden2
+versionCode=23
 author=枫落1911
-description=v1.5.2-harden：内核钩子加固 —— puc 阶梯表改写改为"先全表校验后写"（值域+单调+末档flag，失败永久停写并 pr_err）、注入点入口序言校验（用 kp->opcode）、去掉 0x290 静默回退、num 收窄到 1..8；新增 ladder_hook=0 时**写回原表**（此前只是停止改写，内存里仍是 4570）、卸载时同样恢复。本内核 Module.symvers 仅 9 个符号（无 copy_from_kernel_nofault/spinlock/scnprintf），故读取无法 fault-safe，风险靠 fail-closed 收敛。保留 v1.5.1 的全部修复；APDO 自适应默认关闭（APDO_AUTO=0）。
+description=v1.5.3-harden2：内核钩子第三轮加固（按二次审查复核）——恢复表容量 256 且满即停写（避免"改了但记不下原值"）、并发改 atomic_inc_return 预约下标、恢复前反校验（当前值≠我写入的值则跳过，绝不盲写）、poison 通过 puc_stat 第 4 字段暴露 + 新增 ladder_reset 显式重置（不再被 ladder_hook=1 自动清除）、入口序言判据改精确掩码、flag 按位域处理、MAXROWS 16、__exit 先反注册再恢复。shell 侧：死 pid/pid 复用自动回收陈旧锁（修 LOCK_FAIL 死锁）、ladder_health 每 60s 检测 poison 并关钩子、钩子开启链失败有日志、清钩子前判 -w（去掉开机报错）。
 updateJson=

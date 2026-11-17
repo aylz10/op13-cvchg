@@ -10,8 +10,8 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"
     kill_module_procs all "$MODDIR"
     lcf_set lcf_enable 0 || true
-    echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
-    echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
+    P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+    P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
     rmmod lcffix 2>/dev/null
     clear_all_forces
     ht_hold_clear
