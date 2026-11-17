@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.5.1-hookfix
+# 恒压充电模块（KernelSU / Magisk）v1.5.2-harden
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -103,7 +103,7 @@ zwcv2_lcffix/
 
 ## 安装与日志
 
-1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.1-hookfix.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
+1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.2-harden.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
 2. 主日志路径：`/data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log`；每次会话采样保存于 `logs/zwcv2-run-<epoch>.csv`（保留最近 10 份）。
 3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_BOOT_HOLD`、`STARTUP_HIGH_TEMP_HOLD`、`HIGH_TEMP_HOLD_SERVICE`、`HIGH_TEMP_RESUME`、`HIGH_TEMP_RESUME_STARTUP`、`HIGH_TEMP_RESUME_SERVICE`、`PROTO_SWITCHES`、`ALL_PROTOCOLS_DISABLED`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`STOP_AND_CLEAR`、`CLEANUP`。
 4. 如需回滚或停用，可在 WebUI 点击「停用并释放节点」立即恢复原厂，或直接在 KSU 管理器禁用/卸载模块（卸载脚本会自动停止进程并清零强控节点）。
@@ -111,6 +111,17 @@ zwcv2_lcffix/
 ---
 
 ## 变更记录
+
+### v1.5.2-harden（versionCode=22）
+
+内核钩子（lcffix.ko）加固，对应审查 P1/M1：
+
+1. **先校验后写**：`puc_pre` 现在先把整张阶梯表拷到本地缓冲（≤8 行），校验「每行 vbat 3800–4700 / ibus ≤20000 / vbus ≤12000 / flag∈{0,1}」「vbat 单调不减」「末档 flag==1」，**全部通过才写**；任一失败 → `puc_poison()` 记 `pr_err` 并**永久停写**（fail-closed），调试可用新参数 `ladder_force=1` 强制。
+2. **入口序言校验**：注册后用 `kp->opcode`（kprobes 保存的原指令）确认注入点确实是函数入口（`paciasp`/`bti c`/`stp x29,x30,[sp,#-N]!`/`sub sp,sp,#N`），防止 OTA 后 offset 落到函数中段。注意**不能读 `kp->addr`** —— 注册后该处首指令已被 BRK 替换（开发中实测踩到过）。
+3. **去掉 `0x290` 静默回退**：原实现在 `0x378` 取不到 desc 时会悄悄改用 `0x290`（copy1 的偏移）继续改写，并在钩错函数时仍让 `puc_patch` 自增，制造"看起来在工作"的假象；现已删除，直接 fail-closed。
+4. **`num` 收窄到 1..8**（实测为 4/8/10，超 8 视为异常）。
+5. **M1 原表恢复**：`ladder_hook` 改为 `module_param_cb`，写 `0` 时把此前改写的行**按保存的原值写回**（此前只是停止改写，内存里仍是 4570，要等 rmmod/重启才恢复）；`__exit` 同样恢复。日志会打 `lcffix: ladder table restored (N rows)`。
+6. **限制说明**：本机内核 `Module.symvers` 只有 9 个符号（手工 CRC 表），`copy_from_kernel_nofault`/`spinlock`/`scnprintf`/`memcpy` **均不可链接**，因此读取本身仍无法做到 fault-safe；风险靠「严格校验 + 失败永久停写 + 一次性入口校验」收敛。
 
 ### v1.5.1-hookfix（versionCode=21）
 

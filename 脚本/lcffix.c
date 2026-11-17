@@ -15,6 +15,8 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/types.h>
+#include <linux/spinlock.h>
+#include <linux/uaccess.h>
 
 #define LCF_MAXACTIVE 32
 
@@ -128,6 +130,8 @@ static int lcf_stat_val;
 module_param_cb(lcf_stat, &lcf_stat_ops, &lcf_stat_val, 0444);
 MODULE_PARM_DESC(lcf_stat, "read: seen forced nmissed");
 
+
+static void puc_restore_all(void);
 
 /* ============================================================================
  * 满充投票屏蔽（full_hook）—— 把第三方 PPS / UFCS 的"满充退出"推迟到 4560mV
@@ -243,9 +247,11 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
  *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；合法 4400..4600）
  *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
  * ==========================================================================*/
-static bool ladder_hook;
-module_param(ladder_hook, bool, 0644);
-MODULE_PARM_DESC(ladder_hook, "1 = rewrite last-level target_vbat in puc_strategy table (default 0)");
+static int puc_hook_set(const char *val, const struct kernel_param *kp);
+static int puc_hook_get(char *buf, const struct kernel_param *kp);
+static const struct kernel_param_ops puc_hook_ops = { .set = puc_hook_set, .get = puc_hook_get };
+static int ladder_hook;   /* 0/1 */
+module_param_cb(ladder_hook, &puc_hook_ops, &ladder_hook, 0644);
 
 static int ladder_vbat = 4570;
 module_param(ladder_vbat, int, 0644);
@@ -265,6 +271,11 @@ MODULE_PARM_DESC(ladder_shift, "mV added to non-last ladder rows (0..80, default
 static int ladder_ibus_floor;
 module_param(ladder_ibus_floor, int, 0644);
 MODULE_PARM_DESC(ladder_ibus_floor, "min target_ibus for non-last rows, mA (0=off)");
+
+/* 调试用：忽略校验中毒状态强制改写（默认 0）*/
+static bool ladder_force;
+module_param(ladder_force, bool, 0644);
+MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)");
 
 
 /* ============================================================================
@@ -293,80 +304,235 @@ MODULE_PARM_DESC(ladder_ibus_floor, "min target_ibus for non-last rows, mA (0=of
 static atomic_t puc_calls = ATOMIC_INIT(0);
 static atomic_t puc_patch = ATOMIC_INIT(0);
 
+/* ---- P1：安全读取（OTA 偏移漂移时不得在 kprobe 上下文踩野地址）---- */
+#define PUC_MAXROWS   8
+#define PUC_MAXSAVE   48
+
+/* 注意：本内核的 Module.symvers 只有 9 个符号（手工 CRC 表），
+ * copy_from_kernel_nofault / spinlock / scnprintf / memcpy 全部不可链接。
+ * 因此这里只用内联原子操作 + 自写字节拷贝；读取无法做到 fault-safe，
+ * 风险靠"一次性严格校验 + 校验失败永久停写"收敛（见文件头说明）。*/
+
+struct puc_save { unsigned long addr; u32 orig; };
+static struct puc_save puc_saved[PUC_MAXSAVE];
+static atomic_t puc_saved_n = ATOMIC_INIT(0);
+static atomic_t puc_poisoned = ATOMIC_INIT(0);   /* 1 = 校验失败，永久停写（fail-closed）*/
+
+static void puc_poison(const char *why)
+{
+	if (atomic_xchg(&puc_poisoned, 1) == 0)
+		pr_err("lcffix: puc disabled (%s) -> 停写；调试可写 ladder_force=1\n", why);
+}
+
+static int puc_rd(void *dst, const void *src, size_t n)
+{
+	u8 *d = (u8 *)dst;
+	const u8 *s = (const u8 *)src;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		d[i] = READ_ONCE(s[i]);
+	return 0;
+}
+
+static unsigned long puc_rd_u64(const void *src)
+{
+	unsigned long v = 0;
+
+	puc_rd(&v, src, sizeof(v));
+	return v;
+}
+
+static u32 puc_rd_u32(const void *src)
+{
+	u32 v = 0;
+
+	puc_rd(&v, src, sizeof(v));
+	return v;
+}
+
+/* 写前保存原值（按地址去重）；恢复时写回 —— M1 */
+static void puc_save_orig(unsigned long addr, u32 orig)
+{
+	int i, n = atomic_read(&puc_saved_n);
+
+	for (i = 0; i < n && i < PUC_MAXSAVE; i++)
+		if (puc_saved[i].addr == addr)
+			return;
+	if (n >= PUC_MAXSAVE)
+		return;
+	puc_saved[n].addr = addr;
+	puc_saved[n].orig = orig;
+	atomic_set(&puc_saved_n, n + 1);
+}
+
+static void puc_restore_all(void)
+{
+	int i, n = atomic_read(&puc_saved_n), done = 0;
+
+	for (i = 0; i < n && i < PUC_MAXSAVE; i++) {
+		if (!puc_saved[i].addr)
+			continue;
+		WRITE_ONCE(*(u32 *)puc_saved[i].addr, puc_saved[i].orig);
+		puc_saved[i].addr = 0;
+		done++;
+	}
+	atomic_set(&puc_saved_n, 0);
+	if (done)
+		pr_info("lcffix: ladder table restored (%d rows)\n", done);
+}
+
+/* ladder_hook 参数：写 1 重新允许改写（并清 poison），写 0 恢复原表 */
+static int puc_hook_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v) {
+		atomic_set(&puc_poisoned, 0);
+		WRITE_ONCE(ladder_hook, 1);
+	} else {
+		WRITE_ONCE(ladder_hook, 0);
+		puc_restore_all();
+	}
+	return 0;
+}
+
+static int puc_hook_get(char *buf, const struct kernel_param *kp)
+{
+	int n = lcf_itoa(buf, READ_ONCE(ladder_hook));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+
+/* P1：读路径统一走 puc_rd，且"先校验后写"。
+ * 本内核只导出 9 个符号，无法用 copy_from_kernel_nofault，故读取本身无法 fault-safe；
+ * 风险靠严格校验 + 校验失败永久停写（fail-closed）收敛。 */
 static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	unsigned long puc = (unsigned long)regs->regs[0];
 	unsigned long desc, rows;
-	u32 num, vbat, flg;
-	int want;
-	volatile u32 *last;
+	u32 num, vbat, flg, buf[PUC_MAXROWS * 5];
+	int want, i;
 
 	if (!READ_ONCE(ladder_hook) || puc < KADDR_MIN || (puc & 7))
 		return 0;
 
 	atomic_inc(&puc_calls);
 
-	desc = (unsigned long)READ_ONCE(*(unsigned long *)(puc + PUC_DESC_OFF));
-	if (desc < KADDR_MIN || (desc & 7)) {
-		desc = (unsigned long)READ_ONCE(*(unsigned long *)(puc + 0x290));
-		if (desc < KADDR_MIN || (desc & 7))
-			return 0;
-	}
-
-	rows = (unsigned long)READ_ONCE(*(unsigned long *)(desc + 0x0));
-	num  = READ_ONCE(*(u32 *)(desc + 0x8));
-	if (rows < KADDR_MIN || num < 2 || num > 64)
+	if (atomic_read(&puc_poisoned) && !READ_ONCE(ladder_force))
 		return 0;
 
-	last = (volatile u32 *)(rows + (num - 1) * PUC_ROW_SZ);
-	vbat = READ_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_VBAT));
-	flg  = READ_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_FLAG));
+	desc = puc_rd_u64((const void *)(puc + PUC_DESC_OFF));
+	if (desc < KADDR_MIN || (desc & 7)) {
+		puc_poison("curve_desc ptr");
+		return 0;
+	}
+	rows = puc_rd_u64((const void *)desc);
+	num  = puc_rd_u32((const void *)(desc + 0x8));
+	if (rows < KADDR_MIN || (rows & 3) || num < 1 || num > PUC_MAXROWS) {
+		puc_poison("rows/num");
+		return 0;
+	}
+	puc_rd(buf, (const void *)rows, num * PUC_ROW_SZ);
+
+	/* 全表校验：值域 + vbat 单调不减 + 末档 flag==1 */
+	for (i = 0; i < (int)num; i++) {
+		u32 *r = &buf[i * 5];
+
+		if (r[1] < 3800 || r[1] > 4700 || r[2] > 20000 || r[0] > 12000 || r[3] > 1) {
+			puc_poison("row range");
+			return 0;
+		}
+		if (i && r[1] < buf[(i - 1) * 5 + 1]) {
+			puc_poison("row order");
+			return 0;
+		}
+	}
+	if (buf[(num - 1) * 5 + 3] != 1) {
+		puc_poison("last flag != 1");
+		return 0;
+	}
+
+	vbat = buf[(num - 1) * 5 + 1];
+	flg  = buf[(num - 1) * 5 + 3];
 	want = READ_ONCE(ladder_vbat);
 
 	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
 		pr_info("lcffix: puc num=%u last=[%u %u %u %u]\n", num,
-			READ_ONCE(last[0]), vbat, READ_ONCE(last[2]), flg);
+			buf[(num - 1) * 5], vbat, buf[(num - 1) * 5 + 2], flg);
 
-	/* ① 末档：抬 target_vbat（解除 curve exit） */
-	if (flg == 1 && vbat >= 4000 && vbat <= 4700 && want > (int)vbat && want <= 4600) {
-		WRITE_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_VBAT), (u32)want);
+	/* (1) 末档：抬 target_vbat（解除 curve exit）*/
+	if (flg == 1 && vbat >= 4000 && want > (int)vbat && want <= 4600) {
+		unsigned long a = rows + (num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
+
+		puc_save_orig(a, vbat);
+		WRITE_ONCE(*(u32 *)a, (u32)want);
 		atomic_inc(&puc_patch);
 		pr_info("lcffix: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
 	}
 
-	/* ② 非末档行：推迟降流点（vbat 上移）+ 电流地板；只处理 vbat<=4500 的行，幂等 */
-	if (num >= 2) {
+	/* (2) 非末档行：推迟降流点 + 电流地板 */
+	{
 		int shift = READ_ONCE(ladder_shift);
 		int floor_ma = READ_ONCE(ladder_ibus_floor);
-		u32 i;
 
-		if (shift < 0) shift = 0;
-		if (shift > 80) shift = 80;
+		if (shift < 0)
+			shift = 0;
+		if (shift > 80)
+			shift = 80;
 
-		for (i = 0; i < num - 1; i++) {
-			volatile u32 *row = (volatile u32 *)(rows + i * PUC_ROW_SZ);
-			u32 rv = READ_ONCE(row[1]);
-			u32 rf = READ_ONCE(row[3]);
-			u32 ri = READ_ONCE(row[2]);
+		for (i = 0; i < (int)num - 1; i++) {
+			u32 *r = &buf[i * 5];
+			unsigned long rowa = rows + i * PUC_ROW_SZ;
+			u32 rv = r[1], rf = r[3], ri = r[2];
 
 			if (rf != 0 || rv < 4400 || rv > 4500)
 				continue;
 			if (shift > 0) {
 				u32 nv = rv + (u32)shift;
-				if (nv > 4550) nv = 4550;
+
+				if (nv > 4550)
+					nv = 4550;
 				if (nv > rv) {
-					WRITE_ONCE(row[1], nv);
+					unsigned long a = rowa + PUC_ROW_VBAT;
+
+					puc_save_orig(a, rv);
+					WRITE_ONCE(*(u32 *)a, nv);
 					atomic_inc(&puc_patch);
-					pr_info("lcffix: puc row[%u] vbat %u -> %u (shift)\n", i, rv, nv);
+					pr_info("lcffix: puc row[%d] vbat %u -> %u (shift)\n", i, rv, nv);
 				}
 			}
 			if (floor_ma > 0 && ri < (u32)floor_ma) {
-				WRITE_ONCE(row[2], (u32)floor_ma);
-				pr_info("lcffix: puc row[%u] ibus %u -> %d (floor)\n", i, ri, floor_ma);
+				unsigned long a = rowa + 0x8;
+
+				puc_save_orig(a, ri);
+				WRITE_ONCE(*(u32 *)a, (u32)floor_ma);
+				atomic_inc(&puc_patch);
+				pr_info("lcffix: puc row[%d] ibus %u -> %d (floor)\n", i, ri, floor_ma);
 			}
 		}
 	}
 	return 0;
+}
+
+/* P1：确认注入点确实落在函数入口（避免 OTA 后 offset 落到函数中段）*/
+static bool puc_entry_ok(u32 insn)
+{
+	/* 只校验"是不是函数入口风格的首指令"：
+	 *   paciasp / bti c / stp x29,x30,[sp,#-N]! / sub sp,sp,#N
+	 * 注意必须用 kp->opcode（kprobes 保存的原指令，标量不是数组），
+	 * 注册后 puc_kp.addr 处已是 BRK。*/
+	if (insn == 0xD503233F || insn == 0xD503245F)
+		return true;
+	if ((insn & 0xFFC00000) == 0xA9800000)
+		return true;
+	if ((insn & 0xFF800000) == 0xD1000000)
+		return true;
+	return false;
 }
 
 static struct kprobe puc_kp = {
@@ -420,6 +586,8 @@ static int __init lcffix_init(void)
 	ret = register_kprobe(&puc_kp);
 	if (!ret) {
 		puc_kp_ok = true;
+		if (!puc_entry_ok((u32)puc_kp.opcode))
+			puc_poison("entry prologue mismatch");
 		pr_info("lcffix: puc kprobe @ %px (dup=%#x, hook=%d vbat=%d)\n",
 			puc_kp.addr, PUC_DUP_DELTA, ladder_hook, ladder_vbat);
 	} else {
@@ -447,6 +615,7 @@ static void __exit lcffix_exit(void)
 {
 	WRITE_ONCE(full_hook, false);
 	WRITE_ONCE(ladder_hook, false);
+	puc_restore_all();
 	if (puc_kp_ok) {
 		unregister_kprobe(&puc_kp);
 		puc_kp_ok = false;
