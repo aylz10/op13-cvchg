@@ -10,6 +10,8 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"
     kill_module_procs all "$MODDIR"
     lcf_set lcf_enable 0 || true
+    echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
+    echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
     rmmod lcffix 2>/dev/null
     clear_all_forces
     ht_hold_clear
@@ -46,5 +48,5 @@ else
     rm -f "$HT_HOLD_FILE" "$MODDIR/logs/.ht_hold" 2>/dev/null
 fi
 
-echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
-echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
+rm -f "$MODDIR/logs/.apdo_learn" 2>/dev/null || true
+rm -rf "$MODDIR/logs/.zwcv2.lock" 2>/dev/null || true

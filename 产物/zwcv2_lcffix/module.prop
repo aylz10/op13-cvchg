@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=恒压充电模块
-version=v1.5.0-ladder
-versionCode=20
+version=v1.5.1-hookfix
+versionCode=21
 author=枫落1911
-description=v1.5.0-ladder：一加13(PJZ110) UFCS/PPS 多协议恒压（SVOOC 由原厂固件接管）+ lcffix.ko 三钩子内核辅助（LCF kretprobe / vote 满充票拦截 / puc 阶梯末档改写）+ WebUI 调参及会话曲线详查。支持 UFCS_ENABLE/VOOC_ENABLE/PPS_ENABLE 完整协议开关（不可全关，拔插生效）与 9 活动节点+3 交接节点安全清理；功率护栏在原厂 100W DTBO 下自动封顶 9100mA，150W DTBO(CPA>100W) 最高支持 13700mA(~124W)，PPS<=5000mA。新增 LADDER_HOOK：运行期把三方 PPS/UFCS 阶梯曲线末档 target_vbat 从 4500 抬到 SETPOINT+margin(默认 4570，对齐原厂 UFCS 末档)，解除 DT 的 4500 硬顶；FULL_HOOK 拦 CHG_FULL_VOTER 满充票；FV_TARGET 自动对齐 >= SETPOINT（修复框架 4500 判满自锁）。实测三方 PPS 可稳定恒压 4560mV/芯。<=50°C 折线调流；>=50°C 释放全部节点并置 lcf_enable=0 完整交还原厂；电芯红线 FAILSAFE=4575mV。
+description=v1.5.1-hookfix：修复 v1.5.0 引入的健壮性问题（单实例锁竞态与不释放、watchdog 死亡路径钩子残留、post-fs-data 死代码），并把 APDO 自适应降档默认关闭（APDO_AUTO=0，方案待定）。一加13(PJZ110) UFCS/PPS 多协议恒压（SVOOC 由原厂固件接管）+ lcffix.ko 三钩子（LCF kretprobe / vote 满充票拦截 / puc 阶梯末档与降流点改写）+ WebUI 调参。LADDER_HOOK 把三方 PPS/UFCS 阶梯末档从 4500 抬到 4570、非末档降流点 4490->4530（ladder_shift=40），解除 DT 4500 硬顶；FULL_HOOK 拦 CHG_FULL_VOTER。实测三方 PPS 4560mV/芯全程 44.1min（1->100%，零掉压、零 curve exit），电压过顶走 EMERG 降流不再自释放。
 updateJson=

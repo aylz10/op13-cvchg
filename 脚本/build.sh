@@ -144,6 +144,7 @@ if [ "$DO_PACK" = "1" ]; then
         "$MODPKG/customize.sh" \
         "$MODPKG/bin/watchdog.sh" \
         "$MODPKG/bin/zwcv2.sh" \
+        "$MODPKG/bin/apdo_pin.sh" \
         "$MODPKG/bin/webui.sh"; do
         [ -f "$shf" ] && sh -n "$shf"
     done

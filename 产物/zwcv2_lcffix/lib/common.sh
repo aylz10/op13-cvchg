@@ -157,6 +157,11 @@ proto_max_cap() {
     case "$chgtype" in
         8)
             [ "$pps_cap_max" -lt "$_proto_max_cap" ] && _proto_max_cap=$pps_cap_max
+            # PPS APDO 电流上限（常见 5A）：功率折算按 11V 计，PPS 实际母线 ~8.8V，
+            # 会让目标电流正好落在 APDO 上限上，PID 超调后越限 -> 适配器 OCP/PD 硬复位。
+            # 这里再钳一道，留出 PID 超调余量（默认 4800mA）。
+            is_num "$PPS_APDO_MAX" || PPS_APDO_MAX=4800
+            [ "$PPS_APDO_MAX" -gt 0 ] && [ "$_proto_max_cap" -gt "$PPS_APDO_MAX" ] && _proto_max_cap=$PPS_APDO_MAX
             ;;
         15)
             [ "$_proto_max_cap" -gt "$UFCS_CAP_MAX" ] && _proto_max_cap=$UFCS_CAP_MAX
@@ -293,12 +298,12 @@ read_battery_log() {
             next
         }
         NF > 0 {
-            printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n",
+            printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n",
                 col("vbat_mv"), col("ibat_ma"), col("ui_soc"), col("batt_soc"),
                 col("batt_temp"), col("shell_temp"), col("wired_online"), col("charge_type"),
                 col("wired_vbus_mv"), col("wired_ibus_ma"), col("fv_mv"), col("fcc_ma"),
                 col("wired_icl_ma"), col("mmi_chg"), col("batt_rm"), col("batt_fcc"),
-                col("batt_soh")
+                col("batt_soh"), col("adapter_id")
             exit
         }
     ' "$HEADFILE" "$CONTENTFILE" 2>/dev/null)
@@ -365,6 +370,7 @@ conf_set_defaults() {
     PPS_ENABLE=1
     CAP_MAX=12500
     PPS_CAP_MAX=5000
+    PPS_APDO_MAX=0
     SOC_CV_ONLY=85
     VBAT_CV_ONLY=4560
     SETPOINT=4560
@@ -426,7 +432,7 @@ conf_set_var() {
             _conf_is_curve=1
             return 0
             ;;
-        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|PPS_APDO_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -508,6 +514,8 @@ conf_parse_file() {
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
     if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=$SETPOINT; fi
     if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=10; fi
+    # 0 = auto（关闭静态钳位，交由运行期塌陷闭环）；2000..5000 = 静态硬顶
+    if ! is_num "$PPS_APDO_MAX" || [ "$PPS_APDO_MAX" -lt 0 ] || [ "$PPS_APDO_MAX" -gt 5000 ] || { [ "$PPS_APDO_MAX" -gt 0 ] && [ "$PPS_APDO_MAX" -lt 2000 ]; }; then PPS_APDO_MAX=0; fi
     if [ "$FULL_HOOK_MV" -lt 4400 ] || [ "$FULL_HOOK_MV" -gt 4600 ]; then FULL_HOOK_MV=4560; fi
     if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 450 ]; then FULL_HOOK_MAX_TEMP=420; fi
 
@@ -620,6 +628,9 @@ conf_validate_vars() {
     fi
     if ! is_num "$FAILSAFE_RECOVER_MV" || [ "$FAILSAFE_RECOVER_MV" -lt 3800 ] || [ "$FAILSAFE_RECOVER_MV" -gt "$WARN_ZONE" ]; then
         _conf_err_code=invalid_value; _conf_err_detail=FAILSAFE_RECOVER_MV; return 1
+    fi
+    if ! is_num "$PPS_APDO_MAX" || [ "$PPS_APDO_MAX" -lt 0 ] || [ "$PPS_APDO_MAX" -gt 5000 ] || { [ "$PPS_APDO_MAX" -gt 0 ] && [ "$PPS_APDO_MAX" -lt 2000 ]; }; then
+        _conf_err_code=invalid_value; _conf_err_detail=PPS_APDO_MAX; return 1
     fi
     if ! is_num "$LADDER_MV_MARGIN" || [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=LADDER_MV_MARGIN; return 1
@@ -832,6 +843,7 @@ FAILSAFE_HOLD_TICKS=3
 # FAILSAFE=4575
 # FAILSAFE_RECOVER_MV=4200
 # FV_TARGET=4560          # FV_MAX 写入值；自动对齐到 >= SETPOINT
+# PPS_APDO_MAX=0           # PPS 适配器 APDO 电流硬顶：0=auto（默认，交给运行期塌陷闭环）；2000..5000=静态硬顶
 # LADDER_HOOK_ENABLE=1    # 1=改写三方 PPS/UFCS 阶梯末档 target_vbat（默认 1）
 # LADDER_MV_MARGIN=10     # 末档 = SETPOINT + margin（默认 4570mV）
 

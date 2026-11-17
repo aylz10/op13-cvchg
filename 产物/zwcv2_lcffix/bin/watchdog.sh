@@ -63,4 +63,8 @@ else
 fi
 
 clear_all_forces
+# watchdog: clear lcffix hooks (zwcv2 被 SIGKILL 时钩子会残留)
+echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
+echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
+rm -rf "$MODDIR/logs/.zwcv2.lock" 2>/dev/null
 log "watchdog cleanup done"

@@ -255,6 +255,17 @@ static bool ladder_probe;
 module_param(ladder_probe, bool, 0644);
 MODULE_PARM_DESC(ladder_probe, "1 = log puc_strategy last row (read-only)");
 
+/* 阶梯表"推迟降流点"：把非末档行的 target_vbat 整体上移（官方 4490 -> 4530）。
+ * 幂等实现：只处理 vbat <= 4500 的行，上移后 > 4500，不会重复叠加。*/
+static int ladder_shift = 40;
+module_param(ladder_shift, int, 0644);
+MODULE_PARM_DESC(ladder_shift, "mV added to non-last ladder rows (0..80, default 40)");
+
+/* 阶梯表最小电流地板：把非末档行的 target_ibus 抬到该值（0=不改） */
+static int ladder_ibus_floor;
+module_param(ladder_ibus_floor, int, 0644);
+MODULE_PARM_DESC(ladder_ibus_floor, "min target_ibus for non-last rows, mA (0=off)");
+
 
 /* ============================================================================
  * PPS/UFCS 阶梯表运行期改写（ladder_hook）—— 离线 RE 结论（见下）
@@ -316,11 +327,44 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		pr_info("lcffix: puc num=%u last=[%u %u %u %u]\n", num,
 			READ_ONCE(last[0]), vbat, READ_ONCE(last[2]), flg);
 
-	/* 只认"末档 + 合理 mV"，避免误写 */
+	/* ① 末档：抬 target_vbat（解除 curve exit） */
 	if (flg == 1 && vbat >= 4000 && vbat <= 4700 && want > (int)vbat && want <= 4600) {
 		WRITE_ONCE(*(u32 *)((unsigned long)last + PUC_ROW_VBAT), (u32)want);
 		atomic_inc(&puc_patch);
 		pr_info("lcffix: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
+	}
+
+	/* ② 非末档行：推迟降流点（vbat 上移）+ 电流地板；只处理 vbat<=4500 的行，幂等 */
+	if (num >= 2) {
+		int shift = READ_ONCE(ladder_shift);
+		int floor_ma = READ_ONCE(ladder_ibus_floor);
+		u32 i;
+
+		if (shift < 0) shift = 0;
+		if (shift > 80) shift = 80;
+
+		for (i = 0; i < num - 1; i++) {
+			volatile u32 *row = (volatile u32 *)(rows + i * PUC_ROW_SZ);
+			u32 rv = READ_ONCE(row[1]);
+			u32 rf = READ_ONCE(row[3]);
+			u32 ri = READ_ONCE(row[2]);
+
+			if (rf != 0 || rv < 4400 || rv > 4500)
+				continue;
+			if (shift > 0) {
+				u32 nv = rv + (u32)shift;
+				if (nv > 4550) nv = 4550;
+				if (nv > rv) {
+					WRITE_ONCE(row[1], nv);
+					atomic_inc(&puc_patch);
+					pr_info("lcffix: puc row[%u] vbat %u -> %u (shift)\n", i, rv, nv);
+				}
+			}
+			if (floor_ma > 0 && ri < (u32)floor_ma) {
+				WRITE_ONCE(row[2], (u32)floor_ma);
+				pr_info("lcffix: puc row[%u] ibus %u -> %d (floor)\n", i, ri, floor_ma);
+			}
+		}
 	}
 	return 0;
 }

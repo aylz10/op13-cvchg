@@ -77,6 +77,7 @@ renegotiate_until_ms=0
 cap_current=0
 cap_valid=0
 cv_only=0
+cv_unlock_hits=0
 failsafe_hits=0
 failsafe_latched=0
 zero_ibat_hits=0
@@ -92,6 +93,21 @@ high_temp_hold=0
 full_hook_on=0
 ladder_hook_on=0
 LADDER_MV=4570
+LADDER_VBAT_SHIFT=40      # 非末档行 target_vbat 上移（4490->4530）
+LADDER_IBUS_FLOOR=0       # 非末档行最小电流（0=不改）
+# ---- APDO 自适应（默认关闭；方案待定）----
+# APDO_AUTO=0：不做任何自动降档/学习；只认 APDO_LEARN_FILE 里人工 pin 的值
+# APDO_AUTO=1：启用"深度塌陷单拍退档"（会话内生效，不落盘）
+APDO_AUTO=0
+apdo_cap=0                 # 本次会话动态电流上限；0=不钳制
+apdo_hits=0                # 连续异常 tick
+apdo_backoffs=0            # 本会话退档次数
+apdo_learn_key=""
+apdo_peak=0                # 滚动峰值电流（仅日志）
+APDO_DEEP_SAG_MV=120       # 深度塌陷：resid < -120mV
+APDO_BACKOFF_MA=250
+APDO_FLOOR_MA=3000
+APDO_LEARN_FILE="$MODDIR/logs/.apdo_learn"
 high_temp_logged=0
 
 eff_setpoint=4560
@@ -108,17 +124,48 @@ now_ms() {
 }
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+# ---- 单实例锁：原子 mkdir + 写 pid 后回读校验 ----
+# 要点：① 抢锁失败时不得直接 rm 掉对方的锁（对方可能刚 mkdir 还没写 pid）
+#       ② 抢到后必须回读确认 pid == $，否则说明被另一个实例覆盖，主动退出
+#       ③ 锁的释放统一由 cleanup() 负责（trap 只注册一次）
+LOCKD="$MODDIR/logs/.zwcv2.lock"
+if ! mkdir "$LOCKD" 2>/dev/null; then
+    _lp=""
+    for _li in 1 2 3 4; do
+        _lp=$(cat "$LOCKD/pid" 2>/dev/null)
+        [ -n "$_lp" ] && break
+        sleep 0.3
+    done
+    if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
+        log "ALREADY_RUNNING pid=$_lp, exit"
+        exit 0
+    fi
+    if [ -z "$_lp" ]; then
+        rm -rf "$LOCKD" 2>/dev/null   # 等了 1.2s 仍无人写 pid -> 陈旧锁
+    fi
+    mkdir "$LOCKD" 2>/dev/null || { log "LOCK_FAIL, exit"; exit 0; }
+fi
+printf "%s\n" "$$" > "$LOCKD/pid" 2>/dev/null
+sleep 0.3
+if [ "$(cat "$LOCKD/pid" 2>/dev/null)" != "$$" ]; then
+    log "LOCK_LOST to pid=$(cat "$LOCKD/pid" 2>/dev/null), exit"
+    exit 0
+fi
 csv() { echo "$*" >> "$LOGCSV"; }
 
 fetch() {
     local _b_bsoc _b_stemp _b_rest
     read_battery_log || return 1
-    IFS='|' read -r g_vbat_mv g_ibat_ma g_soc _b_bsoc g_temp _b_stemp g_online g_chgtype g_vbus_mv _b_rest <<EOF
+    IFS='|' read -r g_vbat_mv g_ibat_ma g_soc _b_bsoc g_temp _b_stemp g_online g_chgtype g_vbus_mv _b_ibus _b_fv _b_fcc _b_icl _b_mmi _b_rm _b_fcc2 _b_soh g_adapter_id <<EOF
 $_blog
 EOF
     read_num_val "$ADP"; g_adapter_power=$_rv
     read_num_val "$CPA"; g_cpa_power=$_rv
     g_ibat_ma=${g_ibat_ma#-}
+    is_num "$g_adapter_id" || g_adapter_id=0
+    # 滚动峰值：每拍衰减 100mA，用于"塌陷后瞬时值已掉"的场景
+    if [ "${apdo_peak:-0}" -gt "$g_ibat_ma" ]; then apdo_peak=$(( apdo_peak - 100 )); [ "$apdo_peak" -lt 0 ] && apdo_peak=0; else apdo_peak=$g_ibat_ma; fi
     is_num "$g_vbat_mv" || return 1
     is_num "$g_ibat_ma" || return 1
     is_num "$g_soc" || return 1
@@ -148,11 +195,87 @@ update_cap() {
         cap_valid=0
         return 1
     fi
-    if [ "$_proto_cap" -ne "$cap_current" ]; then
-        log "CAP proto=$g_chgtype power=$_proto_pow mW -> $_proto_cap mA"
-    fi
     cap_current=$_proto_cap
+    if [ "$apdo_cap" -gt 0 ] && [ "$cap_current" -gt "$apdo_cap" ]; then
+        cap_current=$apdo_cap
+    fi
+    # 只在"有效 cap 变化"时记录，避免每 loop 刷屏
+    if [ "$cap_current" -ne "${cap_logged:-0}" ]; then
+        log "CAP proto=$g_chgtype power=$_proto_pow mW -> $cap_current mA (cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX apdo=$PPS_APDO_MAX apdo_cap=$apdo_cap)"
+        cap_logged=$cap_current
+    fi
     cap_valid=1
+    return 0
+}
+
+
+# 初始化 APDO 动态上限（PPS 会话开始时调用）
+init_apdo_cap() {
+    apdo_hits=0; apdo_backoffs=0; apdo_cap=0; apdo_learn_key=""; apdo_peak=$g_ibat_ma
+    [ "$g_chgtype" = "8" ] || return 0
+    [ "$cap_current" -gt 0 ] || return 0
+    apdo_cap=$cap_current
+    if is_num "$g_adapter_id" && [ "$g_adapter_id" -gt 0 ]; then
+        apdo_learn_key="adp${g_adapter_id}_${g_adapter_power}"
+    else
+        apdo_learn_key="adp0_${g_adapter_power}"
+    fi
+    if [ -f "$APDO_LEARN_FILE" ]; then
+        lv=$(grep -m1 "^${apdo_learn_key}=" "$APDO_LEARN_FILE" 2>/dev/null | cut -d= -f2)
+        if is_num "$lv" && [ "$lv" -ge "$APDO_FLOOR_MA" ] && [ "$lv" -lt "$apdo_cap" ]; then
+            apdo_cap=$lv
+            log "APDO_LEARN hit key=$apdo_learn_key cap=$apdo_cap"
+        fi
+    fi
+    log "APDO_INIT cap=$apdo_cap key=$apdo_learn_key (pps_apdo_static=$PPS_APDO_MAX)"
+}
+
+# 塌陷闭环：残差 vbus-2*vbat 与 17.5mOhm*I 比较；连续异常 -> 退档并锁存
+apdo_check() {
+    # 默认关闭（APDO_AUTO=0）。历史问题（已被审查确认）：
+    #  1) 旧判据 resid < 60%x(17.5mohm x I) 在 PPS 下结构性失真 —— 实测等效 4.5mohm，
+    #     PPS 的 vbus 是 ADSP 主动跟随 2xvbat 的稳压余量，不是 IR 压降 -> 满电流恒误判；
+    #  2) 旧判据还要求 vbus > 7000，而真塌陷时 vbus 掉到 5000 -> 恰好看不见要防的事件。
+    # 现仅保留"深度塌陷"单拍退档，且只在会话内生效、不落盘。
+    [ "$APDO_AUTO" = "1" ] || return 0
+    [ "$g_chgtype" = "8" ] || return 0
+    [ "$apdo_cap" -gt 0 ] || return 0
+    [ "$g_ibat_ma" -gt 2000 ] || { apdo_hits=0; return 0; }
+    resid=$(( g_vbus_mv - 2 * g_vbat_mv ))
+    if [ "$resid" -lt $(( 0 - APDO_DEEP_SAG_MV )) ]; then
+        apdo_hits=$((apdo_hits + 1))
+        if [ "$target_current" -ge 3500 ]; then
+            new_cap=$(( apdo_cap - APDO_BACKOFF_MA ))
+            [ "$new_cap" -lt "$APDO_FLOOR_MA" ] && new_cap=$APDO_FLOOR_MA
+            if [ "$new_cap" -lt "$apdo_cap" ]; then
+                apdo_cap=$new_cap; apdo_backoffs=$((apdo_backoffs + 1))
+                [ "$cap_current" -gt "$apdo_cap" ] && cap_current=$apdo_cap
+                [ "$target_current" -gt "$apdo_cap" ] && target_current=$apdo_cap
+                log "APDO_SAG resid=${resid}mV ibat=$g_ibat_ma -> cap=$apdo_cap (session only, n=$apdo_backoffs)"
+                csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,APDO_SAG"
+            fi
+            apdo_hits=0
+        fi
+    else
+        apdo_hits=0
+    fi
+    return 0
+}
+
+# 跳闸学习：协议从 PPS 掉出且当时电流较高 -> 本会话退档并持久化
+apdo_learn_trip() {
+    # 默认关闭（APDO_AUTO=0）。历史问题（已被审查确认）：
+    #  1) 触发条件曾写成"任何 8->x"，导致 用户拔线(8->0) / 切协议(8->15) 也被记成跳闸；
+    #  2) 跳闸的真实原因是充电头热保护（实测：外部散热后 20.2min 零跳闸，4.9A/5.15A 都跳），
+    #     与请求电流无因果 -> "因跳闸而降档"是错误归因，且原实现是单向棘轮（只降不升）。
+    # 现：仅在"PPS -> DCP 且电压塌到 5V"时记一条日志，不写学习表。
+    [ "$APDO_AUTO" = "1" ] || return 0
+    [ "$last_chgtype" = "8" ] || return 0
+    [ "$g_chgtype" = "2" ] || return 0
+    [ "$g_vbus_mv" -le 5500 ] || return 0
+    { [ "${apdo_peak:-0}" -ge 3500 ] || [ "$target_current" -ge 3500 ]; } || return 0
+    log "ADAPTER_HICCUP peak=$apdo_peak target=$target_current vbus=$g_vbus_mv soc=$g_soc (thermal? recorded only)"
+    csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HICCUP"
     return 0
 }
 
@@ -207,6 +330,7 @@ release_all() {
         lcf_set ladder_hook 0 || true
         ladder_hook_on=0
     fi
+    apdo_cap=0; apdo_hits=0
     log "RELEASE_ALL forces"
     clear_all_forces
     engaged=0
@@ -266,6 +390,17 @@ v_high_ok() {
 
 set_cv_only() {
     if [ "$cv_only" = "1" ]; then
+        # 回滞解锁：高电流时端压被 IR 抬高会过早锁 CV，之后 EMERG 降流会把电压拉回，
+        # 若不解锁就一直"no raise"导致后 25% 极慢（实测 soc75 卡在 1.1A）
+        if [ "$g_vbat_mv" -lt $((eff_setpoint - 30)) ]; then
+            cv_unlock_hits=$((cv_unlock_hits + 1))
+            if [ "$cv_unlock_hits" -ge 10 ]; then
+                cv_only=0; cv_unlock_hits=0
+                log "CV_UNLATCH vbat=$g_vbat_mv < $((eff_setpoint - 30)) -> resume raise"
+            fi
+        else
+            cv_unlock_hits=0
+        fi
         return 0
     fi
     if [ "$g_soc" -ge "$SOC_CV_ONLY" ] || [ "$g_vbat_mv" -ge "$eff_vbat_cv_only" ]; then
@@ -424,6 +559,7 @@ cleanup() {
     log "CLEANUP"
     release_all
     mmi_restore
+    rm -rf "$LOCKD" 2>/dev/null
 }
 trap 'cleanup; exit 0' INT TERM HUP
 trap cleanup EXIT
@@ -542,7 +678,9 @@ while true; do
 
     # FULL_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 立刻把满充判定还给内核
     if [ "$full_hook_on" = "1" ]; then
-        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || [ "$g_vbat_mv" -ge $((FULL_HOOK_MV + 5)) ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
+        # 注意：这里**不再**用 vbat 触发。端压越限由 HARD_RED(冻升) / EMERG(降流) / FAILSAFE(锁存) 处理；
+        # 一旦在此处关钩子，内核满充票立刻生效 -> PPS 直接退 5V（实测 4565mV 就掉），属于自伤。
+        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
             lcf_set full_hook 0 || true
             full_hook_on=0
             log "FULL_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (kernel full-vote restored)"
@@ -551,7 +689,7 @@ while true; do
 
     # LADDER_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 把阶梯表末档还给内核
     if [ "$ladder_hook_on" = "1" ]; then
-        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || [ "$g_vbat_mv" -ge "$LADDER_MV" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
+        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
             lcf_set ladder_hook 0 || true
             ladder_hook_on=0
             log "LADDER_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (ladder table restored)"
@@ -606,6 +744,8 @@ while true; do
                 vset $VOT/UFCS_CURR/force_val 0
                 ;;
         esac
+        # 若从 PPS 掉出且当时电流较高，视为适配器跳闸 -> 本会话退档并学习
+        [ "$last_chgtype" = "8" ] && [ "$g_chgtype" = "2" ] && apdo_learn_trip
         log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
         last_chgtype=$g_chgtype
         if [ "$engaged" = "1" ]; then
@@ -748,12 +888,15 @@ while true; do
                 log "FULL_HOOK on type=$g_chgtype target=$FULL_HOOK_MV max_temp=$FULL_HOOK_MAX_TEMP (kernel full-vote suppressed)"
             fi
         fi
+        # APDO 动态上限初始化（含学习值）
+        init_apdo_cap
         # 阶梯末档改写：把三方 PPS/UFCS 曲线末档从 4500 抬到 SETPOINT+margin（默认 4570）
         if [ "$LADDER_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } \
            && [ "$eff_setpoint" -ge 4500 ] && [ "$ladder_hook_on" = "0" ]; then
-            if lcf_set ladder_vbat "$LADDER_MV" && lcf_set ladder_hook 1; then
+            if lcf_set ladder_vbat "$LADDER_MV" && lcf_set ladder_shift "$LADDER_VBAT_SHIFT" \
+               && lcf_set ladder_ibus_floor "$LADDER_IBUS_FLOOR" && lcf_set ladder_hook 1; then
                 ladder_hook_on=1
-                log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV setpoint=$eff_setpoint (curve end raised)"
+                log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV shift=$LADDER_VBAT_SHIFT floor=$LADDER_IBUS_FLOOR setpoint=$eff_setpoint"
             fi
         fi
     fi
@@ -806,6 +949,9 @@ while true; do
 
     derate_ceiling_calc "$g_temp" "$cap_current" "$CAP_MAX" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
     ceiling=$_ceil
+
+    # APDO 塌陷闭环（在端压降流之前判断，避免把"电压顶到"误判成塌陷）
+    apdo_check
 
     if [ "$g_vbat_mv" -ge "$eff_hard_red" ]; then
         next_curr=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))

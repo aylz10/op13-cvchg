@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.5.0-ladder
+# 恒压充电模块（KernelSU / Magisk）v1.5.1-hookfix
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -51,7 +51,7 @@
 
 ```text
 zwcv2_lcffix/
-├── module.prop         # 模块元信息 (v1.5.0-ladder, versionCode=20)
+├── module.prop         # 模块元信息 (v1.5.1-hookfix, versionCode=21)
 ├── customize.sh        # 安装权限设置与已有 zwcv1.conf 保留
 ├── service.sh          # 开机按高温状态初始化 lcf_enable 与三协议开关，并循环启动 charger_wait -> zwcv2.sh
 ├── post-fs-data.sh     # 启动早期清理残留强制节点、mmi=1 与 .ht_hold 标记
@@ -103,7 +103,7 @@ zwcv2_lcffix/
 
 ## 安装与日志
 
-1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.0-ladder.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
+1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.1-hookfix.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
 2. 主日志路径：`/data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log`；每次会话采样保存于 `logs/zwcv2-run-<epoch>.csv`（保留最近 10 份）。
 3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_BOOT_HOLD`、`STARTUP_HIGH_TEMP_HOLD`、`HIGH_TEMP_HOLD_SERVICE`、`HIGH_TEMP_RESUME`、`HIGH_TEMP_RESUME_STARTUP`、`HIGH_TEMP_RESUME_SERVICE`、`PROTO_SWITCHES`、`ALL_PROTOCOLS_DISABLED`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`STOP_AND_CLEAR`、`CLEANUP`。
 4. 如需回滚或停用，可在 WebUI 点击「停用并释放节点」立即恢复原厂，或直接在 KSU 管理器禁用/卸载模块（卸载脚本会自动停止进程并清零强控节点）。
@@ -111,6 +111,19 @@ zwcv2_lcffix/
 ---
 
 ## 变更记录
+
+### v1.5.1-hookfix（versionCode=21）
+
+修复 v1.5.0 引入的健壮性问题（全部经代码审查复核）：
+
+1. **单实例锁**：原实现 `trap 'rm -rf $LOCKD' EXIT` 被后续 `trap cleanup EXIT` 覆盖，锁永不释放；且抢锁失败时会 `rm -rf` 掉对方刚 mkdir 还没写 pid 的锁，导致双实例并发。现改为：写 pid 后**回读校验**（不一致即 LOCK_LOST 退出）、抢锁失败先等 1.2s 再判陈旧、锁统一由 `cleanup()` 释放。
+2. **watchdog 死亡路径**：zwcv2 被 SIGKILL 时不再残留 `full_hook`/`ladder_hook`（否则会残留满充票抑制 + 4570 末档且无人监控）。
+3. **post-fs-data 死代码**：写在 `exit 0` 之后的 3 行 fail-safe 永不执行，已删除（该阶段 ko 尚未 insmod，本就不可能生效）。
+4. **APDO 自适应默认关闭**（`APDO_AUTO=0`，方案待定）：
+   - 删除 `resid < 60%x(17.5mΩ x I)` 比例判据 —— 实测 PPS 下等效只有 **4.5mΩ**（vbus 是 ADSP 跟随 `2xvbat` 的稳压余量，不是 IR 压降），满电流恒误判；且原判据要求 `vbus > 7000`，真塌陷时 vbus 掉到 5000 反而看不见。
+   - `apdo_learn_trip` 触发条件从"任何 8→x"收紧为 **8→2 且 vbus ≤ 5500**（原来用户拔线 `8→0`、切协议 `8→15` 也会被永久降档），并**取消写学习表**（单向棘轮），改为只记 `ADAPTER_HICCUP` 日志。
+   - 实证依据：该砖跳闸是**充电头热保护**（45W 连续 17–20min 打嗝；外部散热后 20.2min 零跳闸，4.9A/5.15A 都跳），与请求电流无因果。
+5. 细节：`apdo_pin.sh` 下限统一 3000（原来 2000–2999 会被 floor 静默忽略）、写入后回读校验、纳入 `build.sh` 的 `sh -n` 清单；`uninstall.sh` 清钩子移到 `rmmod` 之前；学习表 `.tmp` 加 `$` 后缀。
 
 ### v1.5.0-ladder（versionCode=20）
 

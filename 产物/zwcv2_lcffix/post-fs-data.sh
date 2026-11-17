@@ -32,7 +32,3 @@ else
     rm -f "$HT_HOLD_FILE" "$MODDIR/logs/.ht_hold" 2>/dev/null
 fi
 exit 0
-
-# fail-safe：启动早期清掉满充钩子残留
-echo 0 > /sys/module/lcffix/parameters/full_hook 2>/dev/null || true
-echo 0 > /sys/module/lcffix/parameters/ladder_hook 2>/dev/null || true
