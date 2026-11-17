@@ -291,6 +291,162 @@ MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)"
 #define PUC_ROW_VBAT    0x04
 #define PUC_ROW_FLAG    0x0c
 
+/* 前置声明：锚点解析要用到后面定义的安全读与入口校验 */
+static int puc_rd(void *dst, const void *src, size_t n);
+static unsigned long puc_rd_u64(const void *src);
+static bool puc_entry_ok(u32 insn);
+
+/* ============================================================================
+ * 跨版本锚点自定位（v1.6.1）
+ * 问题：puc_strategy_get_data 有两份同名 LOCAL 函数，vtable 用第二份；两份的 delta
+ *       每个小版本都不同（实测 0x2654/0x26f0/0x260c/0x2698/0x2d1c/0x2f3c），
+ *       结构体偏移也不同（0x2f0 / 0x310 / 0x378）。硬编码必然失效。
+ * 做法：puc2_strategy_register 在全部已知版本里都是唯一的 36 字节 GLOBAL 函数，
+ *       其前几条指令用 adrp/add 装载 v2 描述符地址；desc+0x38 就是 get_data 指针。
+ *       于是完全不依赖 delta / 结构表，OTA 后自动跟。任一步失败 -> 不注册钩子。
+ * ==========================================================================*/
+static unsigned long g_puc_addr;   /* 解析出的 get_data 实际地址 */
+static int g_desc_off = PUC_DESC_OFF;
+static int g_level_off = PUC_LEVEL_OFF;
+static int g_ladder_src;           /* 0=未启用 1=锚点 2=手工 delta */
+
+static int ladder_dup_delta;       /* 非 0 = 手工指定 delta（兜底/调试）*/
+module_param(ladder_dup_delta, int, 0644);
+MODULE_PARM_DESC(ladder_dup_delta, "manual dup delta for puc_strategy_get_data (0 = auto anchor)");
+
+static u32 lcf_rd32(unsigned long a)
+{
+	u32 v = 0;
+
+	puc_rd(&v, (const void *)a, 4);
+	return v;
+}
+
+/* adrp Xd, imm ; add Xd, Xd, #imm12 -> 绝对地址 */
+static unsigned long lcf_adrp_add(unsigned long pc, u32 adrp, u32 add)
+{
+	long immhi = (long)((adrp >> 5) & 0x7FFFFu);
+	long immlo = (long)((adrp >> 29) & 0x3u);
+	long imm = (immhi << 2) | immlo;
+
+	if (imm & (1L << 20))
+		imm -= (1L << 21);
+	imm <<= 12;
+	return (pc & ~0xFFFUL) + (unsigned long)imm + (unsigned long)((add >> 10) & 0xFFFu);
+}
+
+static unsigned long lcf_anchor_desc(unsigned long fn)
+{
+	u32 w[8];
+	int i;
+
+	for (i = 0; i < 8; i++)
+		w[i] = lcf_rd32(fn + i * 4);
+	for (i = 0; i + 1 < 8; i++) {
+		if ((w[i] & 0x9F000000u) != 0x90000000u)		/* adrp */
+			continue;
+		if ((w[i + 1] & 0xFF800000u) != 0x91000000u)	/* add imm */
+			continue;
+		if ((w[i] & 0x1Fu) != (w[i + 1] & 0x1Fu))		/* Rd 相同 */
+			continue;
+		if ((w[i] & 0x1Fu) != ((w[i + 1] >> 5) & 0x1Fu))/* Rn == Rd */
+			continue;
+		return lcf_adrp_add(fn + i * 4, w[i], w[i + 1]);
+	}
+	return 0;
+}
+
+/* 在 get_data 入口 64 条指令内找 ldr x,[x0,#imm] + ldr w,[xM,#imm+8] */
+static bool lcf_fingerprint(unsigned long fn, int *desc_off, int *level_off)
+{
+	u32 w[64];
+	int i, j;
+
+	for (i = 0; i < 64; i++)
+		w[i] = lcf_rd32(fn + i * 4);
+	for (i = 0; i < 64; i++) {
+		int o1;
+
+		if ((w[i] & 0xFFC00000u) != 0xF9400000u)	/* ldr Xt,[Xn,#imm] */
+			continue;
+		o1 = (int)(((w[i] >> 10) & 0xFFFu) * 8);
+		if (o1 < 0x200 || o1 > 0x400)
+			continue;
+		for (j = i + 1; j < 64; j++) {
+			int o2;
+
+			if ((w[j] & 0xFFC00000u) != 0xB9400000u)	/* ldr Wt,[Xm,#imm] */
+				continue;
+			o2 = (int)(((w[j] >> 10) & 0xFFFu) * 4);
+			if (o2 != o1 + 8)
+				continue;
+			*desc_off = o1;
+			*level_off = o2;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* 行步长指纹：函数体内应出现 mov w?,#0x14 */
+static bool lcf_has_stride(unsigned long fn)
+{
+	u32 w[64];
+	int i;
+
+	for (i = 0; i < 64; i++)
+		w[i] = lcf_rd32(fn + i * 4);
+	for (i = 0; i < 64; i++)
+		if ((w[i] & 0xFF800000u) == 0x52800000u && ((w[i] >> 5) & 0xFFFFu) == 0x14u)
+			return true;
+	return false;
+}
+
+/* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功 */
+static int lcf_resolve_puc(void)
+{
+	struct kprobe anchor = { .symbol_name = "puc2_strategy_register" };
+	unsigned long an, desc, gd;
+	int doff = 0, loff = 0;
+
+	if (register_kprobe(&anchor)) {
+		pr_err("lcffix: anchor puc2_strategy_register 不可解析\n");
+		return -ENOENT;
+	}
+	an = (unsigned long)anchor.addr;
+	unregister_kprobe(&anchor);
+
+	desc = lcf_anchor_desc(an);
+	if (!desc) {
+		pr_err("lcffix: anchor desc 解码失败\n");
+		return -EINVAL;
+	}
+	gd = puc_rd_u64((const void *)(desc + 0x38));
+	if (gd < KADDR_MIN || (gd & 3)) {
+		pr_err("lcffix: anchor get_data 指针非法 %#lx\n", gd);
+		return -EINVAL;
+	}
+	if (!puc_entry_ok(lcf_rd32(gd))) {
+		pr_err("lcffix: anchor get_data 入口指纹不符 %#lx\n", gd);
+		return -EINVAL;
+	}
+	if (!lcf_fingerprint(gd, &doff, &loff)) {
+		pr_err("lcffix: 结构偏移指纹未匹配\n");
+		return -EINVAL;
+	}
+	if (!lcf_has_stride(gd)) {
+		pr_err("lcffix: 行步长指纹未匹配\n");
+		return -EINVAL;
+	}
+	g_puc_addr = gd;
+	g_desc_off = doff;
+	g_level_off = loff;
+	g_ladder_src = 1;
+	pr_info("lcffix: anchor ok get_data=%px desc_off=%#x level_off=%#x\n",
+		(void *)gd, g_desc_off, g_level_off);
+	return 0;
+}
+
 static atomic_t puc_calls = ATOMIC_INIT(0);
 static atomic_t puc_patch = ATOMIC_INIT(0);
 
@@ -449,7 +605,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (atomic_read(&puc_poisoned) && !READ_ONCE(ladder_force))
 		return 0;
 
-	desc = puc_rd_u64((const void *)(puc + PUC_DESC_OFF));
+	desc = puc_rd_u64((const void *)(puc + (unsigned long)g_desc_off));
 	if (desc < KADDR_MIN || (desc & 7)) {
 		puc_poison("curve_desc ptr");
 		return 0;
@@ -549,6 +705,10 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 	n += lcf_itoa(buf + n, puc_kp_ok ? 1 : 0);
 	buf[n++] = ' ';
 	n += lcf_itoa(buf + n, atomic_read(&puc_poisoned));
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, g_ladder_src);
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, g_desc_off);
 	buf[n++] = '\n';
 	return n;
 }
@@ -556,7 +716,7 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops puc_stat_ops = { .get = puc_stat_get };
 static int puc_stat_val;
 module_param_cb(puc_stat, &puc_stat_ops, &puc_stat_val, 0444);
-MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned");
+MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off");
 
 static int __init lcffix_init(void)
 {
@@ -579,18 +739,33 @@ static int __init lcffix_init(void)
 		return -ENOENT;
 	}
 
+	/* 阶梯表改写钩子：先确定注入点（锚点自定位 / 手工 delta），失败就整段不注册 */
+	if (ladder_dup_delta) {
+		puc_kp.symbol_name = "puc_strategy_get_data";
+		puc_kp.offset = (unsigned int)ladder_dup_delta;
+		g_ladder_src = 2;
+		pr_warn("lcffix: 使用手工 delta %#x\n", ladder_dup_delta);
+	} else if (lcf_resolve_puc() == 0 && g_puc_addr) {
+		puc_kp.symbol_name = NULL;
+		puc_kp.offset = 0;
+		puc_kp.addr = (kprobe_opcode_t *)g_puc_addr;
+	} else {
+		pr_err("lcffix: 跨版本锚点解析失败，puc 阶梯改写不启用（fail-closed）\n");
+		goto puc_skip;
+	}
+
 	/* 阶梯表改写钩子：失败不阻断其它钩子，只降级 */
 	ret = register_kprobe(&puc_kp);
 	if (!ret) {
 		puc_kp_ok = true;
 		if (!puc_entry_ok((u32)puc_kp.opcode))
 			puc_poison("entry prologue mismatch");
-		pr_info("lcffix: puc kprobe @ %px (dup=%#x, hook=%d vbat=%d)\n",
-			puc_kp.addr, PUC_DUP_DELTA, ladder_hook, ladder_vbat);
+		pr_info("lcffix: puc kprobe @ %px (src=%d desc_off=%#x, hook=%d vbat=%d)\n",
+			puc_kp.addr, g_ladder_src, g_desc_off, ladder_hook, ladder_vbat);
 	} else {
-		pr_warn("lcffix: register_kprobe(puc_strategy_get_data+%#x) -> %d\n",
-			PUC_DUP_DELTA, ret);
+		pr_warn("lcffix: register_kprobe(puc) -> %d\n", ret);
 	}
+puc_skip:;
 
 	/* 满充投票屏蔽钩子：失败不阻断 LCF，只降级 */
 	ret = register_kprobe(&vote_kp);

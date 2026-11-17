@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.6.0-trim
+# 恒压充电模块（KernelSU / Magisk）v1.6.1-anchor
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -111,6 +111,40 @@ zwcv2_lcffix/
 ---
 
 ## 变更记录
+
+### v1.6.1-anchor（versionCode=25）
+
+**puc 钩子改为跨版本锚点自定位**（不再有硬编码 delta / 结构偏移表）。
+
+问题：`puc_strategy_get_data` 有两份同名 LOCAL 函数（vtable 用第二份），实测各版本：
+
+| 版本 | delta | `curve_desc` 偏移 |
+|---|---|---|
+| C15.0.0.126 | 0x2654 | 0x2f0 |
+| C15.0.0.821 / .861 | 0x26f0 | 0x2f0 |
+| C16.0.0.212 | 0x260c | 0x2f0 |
+| C16.0.5.701 | 0x2698 | 0x310 |
+| C16.0.10.501 | 0x2d1c | 0x378 |
+| C17.0.0.100 | 0x2f3c | 0x378 |
+
+做法（不依赖任何硬编码）：
+
+1. `puc2_strategy_register` 在全部已知版本都是**唯一的 36 字节 GLOBAL 函数**；注册一个临时 kprobe 取到它的地址后立刻反注册
+2. 解码其前 8 条指令里的 `adrp`+`add` 对 → 得到 v2 描述符地址
+3. 读 `desc+0x38` → 真正的 `get_data` 地址（该槽位全版本稳定）
+4. 用入口指纹（`paciasp` 等）+ 结构指纹（`ldr x,[x0,#imm]` + `ldr w,[xM,#imm+8]` + `mov w,#0x14`）校验并反解出 `desc_off`/`level_off`
+5. 全部通过才 `register_kprobe(.addr = 解出的地址)`；任一步失败 → **不注册**（fail-closed，kmsg 说明原因）
+
+兜底与观测：`ladder_dup_delta`（非 0 = 手工指定 delta）；`puc_stat` 扩为 6 列 `calls patched kprobe_ok poisoned ladder_src desc_off`，`ladder_src` 1=锚点 2=手工。
+
+真机验证（C16.0.10.501）：
+
+```
+lcffix: anchor ok get_data=ffffffe246fc2454 desc_off=0x378 level_off=0x380
+lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
+# 与旧硬编码 symbol+0x2d1c 得到的地址完全一致
+```
+错误 delta 的 fail-closed 也已验证：`ladder_dup_delta=0x3000` → `puc disabled (entry prologue mismatch)` → `puc_stat` 的 poisoned=1。
 
 ### v1.6.0-trim（versionCode=24）
 
