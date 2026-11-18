@@ -1628,7 +1628,7 @@ function closeModal() {
 
   var TAB_NAMES = ["overview", "tuning", "diag"];
   var TAB_ORDER = { overview: 0, tuning: 1, diag: 2 };
-  var curIdx = 0, baseX = 0;
+  var curIdx = 0, baseX = 0, slideTimer = 0;
 
   function applyTab(i) {
     i = Math.max(0, Math.min(TAB_NAMES.length - 1, i));
@@ -1651,13 +1651,22 @@ function closeModal() {
       navs[j].classList.toggle("active", navs[j].getAttribute("data-tab") === tab);
     }
     state.tab = tab;
+    // 图表重绘推迟到滑轨过渡结束：跨页时面板宽度变化会触发 SVG 重新测量+重绘，
+    // 与 400ms 的 transform 过渡抢主线程，就是"跨页切图表缩小时的掉帧"
+    function afterSlide(fn) {
+      if (slideTimer) clearTimeout(slideTimer);
+      var done = false;
+      function run() { if (done) return; done = true; if (track) track.removeEventListener("transitionend", run); fn(); }
+      if (track) track.addEventListener("transitionend", run);
+      slideTimer = setTimeout(run, 460);
+    }
     if (tab === "overview" && state.csvLoaded) {
-      setTimeout(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} }, 30);
+      afterSlide(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} });
     }
     if (tab === "diag") {
       var needChart = !state.csvLoaded;
       state.csvLoaded = true;
-      requestAnimationFrame(function () { setTimeout(function () { loadDiag(needChart); }, 0); });
+      afterSlide(function () { loadDiag(needChart); });
     }
   }
 

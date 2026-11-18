@@ -1358,31 +1358,10 @@ body.modal-open::-webkit-scrollbar {
 .nav-item.active svg { transform: translate3d(0,-1px,0) scale(1.12); }
 @media (prefers-reduced-motion: reduce) { .tab-panel.active { animation: none; } .nav-item svg { transition: none; } }
 
-/* ===== 导航选中指示块：整块胶囊（包住图标+文字） ===== */
+/* ===== 导航选中胶囊：覆盖整个按钮（与历史实现一致） ===== */
 .nav-item {
-  position: relative;
-  gap: 2px;
-  background: transparent;
-  transition: color .2s ease;
-}
-.nav-item__ind {
-  position: absolute;
-  inset: 5px 6px;
   border-radius: 999px;
-  background: transparent;
-  opacity: 0;
-  transform: scale(.72);
-  pointer-events: none;
-  z-index: 0;
-  transition: transform .2s ease, opacity .2s ease, background-color .2s ease;
+  transition: background .18s ease, color .18s ease;
 }
-.nav-item.active .nav-item__ind {
-  opacity: 1;
-  transform: scale(1);
-  background: var(--mx-primary-tint);
-}
-.nav-item > svg, .nav-item > span:not(.nav-item__ind) { position: relative; z-index: 1; }
-.nav-item:active .nav-item__ind { transform: scale(.94); }
-@media (prefers-reduced-motion: reduce) {
-  .nav-item__ind { transition-duration: .01ms; }
-}
+.nav-item.active { background: var(--mx-primary-tint); color: var(--mx-primary-text); }
+.nav-item__ind { display: none; }
