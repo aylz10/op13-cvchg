@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.10.2-chart
-versionCode=40
+version=v1.10.3-perf
+versionCode=41
 author=枫落1911
 description=v1.9.1-uifix：WebUI 信息架构重整——充电会话CSV→总览；协议与实验策略、内核钩子开关→调参；诊断只留计数器与日志。智能温控卡改用 tele-grid 遥测版式并新增「预测温度」「温控电流上限」。修复 webui.sh 残留调用已删除的 derate_ceiling_calc（曾导致 status 报错）、删除残留的 PRESET 写入逻辑。
 updateJson=

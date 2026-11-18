@@ -85,6 +85,8 @@
   };
 
   var csvDetailPlot = null;
+  var scrubX = 0, scrubPending = false;
+  function dSvgRect(svg) { try { return svg.getBoundingClientRect(); } catch (e) { return { left: 0, width: 0 }; } }
   var csvScrubbing = false;
 
   var moduleDir = resolveModuleDir();
@@ -853,6 +855,7 @@ function closeModal() {
   }
 
   async function loadStatus(force) {
+    if (csvScrubbing) return;
     if (polling && !force) return;
     polling = true;
     var myStatusGen = ++statusGen;
@@ -1289,7 +1292,7 @@ function closeModal() {
     vbat: { lo: 3.0, hi: 4.5 }
   };
 
-  // 归一化曲线的显示域：优先跟随本次会话数据（留 8% 余量），并保证最小跨度
+  // 归一化曲线的显示域：跟随本次会话数据（留 8% 余量），保证最小跨度
   function normDomain(points, key, minSpan) {
     var lo = Infinity, hi = -Infinity;
     for (var i = 0; i < points.length; i++) {
@@ -1303,6 +1306,99 @@ function closeModal() {
     return { lo: lo - pad, hi: hi + pad };
   }
 
+  // 降采样：时间桶内保留 首/最小/最大/末 四个真实采样点（保尖峰，绝不插值）
+  function downsampleIdx(points, key, target) {
+    var n = points.length;
+    if (n <= target) { var all = []; for (var q = 0; q < n; q++) all.push(q); return all; }
+    var buckets = Math.max(1, Math.floor(target / 4));
+    var size = Math.ceil(n / buckets);
+    var out = [], seen = {};
+    for (var b = 0; b < n; b += size) {
+      var e = Math.min(n - 1, b + size - 1);
+      var iMin = b, iMax = b;
+      for (var i2 = b; i2 <= e; i2++) {
+        var v2 = getSeriesVal(points[i2], key);
+        if (v2 < getSeriesVal(points[iMin], key)) iMin = i2;
+        if (v2 > getSeriesVal(points[iMax], key)) iMax = i2;
+      }
+      var cand = [b, iMin, iMax, e].sort(function (x, y) { return x - y; });
+      for (var c = 0; c < cand.length; c++) {
+        if (!seen[cand[c]]) { seen[cand[c]] = 1; out.push(cand[c]); }
+      }
+    }
+    return out;
+  }
+
+  // 覆盖层元素一次性创建，拖动时只改属性（不重建 DOM）
+  var csvScrubEls = null;
+  function buildScrubOverlay(svg) {
+    var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    g.setAttribute("id", "csvScrubGroup");
+    var line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("stroke", "var(--mx-text-muted)");
+    line.setAttribute("stroke-width", "1.2");
+    line.setAttribute("stroke-dasharray", "3 2");
+    line.style.display = "none";
+    g.appendChild(line);
+    var dots = {};
+    for (var i = 0; i < CSV_SERIES_META.length; i++) {
+      var k = CSV_SERIES_META[i].key;
+      var cir = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      cir.setAttribute("r", "3.6");
+      cir.setAttribute("fill", CSV_SERIES_META[i].color);
+      cir.setAttribute("stroke", "var(--mx-surface)");
+      cir.setAttribute("stroke-width", "1.5");
+      cir.style.display = "none";
+      g.appendChild(cir);
+      dots[k] = cir;
+    }
+    svg.appendChild(g);
+    csvScrubEls = { g: g, line: line, dots: dots };
+  }
+
+  var csvReadoutEls = null;
+  function syncSeriesChipsUi() {
+    var bar = $("csvSeriesBar");
+    if (!bar) return;
+    var btns = bar.querySelectorAll(".series-chip");
+    for (var i = 0; i < btns.length; i++) {
+      var k = btns[i].getAttribute("data-series");
+      btns[i].classList.toggle("active", !!state.csvSeries[k]);
+    }
+  }
+
+  function buildReadoutDom() {
+    var box = $("csvDetailReadout");
+    if (!box) return;
+    box.textContent = "";
+    var top = document.createElement("div");
+    top.className = "readout-top";
+    var timeEl = document.createElement("span");
+    var noteEl = document.createElement("span");
+    noteEl.className = "readout-note";
+    noteEl.hidden = true;
+    top.appendChild(timeEl);
+    top.appendChild(noteEl);
+    var metrics = document.createElement("div");
+    metrics.className = "readout-metrics";
+    var vals = {};
+    var spec = [["power", "功率(包)", "W"], ["ibat", "电流", "mA"], ["vbat", "单芯电压", "V"], ["temp", "温度", "°C"], ["vbus", "VBUS", "V"], ["target", "目标", "mA"]];
+    for (var i = 0; i < spec.length; i++) {
+      var wrap = document.createElement("span");
+      var em = document.createElement("span");
+      em.className = "ro-k";
+      em.textContent = spec[i][1] + " ";
+      var b = document.createElement("b");
+      wrap.appendChild(em);
+      wrap.appendChild(b);
+      metrics.appendChild(wrap);
+      vals[spec[i][0]] = b;
+    }
+    box.appendChild(top);
+    box.appendChild(metrics);
+    csvReadoutEls = { box: box, timeEl: timeEl, noteEl: noteEl, vals: vals };
+  }
+
   function renderCsvDetailChart() {
     var svg = $("csvDetailSvg");
     if (!svg) return;
@@ -1311,6 +1407,7 @@ function closeModal() {
     var kv = detail ? detail.kv : {};
     if (!points.length) {
       csvDetailPlot = null;
+      csvScrubEls = null;
       svg.innerHTML = '<text x="180" y="102" text-anchor="middle" fill="var(--mx-text-muted)" font-size="12">该会话暂无有效采样点</text>';
       updateCsvScrubVisual();
       return;
@@ -1322,44 +1419,37 @@ function closeModal() {
     if (!active.length) active.push(CSV_SERIES_META[0]);
 
     var W = 360, H = 198, padL = 21, padR = 10, padT = 18, padB = 20;
-    var plotW = W - padL - padR;
-    var plotH = H - padT - padB;
+    var plotW = W - padL - padR, plotH = H - padT - padB;
 
-    // 左轴（唯一轴）：功率(包)
     var maxP = 0;
     for (var k = 0; k < points.length; k++) if (points[k].power > maxP) maxP = points[k].power;
     maxP = Math.max(maxP, num(kv.PEAK_W, 0));
     var axP = niceCeil(maxP * 1.06, [15, 30, 45, 60, 80, 100, 120, 150, 200]);
-
-    // 其余系列各自归一化（跟随数据、留余量）
     var domains = { temp: normDomain(points, "temp", 2), soc: { lo: 0, hi: 100 }, vbat: normDomain(points, "vbat", 0.05), current: normDomain(points, "current", 500) };
 
     var t0 = points[0].ts, t1 = points[points.length - 1].ts;
     var useTs = points.length > 1 && t1 > t0 && t0 > 0;
-    var plotPts = [], poly = {};
-    for (var pi = 0; pi < active.length; pi++) poly[active[pi].key] = [];
-
+    var px = [], ysArr = {};
+    for (var aj = 0; aj < active.length; aj++) ysArr[active[aj].key] = [];
     for (var p2 = 0; p2 < points.length; p2++) {
       var pt = points[p2];
       var rx = points.length === 1 ? 0.5 : (useTs ? ((pt.ts - t0) / (t1 - t0)) : (p2 / (points.length - 1)));
       rx = Math.max(0, Math.min(1, rx));
-      var x = padL + rx * plotW, ys = {};
-      for (var aj = 0; aj < active.length; aj++) {
-        var meta = active[aj], val, ry;
-        if (meta.key === "power") { val = pt.power; ry = val / axP; }
-        else { var d = domains[meta.key] || { lo: 0, hi: 1 }; val = getSeriesVal(pt, meta.key); ry = (val - d.lo) / (d.hi - d.lo || 1); }
+      var x = padL + rx * plotW;
+      px.push(x);
+      for (var aj2 = 0; aj2 < active.length; aj2++) {
+        var mm = active[aj2], val, ry;
+        if (mm.key === "power") { val = pt.power; ry = val / axP; }
+        else { var d = domains[mm.key] || { lo: 0, hi: 1 }; val = getSeriesVal(pt, mm.key); ry = (val - d.lo) / (d.hi - d.lo || 1); }
         ry = Math.max(0, Math.min(1, ry));
-        var y = H - padB - ry * plotH;
-        ys[meta.key] = y;
-        poly[meta.key].push(x.toFixed(1) + "," + y.toFixed(1));
+        ysArr[mm.key].push(H - padB - ry * plotH);
       }
-      plotPts.push({ x: x, ys: ys });
     }
-    csvDetailPlot = { W: W, H: H, padL: padL, padR: padR, padT: padT, padB: padB, active: active, pts: plotPts };
+    csvDetailPlot = { W: W, H: H, padL: padL, padR: padR, padT: padT, padB: padB, active: active, px: px, ys: ysArr, rect: null };
 
     var html = [];
-    for (var g = 0; g <= 4; g++) {
-      var gy = padT + (g / 4) * plotH;
+    for (var g2 = 0; g2 <= 4; g2++) {
+      var gy = padT + (g2 / 4) * plotH;
       html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-border)" stroke-width="1"/>');
     }
     if (state.csvSeries.power) {
@@ -1370,38 +1460,41 @@ function closeModal() {
       html.push('<text x="2" y="10" text-anchor="start" fill="var(--mx-text-muted)" font-size="9" font-weight="600">功率 W</text>');
     }
 
+    // 降采样后绘制（保尖峰），但命中/读数仍用全量真实点
     for (var ci = 0; ci < active.length; ci++) {
       var m2 = active[ci];
-      var sw = m2.key === "power" ? 1.6 : 1.1;
-      html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + sw + '" stroke-linejoin="round" stroke-linecap="round" points="' + poly[m2.key].join(" ") + '"/>');
+      var idxs = downsampleIdx(points, m2.key, 600);
+      var buf = [];
+      for (var ii = 0; ii < idxs.length; ii++) buf.push(px[idxs[ii]].toFixed(1) + "," + ysArr[m2.key][idxs[ii]].toFixed(1));
+      html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + (m2.key === "power" ? 1.6 : 1.1) + '" stroke-linejoin="round" stroke-linecap="round" points="' + buf.join(" ") + '"/>');
     }
 
-    // 各系列最高/最低点标注（含数值）
-    function tag(idx, meta2, prefix, isMax) {
-      var p = plotPts[idx]; if (!p || p.ys[meta2.key] === undefined) return;
-      var yy = p.ys[meta2.key];
-      var v = getSeriesVal(points[idx], meta2.key);
-      var txt = (prefix || "") + (meta2.key === "power" ? v.toFixed(1) + "W"
-        : meta2.key === "current" ? Math.round(v) + "mA"
-        : meta2.key === "temp" ? v.toFixed(1) + "℃"
-        : meta2.key === "soc" ? Math.round(v) + "%"
-        : (v).toFixed(3) + "V");
-      html.push('<circle cx="' + p.x.toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + meta2.color + '"/>');
-      var ty = isMax ? yy - 5 : yy + 10;
-      ty = Math.max(9, Math.min(H - padB + 6, ty));
-      var tx = Math.max(padL + 14, Math.min(W - padR - 14, p.x));
-      html.push('<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" fill="' + meta2.color + '" font-size="8" font-weight="700">' + txt + '</text>');
-    }
+    // 各系列最高/最低点标注
     for (var ti = 0; ti < active.length; ti++) {
-      var mm = active[ti];
+      var mm2 = active[ti];
       var hiIdx = -1, loIdx = -1, hiV = -Infinity, loV = Infinity;
       for (var qi = 0; qi < points.length; qi++) {
-        var qv = getSeriesVal(points[qi], mm.key);
+        var qv = getSeriesVal(points[qi], mm2.key);
         if (qv > hiV) { hiV = qv; hiIdx = qi; }
         if (qv < loV) { loV = qv; loIdx = qi; }
       }
-      if (hiIdx >= 0) tag(hiIdx, mm, "", true);
-      if (loIdx >= 0 && loIdx !== hiIdx) tag(loIdx, mm, "", false);
+      var tagAt = function (idx2, isMax) {
+        if (idx2 < 0 || ysArr[mm2.key][idx2] === undefined) return;
+        var yy = ysArr[mm2.key][idx2];
+        var v = getSeriesVal(points[idx2], mm2.key);
+        var txt = mm2.key === "power" ? v.toFixed(1) + "W"
+          : mm2.key === "current" ? Math.round(v) + "mA"
+          : mm2.key === "temp" ? v.toFixed(1) + "℃"
+          : mm2.key === "soc" ? Math.round(v) + "%"
+          : v.toFixed(3) + "V";
+        html.push('<circle cx="' + px[idx2].toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + mm2.color + '"/>');
+        var ty = isMax ? yy - 5 : yy + 10;
+        ty = Math.max(9, Math.min(H - padB + 6, ty));
+        var tx = Math.max(padL + 14, Math.min(W - padR - 14, px[idx2]));
+        html.push('<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" fill="' + mm2.color + '" font-size="8" font-weight="700">' + txt + '</text>');
+      };
+      tagAt(hiIdx, true);
+      if (loIdx !== hiIdx) tagAt(loIdx, false);
     }
 
     var xShort = (t1 - t0) < 120;
@@ -1423,18 +1516,76 @@ function closeModal() {
       $("csvAxisNote").textContent = "各曲线按自身量程缩放：" + parts.join("　·　");
     }
 
-    html.push('<g id="csvScrubGroup"></g>');
     svg.innerHTML = html.join("");
+    buildScrubOverlay(svg);
   }
 
-  function syncSeriesChipsUi() {
-    var bar = $("csvSeriesBar");
-    if (!bar) return;
-    var btns = bar.querySelectorAll(".series-chip");
-    for (var i = 0; i < btns.length; i++) {
-      var k = btns[i].getAttribute("data-series");
-      btns[i].classList.toggle("active", !!state.csvSeries[k]);
+  function updateCsvScrubVisual() {
+    var els = csvScrubEls;
+    if (!els) { renderCsvDetailReadout(); return; }
+    var plot = csvDetailPlot;
+    var idx = state.csvScrubIdx;
+    if (!plot || idx === null || idx < 0 || idx >= plot.px.length) {
+      els.line.style.display = "none";
+      for (var dk in els.dots) if (els.dots.hasOwnProperty(dk)) els.dots[dk].style.display = "none";
+      renderCsvDetailReadout();
+      return;
     }
+    var xv = plot.px[idx];
+    els.line.setAttribute("x1", xv.toFixed(1));
+    els.line.setAttribute("x2", xv.toFixed(1));
+    els.line.setAttribute("y1", plot.padT);
+    els.line.setAttribute("y2", plot.H - plot.padB);
+    els.line.style.display = "";
+    var act = {};
+    for (var i = 0; i < plot.active.length; i++) act[plot.active[i].key] = 1;
+    for (var k2 in els.dots) {
+      if (!els.dots.hasOwnProperty(k2)) continue;
+      if (act[k2] && plot.ys[k2] && plot.ys[k2][idx] !== undefined) {
+        els.dots[k2].setAttribute("cx", xv.toFixed(1));
+        els.dots[k2].setAttribute("cy", plot.ys[k2][idx].toFixed(1));
+        els.dots[k2].style.display = "";
+      } else {
+        els.dots[k2].style.display = "none";
+      }
+    }
+    renderCsvDetailReadout();
+  }
+
+  function friendlyNote(note) {
+    var s = "";
+    var mAdj = /adj=(-?\d+)/.exec(note || "");
+    var mErr = /err=(-?\d+)/.exec(note || "");
+    if (mAdj) s += "每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%";
+    if (mErr) s += (s ? " · " : "") + "电压误差 " + mErr[1] + " mV";
+    return s;
+  }
+
+  function renderCsvDetailReadout() {
+    if (!csvReadoutEls) buildReadoutDom();
+    var R = csvReadoutEls;
+    if (!R) return;
+    var detail = state.csvDetail;
+    var idx = state.csvScrubIdx;
+    if (!detail || !detail.points.length || idx === null || idx < 0 || idx >= detail.points.length) {
+      R.box.classList.remove("active");
+      R.timeEl.textContent = "触摸图表查看详细数据";
+      R.noteEl.hidden = true;
+      for (var z in R.vals) if (R.vals.hasOwnProperty(z)) R.vals[z].textContent = "—";
+      return;
+    }
+    var pt = detail.points[idx];
+    R.box.classList.add("active");
+    R.timeEl.textContent = fmtClock(pt.ts, false) + " · SOC " + pt.soc + "% · " + (PROTO_MAP[pt.chgtype] || (pt.chgtype || "—"));
+    if (pt._nf === undefined) pt._nf = friendlyNote(pt.note);
+    R.noteEl.textContent = pt._nf;
+    R.noteEl.hidden = !pt._nf;
+    R.vals.power.textContent = pt.power.toFixed(1);
+    R.vals.ibat.textContent = pt.ibat;
+    R.vals.vbat.textContent = (pt.vbat / 1000).toFixed(3);
+    R.vals.temp.textContent = pt.temp.toFixed(1);
+    R.vals.vbus.textContent = (pt.vbus / 1000).toFixed(2);
+    R.vals.target.textContent = pt.target;
   }
 
   function openCsvModal() {
@@ -1462,20 +1613,24 @@ function closeModal() {
     var bd = $("csvModalBackdrop");
     if (bd) bd.hidden = true;
     csvScrubbing = false;
+    scrubPending = false;
+    if (csvDetailPlot) csvDetailPlot.rect = null;
     syncScrollLock();
   }
 
   function scrubCsvAtClientX(clientX) {
-    if (!csvDetailPlot || !csvDetailPlot.pts.length) return;
+    if (!csvDetailPlot || !csvDetailPlot.px || !csvDetailPlot.px.length) return;
     var svg = $("csvDetailSvg");
     if (!svg) return;
-    var rect = svg.getBoundingClientRect();
+    var rect = csvDetailPlot.rect;
+    if (!rect || !rect.width) { rect = dSvgRect(svg); csvDetailPlot.rect = rect; }
     if (!rect.width) return;
     var svgX = ((clientX - rect.left) / rect.width) * csvDetailPlot.W;
     var bestIdx = 0;
     var bestDist = Infinity;
-    for (var i = 0; i < csvDetailPlot.pts.length; i++) {
-      var d = Math.abs(csvDetailPlot.pts[i].x - svgX);
+    var pxs = csvDetailPlot.px;
+    for (var i = 0; i < pxs.length; i++) {
+      var d = Math.abs(pxs[i] - svgX);
       if (d < bestDist) {
         bestDist = d;
         bestIdx = i;
@@ -1912,17 +2067,27 @@ function closeModal() {
     }
 
     var dSvg = $("csvDetailSvg");
+    function flushScrub() { scrubPending = false; scrubCsvAtClientX(scrubX); }
     dSvg.addEventListener("pointerdown", function (e) {
       csvScrubbing = true;
+      if (csvDetailPlot) csvDetailPlot.rect = dSvgRect(dSvg);
       try { dSvg.setPointerCapture(e.pointerId); } catch (_err) {}
-      scrubCsvAtClientX(e.clientX);
+      scrubX = e.clientX;
+      scrubPending = false;
+      scrubCsvAtClientX(scrubX);
     });
     dSvg.addEventListener("pointermove", function (e) {
       if (!csvScrubbing) return;
-      scrubCsvAtClientX(e.clientX);
+      scrubX = e.clientX;
+      if (scrubPending) return;
+      scrubPending = true;
+      requestAnimationFrame(flushScrub);
     });
-    dSvg.addEventListener("pointerup", function () { csvScrubbing = false; });
-    dSvg.addEventListener("pointercancel", function () { csvScrubbing = false; });
+    dSvg.addEventListener("pointerup", function () {
+      csvScrubbing = false;
+      if (scrubPending) flushScrub();
+    });
+    dSvg.addEventListener("pointercancel", function () { csvScrubbing = false; scrubPending = false; });
     $("csvDetailReadout").addEventListener("click", function () {
       if (state.csvScrubIdx !== null) {
         state.csvScrubIdx = null;

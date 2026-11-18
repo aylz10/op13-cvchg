@@ -1066,7 +1066,9 @@ body.modal-open::-webkit-scrollbar {
 .series-chip.active .lg-dot {
   opacity: 1;
 }
+/* 把重绘范围锁在图表卡内，避免拖动时影响整页布局 */
 .csv-detail-chart-wrap {
+  contain: layout style paint;
   background: var(--mx-surface-2);
   border-radius: var(--radius-inner, 13px);
   padding: 8px 4px 6px;
@@ -1211,3 +1213,5 @@ body.modal-open::-webkit-scrollbar {
 }
 
 .csv-modal-sheet::-webkit-scrollbar { width: 0; height: 0; display: none; }
+
+#csvScrubGroup { pointer-events: none; }
