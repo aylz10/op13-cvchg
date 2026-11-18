@@ -1217,6 +1217,6 @@ body.modal-open::-webkit-scrollbar {
 
 #csvScrubGroup { pointer-events: none; }
 
-/* 全局隐藏滚动条（主界面也有） */
-html, body { scrollbar-width: none; -ms-overflow-style: none; }
-html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0; height: 0; display: none; }
+/* 全局隐藏滚动条：文档 + 任何内部滚动容器（日志框/弹窗/列表都可能单独出现滚动条） */
+* { scrollbar-width: none !important; -ms-overflow-style: none !important; }
+*::-webkit-scrollbar { width: 0 !important; height: 0 !important; display: none !important; }
