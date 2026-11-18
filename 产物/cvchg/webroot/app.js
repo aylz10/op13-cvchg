@@ -1405,6 +1405,21 @@ function closeModal() {
     csvReadoutEls = { box: box, timeEl: timeEl, noteEl: noteEl, vals: vals };
   }
 
+  // 温度轴：按 20℃ 档位吸附（BatteryRecorder 的 computeTempAxisRange 思路），
+  // 避免"37.9→41.7℃"这种 4℃ 变化被拉满整个高度
+  function tempBucketDomain(points) {
+    var lo = Infinity, hi = -Infinity;
+    for (var i = 0; i < points.length; i++) {
+      var v = points[i].temp;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    if (!isFinite(lo) || !isFinite(hi)) return { lo: 20, hi: 60 };
+    var a2 = Math.floor(lo / 20) * 20, b2 = Math.ceil(hi / 20) * 20;
+    if (b2 - a2 < 20) b2 = a2 + 20;
+    return { lo: a2, hi: b2 };
+  }
+
   function renderCsvDetailChart() {
     var svg = $("csvDetailSvg");
     if (!svg) return;
@@ -1431,7 +1446,9 @@ function closeModal() {
     for (var k = 0; k < points.length; k++) if (points[k].power > maxP) maxP = points[k].power;
     maxP = Math.max(maxP, num(kv.PEAK_W, 0));
     var axP = niceCeil(maxP * 1.06, [15, 30, 45, 60, 80, 100, 120, 150, 200]);
-    var domains = { temp: normDomain(points, "temp", 2), soc: { lo: 0, hi: 100 }, vbat: normDomain(points, "vbat", 0.05), current: normDomain(points, "current", 500) };
+    // 与 BatteryRecorder 一致：SOC 固定 0~100、单芯电压固定 2.8~5.0V、
+    // 温度按 20℃ 档位、电流按自身 min~max（BR 不显示电流，这条是我们自己的取舍）
+    var domains = { temp: tempBucketDomain(points), soc: { lo: 0, hi: 100 }, vbat: { lo: 2.8, hi: 5.0 }, current: normDomain(points, "current", 500) };
 
     var t0 = points[0].ts, t1 = points[points.length - 1].ts;
     var useTs = points.length > 1 && t1 > t0 && t0 > 0;
@@ -1532,10 +1549,10 @@ function closeModal() {
       var parts = [];
       if (state.csvSeries.power) parts.push("左轴 功率(包) 0–" + axP + "W");
       if (state.csvSeries.current) parts.push("电流 " + Math.round(domains.current.lo) + "–" + Math.round(domains.current.hi) + "mA");
-      if (state.csvSeries.temp) parts.push("温度 " + domains.temp.lo.toFixed(1) + "–" + domains.temp.hi.toFixed(1) + "℃");
+      if (state.csvSeries.temp) parts.push("温度 " + domains.temp.lo + "–" + domains.temp.hi + "℃ 档");
       if (state.csvSeries.soc) parts.push("SOC 0–100%");
-      if (state.csvSeries.vbat) parts.push("电压 " + domains.vbat.lo.toFixed(2) + "–" + domains.vbat.hi.toFixed(2) + "V(单芯)");
-      $("csvAxisNote").textContent = "归一化显示（各曲线按自身最小–最大拉满）：" + parts.join("　·　");
+      if (state.csvSeries.vbat) parts.push("电压 2.8–5.0V(单芯)");
+      $("csvAxisNote").textContent = "显示口径：" + parts.join("　·　");
     }
 
     svg.innerHTML = html.join("");
