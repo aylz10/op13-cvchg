@@ -188,6 +188,16 @@ ladder_health() {
     _ps=$(cat /sys/module/lcffix/parameters/puc_stat 2>/dev/null)
     [ -n "$_ps" ] || return 0
     _poison=$(echo "$_ps" | awk '{print $4}')
+    _kp=$(echo "$_ps" | awk '{print $3}')
+    # kprobe_ok=0 表示钩子根本没挂上（锚点解析失败 / register_kprobe 失败），
+    # 此时 poison 仍是 0，只看 poison 会漏判成"健康"。
+    if [ "$_kp" = "0" ]; then
+        log "LADDER_HOOK_DEAD kprobe_ok=0 puc_stat=[$_ps] -> off（锚点解析/注册失败，见 dmesg lcffix）"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_NOHOOK"
+        lcf_set ladder_hook 0 || true
+        ladder_hook_on=0
+        return 0
+    fi
     if [ "$_poison" = "1" ]; then
         log "LADDER_HOOK_DEAD poisoned=1 puc_stat=[$_ps] -> off; 需 echo 1 > /sys/module/lcffix/parameters/ladder_reset 后拔插"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_DEAD"
