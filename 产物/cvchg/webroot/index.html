@@ -5,7 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <link rel="stylesheet" href="style.css?v=14">
+  <!-- 首帧定主题：早于任何样式表，避免深色模式白闪 -->
+  <script>
+    (function () {
+      var t = "";
+      try { t = localStorage.getItem("cvchg_theme") || ""; } catch (e) {}
+      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+      document.documentElement.classList.add("mx-boot");
+      // 硬兜底：即使 app.js 没跑起来也不能永久白屏
+      setTimeout(function () { document.documentElement.classList.remove("mx-boot"); }, 1500);
+    })();
+  </script>
+  <style>
+    html { height: 100%; background: #f7f7f7; }
+    html[data-theme="dark"] { background: #000; }
+    @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) { background: #000; } }
+    body { margin: 0; height: 100%; overflow: hidden; }
+    /* 首帧门控：只 gate 视觉，不 gate 布局 */
+    html.mx-boot .app, html.mx-boot .floating-nav { opacity: 0; }
+    .app, .floating-nav { transition: opacity .18s cubic-bezier(.215,.61,.355,1); }
+  </style>
+  <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
+  <link rel="stylesheet" href="style.css?v=15">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>

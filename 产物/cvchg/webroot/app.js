@@ -1853,12 +1853,26 @@ function closeModal() {
       mkLine(pwrs, 0, maxP, "var(--mx-primary)");
   }
 
+  var tabScroll = { overview: 0, tuning: 0, diag: 0 };
   function switchTab(tab) {
     if (state.tab === tab) return;
+    var appEl = $("app");
+    if (appEl) tabScroll[state.tab] = appEl.scrollTop;
     state.tab = tab;
     var panels = document.querySelectorAll(".tab-panel");
     for (var i = 0; i < panels.length; i++) {
-      panels[i].classList.toggle("active", panels[i].id === "tab-" + tab);
+      var on = panels[i].id === "tab-" + tab;
+      if (on) {
+        panels[i].classList.remove("active");
+        void panels[i].offsetWidth;          // 强制 reflow，让进场动画可重播
+        panels[i].classList.add("active");
+      } else {
+        panels[i].classList.remove("active");
+      }
+    }
+    if (appEl) {
+      var maxS = Math.max(0, appEl.scrollHeight - appEl.clientHeight);
+      appEl.scrollTop = Math.min(tabScroll[tab] || 0, maxS);   // 绘制前设回，避免"瞬移"
     }
     var navs = document.querySelectorAll(".nav-item");
     for (var j = 0; j < navs.length; j++) {
@@ -2322,9 +2336,72 @@ function closeModal() {
     document.removeEventListener("pointerdown", once);
     tryFullscreen();
   }, { passive: true });
+  // 弹性回弹（自绘，参数取自 hybrid_mount：上限 96px / 阻力 0.5）
+  function bindElasticBounce() {
+    var app = $("app");
+    if (!app) return;
+    var MAX = 96, RES = 0.5;
+    var startY = 0, dragging = false, off = 0, raf = 0, pending = 0;
+    function apply() { raf = 0; app.style.transform = pending ? "translate3d(0," + pending.toFixed(1) + "px,0)" : ""; }
+    function sched(v) { pending = v; if (!raf) raf = requestAnimationFrame(apply); }
+    function atTop() { return app.scrollTop <= 0; }
+    function atBottom() { return app.scrollTop + app.clientHeight >= app.scrollHeight - 1; }
+    app.addEventListener("touchstart", function (e) {
+      if (e.touches.length !== 1 || (!atTop() && !atBottom())) { dragging = false; return; }
+      startY = e.touches[0].clientY; dragging = true; off = 0;
+      app.style.transition = "none"; app.style.willChange = "transform";
+    }, { passive: true });
+    app.addEventListener("touchmove", function (e) {
+      if (!dragging || e.touches.length !== 1) return;
+      var dy = e.touches[0].clientY - startY;
+      if (dy > 0 && atTop()) off = Math.min(dy * RES, MAX);
+      else if (dy < 0 && atBottom()) off = Math.max(dy * RES, -MAX);
+      else off = 0;
+      sched(off);
+    }, { passive: true });
+    function end() {
+      if (!dragging) return;
+      dragging = false;
+      app.style.transition = "transform .394s var(--mx-spring-bounce)";
+      off = 0; sched(0);
+      setTimeout(function () { app.style.transition = ""; app.style.willChange = ""; }, 420);
+    }
+    app.addEventListener("touchend", end, { passive: true });
+    app.addEventListener("touchcancel", end, { passive: true });
+  }
+
+  // 首屏门控：等 inset 注入 + 首次数据 + 字体，再淡入，避免"加载后整页下移"
+  function whenInsets(maxWaitMs) {
+    return new Promise(function (resolve) {
+      var t0 = Date.now();
+      (function tick() {
+        var cs = getComputedStyle(document.documentElement);
+        var top = cs.getPropertyValue("--window-inset-top").trim();
+        var bot = cs.getPropertyValue("--window-inset-bottom").trim();
+        if (top || bot || Date.now() - t0 > maxWaitMs) return resolve();
+        requestAnimationFrame(tick);
+      })();
+    });
+  }
+  var bootDone = false;
+  function markReady() {
+    if (bootDone) return;
+    bootDone = true;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () { document.documentElement.classList.remove("mx-boot"); });
+    });
+  }
+
   initTheme();
   bindEvents();
-  loadStatus(true);
+  bindElasticBounce();
+  Promise.all([
+    whenInsets(120),
+    loadStatus(true).catch(function () {}),
+    (document.fonts && document.fonts.ready) || Promise.resolve()
+  ]).then(markReady);
+  setTimeout(markReady, 900);
+  document.addEventListener("pointerdown", markReady, { passive: true });
   setInterval(function () {
     if (!document.hidden && state.tab === "overview") loadStatus(false);
   }, POLL_MS);
