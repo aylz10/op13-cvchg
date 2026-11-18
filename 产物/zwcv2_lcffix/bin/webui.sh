@@ -72,12 +72,12 @@ ht_hold_status() {
 cmd_status() {
     local mod_ver="" mod_vcode="" mod_dis=0 k v
     local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
-    local lcf_ld=0 lcf_en lcf_dbg lcf_stat lcf_seen=0 lcf_forced=0 lcf_nmissed=0
+    local hook_ld=0 puc_stat full_stat hook_full=N hook_ladder=N puc_patched=0 puc_skipped=0
     local vbat_mv=0 ibat_ma=0 ui_soc=0 batt_soc=0 batt_temp=0 shell_temp=0 blog_ok=0
     local online=0 chgtype=0 vbus_mv=0 ibus_ma=0 fv_mv=0 fcc_ma=0 icl_ma=0 mmi_chg=1 batt_rm=0 batt_fcc=0 batt_soh=0
     local adp_pw cpa_pw dyn_cap=0 max_cap dyn_ceil curve_ceil mmi_node pack_mw ibat_abs
     local ufcs_dis_act ufcs_dis_val vooc_dis_act vooc_dis_val pps_dis_act pps_dis_val chg_dis_act chg_dis_val
-    local latest_csv csv_info last_target=0 last_note="" timer_count=0 ctl_phase="idle" lcf_warn=0 term_active=0 ht_active=0 ht_hold=0
+    local latest_csv csv_info last_target=0 last_note="" timer_count=0 ctl_phase="idle" hook_warn=0 term_active=0 ht_active=0 ht_hold=0
 
     if [ -f "$PROP" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
@@ -91,15 +91,15 @@ cmd_status() {
 
     find_module_pids "$MODDIR"
 
-    lcffix_loaded && lcf_ld=1
-    read_val "$LCF_PARAM_DIR/lcf_enable"; lcf_en=${_rv:-N}
-    read_val "$LCF_PARAM_DIR/lcf_debug"; lcf_dbg=${_rv:-N}
-    read_val "$LCF_PARAM_DIR/lcf_stat"; lcf_stat=$_rv
-    if [ -n "$lcf_stat" ]; then
-        set -- $lcf_stat
-        is_num "$1" && lcf_seen=$1
-        is_num "$2" && lcf_forced=$2
-        is_num "$3" && lcf_nmissed=$3
+    lcffix_loaded && hook_ld=1
+    read_val "$LCF_PARAM_DIR/full_hook"; hook_full=${_rv:-N}
+    read_val "$LCF_PARAM_DIR/ladder_hook"; hook_ladder=${_rv:-N}
+    read_val "$LCF_PARAM_DIR/puc_stat"; puc_stat=$_rv
+    read_val "$LCF_PARAM_DIR/full_stat"; full_stat=$_rv
+    if [ -n "$puc_stat" ]; then
+        set -- $puc_stat
+        is_num "$2" && puc_patched=$2
+        is_num "$7" && puc_skipped=$7
     fi
 
     if read_battery_log; then
@@ -196,7 +196,7 @@ EOF
     fi
 
     if [ "$UFCS_ENABLE" = "1" ] && ! lcffix_armed && [ "$ctl_phase" != "high_temp" ] && [ "$ht_hold" != "1" ]; then
-        lcf_warn=1
+        hook_warn=1
     fi
 
     echo 'RESULT=ok'
@@ -210,13 +210,16 @@ EOF
     echo "CW_PID=$CW_PID"
     echo "CTL_PHASE=$ctl_phase"
     echo "HT_HOLD=$ht_hold"
-    echo "LCF_LOADED=$lcf_ld"
-    echo "LCF_ENABLE=$lcf_en"
-    echo "LCF_DEBUG=$lcf_dbg"
-    echo "LCF_SEEN=$lcf_seen"
-    echo "LCF_FORCED=$lcf_forced"
-    echo "LCF_NMISSED=$lcf_nmissed"
-    echo "LCF_WARN=$lcf_warn"
+    echo "HOOK_LOADED=$hook_ld"
+    echo "FULL_HOOK=$hook_full"
+    echo "LADDER_HOOK=$hook_ladder"
+    echo "PUC_STAT=${puc_stat:-}"
+    echo "FULL_STAT=${full_stat:-}"
+    echo "PUC_PATCHED=$puc_patched"
+    echo "PUC_SKIPPED=$puc_skipped"
+    echo "HOOK_WARN=$hook_warn"
+    echo "RAMP_COARSE_MA=$RAMP_COARSE_MA"
+    echo "RAMP_COARSE_BELOW_PCT=$RAMP_COARSE_BELOW_PCT"
     echo "VBAT_MV=$vbat_mv"
     echo "IBAT_MA=$ibat_ma"
     echo "IBAT_ABS=$ibat_abs"
@@ -294,6 +297,11 @@ EOF
     echo "CFG_TERM_CURR=$TERM_CURR"
     echo "CFG_TERM_SOC=$TERM_SOC"
     echo "CFG_TERM_COUNT=$TERM_COUNT"
+    echo "CFG_FULL_HOOK_MAX_TEMP=$FULL_HOOK_MAX_TEMP"
+    echo "CFG_FULL_HOOK_MV=$FULL_HOOK_MV"
+    echo "CFG_LADDER_MV_MARGIN=$LADDER_MV_MARGIN"
+    echo "CFG_RAMP_COARSE_MA=$RAMP_COARSE_MA"
+    echo "CFG_RAMP_COARSE_BELOW_PCT=$RAMP_COARSE_BELOW_PCT"
     echo "CFG_GAUGE_RATE=$GAUGE_RATE"
     echo "CFG_VOTABLE_DIV=$VOTABLE_DIV"
 }
@@ -484,29 +492,27 @@ cmd_restart_service() {
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
-cmd_set_lcf() {
-    local param=$1 val=$2
+cmd_set_hook() {
+    local param=$1 val=$2 node
     case "$param" in
-        enable|debug) : ;;
+        full|ladder)
+            case "$val" in 0|1) : ;; *) printf 'RESULT=fail\nCODE=invalid_value\n'; return 1 ;; esac
+            ;;
+        reset)
+            [ "$val" = "1" ] || { printf 'RESULT=fail\nCODE=invalid_value\n'; return 1; }
+            ;;
         *) printf 'RESULT=fail\nCODE=invalid_arg\n'; return 1 ;;
-    esac
-    case "$val" in
-        0|1) : ;;
-        *) printf 'RESULT=fail\nCODE=invalid_value\n'; return 1 ;;
     esac
     if ! lcffix_loaded; then
         printf 'RESULT=fail\nCODE=lcffix_not_loaded\n'
         return 1
     fi
-    if [ "$param" = "enable" ] && [ "$val" = "1" ]; then
-        conf_parse_file "$CONF"
-        if ht_hold_is_active && read_batt_temp && [ "$_batt_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
-            printf 'RESULT=fail\nCODE=high_temp_hold\nDETAIL=%s\n' "$_batt_temp"
-            return 1
-        fi
-        ht_hold_clear
-    fi
-    echo "$val" > "$LCF_PARAM_DIR/lcf_$param" 2>/dev/null || {
+    case "$param" in
+        full)   node=full_hook ;;
+        ladder) node=ladder_hook ;;
+        reset)  node=ladder_reset ;;
+    esac
+    echo "$val" > "$LCF_PARAM_DIR/$node" 2>/dev/null || {
         printf 'RESULT=fail\nCODE=write_failed\n'
         return 1
     }
@@ -668,7 +674,7 @@ case "$sub" in
     stop_and_clear)  cmd_stop_and_clear ;;
     clear_forces)    cmd_clear_forces ;;
     restart_service) cmd_restart_service ;;
-    set_lcf)         cmd_set_lcf "$1" "$2" ;;
+    set_hook)        cmd_set_hook "$1" "$2" ;;
     logs)            cmd_logs "$1" ;;
     csv_read)        cmd_csv_read "$1" ;;
     export)          cmd_export "$1" "$2" ;;

@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * lcffix.c — 运行期 LCF (STRATEGY_LOW_CURR_FULL) 屏蔽 kretprobe 模块
+ * cvchg 内核辅助模块 —— 一加13 三协议恒压充电
  *
- * 唯一注入点（受 lcf_enable 总开关门控，默认 lcf_enable=0 fail-safe）：
- *   __lcf_strategy_get_data / lcf_strategy_get_data：
- *     返回前将出参 *ret_val 归零，避免 STRATEGY_LOW_CURR_FULL 触发
- *     CHG_FULL_VOTER 投出 ufcs_disable=1。
+ * 两个注入点（都在厂商驱动 oplus_chg_v2.ko 内）：
  *
- * 卸载零残留：exit 中反注册 kretprobe，无内存或状态残留。
+ *  A) 阶梯末档改写 kprobe（puc_strategy_get_data 的 v2 实现）
+ *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 从 4500mV 抬到 ladder_vbat(4570)，
+ *     避免策略在 4500 就 curve exit 掉回 5V。
+ *     ∵ 该函数有两份同名 LOCAL 实现、且 delta/结构偏移每个小版本都不同，
+ *     故用「锚点自定位 + 指纹校验」在加载时动态解析，而非硬编码。
+ *
+ *  B) 满充票拦截 kprobe（vote）
+ *     把 CHG_FULL_VOTER / CHG_FULL_COOL_VOTER 的 en 置 0，
+ *     阻止内核"低电流误判满充"导致 PPS/UFCS 在 4560mV 前退出。
+ *     实测原厂100W UFCS 全程拦下 92 票、尾段 vbus 稳定 9.1V。
+ *
+ * 历史：v1.6.x 之前的 LCF kretprobe（__lcf_strategy_get_data）已于 v1.7.0 移除 ——
+ * 实测 full_hook 完全覆盖其作用（LCF 关闭 + full_hook 开启，3%→100% 零掉压）。
  */
 #include <linux/atomic.h>
 #include <linux/kernel.h>
@@ -18,72 +27,10 @@
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
 
-#define LCF_MAXACTIVE 32
 
-/* fail-safe：默认不生效，必须用户态显式写 1 */
-static bool lcf_enable;
-module_param(lcf_enable, bool, 0644);
-MODULE_PARM_DESC(lcf_enable, "1 = enable LCF kretprobe hook (default 0, fail-safe)");
 
-static bool lcf_debug;
-module_param(lcf_debug, bool, 0644);
-MODULE_PARM_DESC(lcf_debug, "1 = verbose kmsg");
-
-static atomic_t lcf_seen   = ATOMIC_INIT(0); /* 目标函数被调用次数 */
-static atomic_t lcf_forced = ATOMIC_INIT(0); /* *ret_val 被改回 0 的次数 */
-/* 漏挡计数使用 kretprobe 内建 lcf_krp.nmissed（只读），不再单独维护 */
-
-/*
- * 按顺序尝试的符号名，两者都满足「x1 = 出参指针」：
- *   __lcf_strategy_get_data(s, ret, off) —— 核心判据，主目标
- *   lcf_strategy_get_data(s, ret)        —— ops vtable 入口，32B 包装
- * （lcf_strategy_get_custom_data 的出参在 x2，不列入。）
- */
-static const char * const lcf_syms[] = {
-	"__lcf_strategy_get_data",
-	"lcf_strategy_get_data",
-};
-
-struct lcf_inst {
-	int *ret_val;
-};
-
-static int lcf_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct lcf_inst *d = (struct lcf_inst *)ri->data;
-
-	d->ret_val = (int *)regs->regs[1];	/* x1 = 出参指针 */
-	atomic_inc(&lcf_seen);
-	return 0;
-}
-
-static int lcf_return(struct kretprobe_instance *ri, struct pt_regs *regs)
-{
-	struct lcf_inst *d = (struct lcf_inst *)ri->data;
-
-	if (!READ_ONCE(lcf_enable) || !d->ret_val)
-		return 0;
-
-	if (READ_ONCE(*d->ret_val)) {
-		WRITE_ONCE(*d->ret_val, 0);
-		atomic_inc(&lcf_forced);
-		if (READ_ONCE(lcf_debug))
-			pr_info("lcffix: *ret_val forced 0 (seen=%d forced=%d)\n",
-				atomic_read(&lcf_seen), atomic_read(&lcf_forced));
-	}
-	return 0;
-}
-
-static struct kretprobe lcf_krp = {
-	.kp.symbol_name = NULL,
-	.entry_handler  = lcf_entry,
-	.handler        = lcf_return,
-	.data_size      = sizeof(struct lcf_inst),
-	.maxactive      = LCF_MAXACTIVE,
-};
-
-/* 只读统计参数（手写 itoa，避免引入 scnprintf 的新 CRC） */
-static int lcf_itoa(char *buf, int v)
+/* 手写 itoa：只读参数的格式化，避免引入 scnprintf 的新 CRC */
+static int int_str(char *buf, int v)
 {
 	char rev[12];
 	unsigned int u;
@@ -111,24 +58,6 @@ static int lcf_itoa(char *buf, int v)
 	return n;
 }
 
-static int lcf_stat_get(char *buf, const struct kernel_param *kp)
-{
-	int n = 0;
-
-	n += lcf_itoa(buf + n, atomic_read(&lcf_seen));
-	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, atomic_read(&lcf_forced));
-	buf[n++] = ' ';
-	/* kretprobe 自己的漏挡计数（实例分配失败/并发超 maxactive 时递增） */
-	n += lcf_itoa(buf + n, lcf_krp.nmissed);
-	buf[n++] = '\n';
-	return n;
-}
-
-static const struct kernel_param_ops lcf_stat_ops = { .get = lcf_stat_get };
-static int lcf_stat_val;
-module_param_cb(lcf_stat, &lcf_stat_ops, &lcf_stat_val, 0444);
-MODULE_PARM_DESC(lcf_stat, "read: seen forced nmissed");
 
 
 static void puc_restore_all(void);
@@ -226,11 +155,11 @@ static int full_stat_get(char *buf, const struct kernel_param *kp)
 {
 	int n = 0;
 
-	n += lcf_itoa(buf + n, atomic_read(&full_seen));
+	n += int_str(buf + n, atomic_read(&full_seen));
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, atomic_read(&full_blocked));
+	n += int_str(buf + n, atomic_read(&full_blocked));
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, vote_kp_ok ? 1 : 0);
+	n += int_str(buf + n, vote_kp_ok ? 1 : 0);
 	buf[n++] = '\n';
 	return n;
 }
@@ -597,7 +526,7 @@ static int puc_hook_set(const char *val, const struct kernel_param *kp)
 
 static int puc_hook_get(char *buf, const struct kernel_param *kp)
 {
-	int n = lcf_itoa(buf, READ_ONCE(ladder_hook));
+	int n = int_str(buf, READ_ONCE(ladder_hook));
 
 	buf[n++] = '\n';
 	return n;
@@ -707,21 +636,21 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 {
 	int n = 0;
 
-	n += lcf_itoa(buf + n, atomic_read(&puc_calls));
+	n += int_str(buf + n, atomic_read(&puc_calls));
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, atomic_read(&puc_patch));
+	n += int_str(buf + n, atomic_read(&puc_patch));
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, puc_kp_ok ? 1 : 0);
+	n += int_str(buf + n, puc_kp_ok ? 1 : 0);
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, atomic_read(&puc_poisoned));
+	n += int_str(buf + n, atomic_read(&puc_poisoned));
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, g_ladder_src);
+	n += int_str(buf + n, g_ladder_src);
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, g_desc_off);
+	n += int_str(buf + n, g_desc_off);
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, atomic_read(&puc_skipped));
+	n += int_str(buf + n, atomic_read(&puc_skipped));
 	buf[n++] = ' ';
-	n += lcf_itoa(buf + n, atomic_read(&puc_skip_reason));
+	n += int_str(buf + n, atomic_read(&puc_skip_reason));
 	buf[n++] = '\n';
 	return n;
 }
@@ -733,26 +662,9 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
 
 static int __init lcffix_init(void)
 {
-	const char *chosen = NULL;
-	int i, ret = -ENOENT;
+	int ret;
 
-	for (i = 0; i < ARRAY_SIZE(lcf_syms); i++) {
-		lcf_krp.kp.symbol_name = lcf_syms[i];
-		lcf_krp.kp.addr = NULL;
-		ret = register_kretprobe(&lcf_krp);
-		if (!ret) {
-			chosen = lcf_syms[i];
-			break;
-		}
-		pr_warn("lcffix: register_kretprobe(%s) -> %d\n", lcf_syms[i], ret);
-	}
-
-	if (!chosen) {
-		pr_err("lcffix: 无可用符号，拒绝加载（fail-safe）\n");
-		return -ENOENT;
-	}
-
-	/* 阶梯表改写钩子：先确定注入点（锚点自定位 / 手工 delta），失败就整段不注册 */
+	/* 钩子 A：阶梯末档改写。先确定注入点（锚点自定位 / 手工 delta） */
 	if (ladder_dup_delta) {
 		puc_kp.symbol_name = "puc_strategy_get_data";
 		puc_kp.offset = (unsigned int)ladder_dup_delta;
@@ -767,7 +679,6 @@ static int __init lcffix_init(void)
 		goto puc_skip;
 	}
 
-	/* 阶梯表改写钩子：失败不阻断其它钩子，只降级 */
 	ret = register_kprobe(&puc_kp);
 	if (!ret) {
 		puc_kp_ok = true;
@@ -780,19 +691,23 @@ static int __init lcffix_init(void)
 	}
 puc_skip:;
 
-	/* 满充投票屏蔽钩子：失败不阻断 LCF，只降级 */
+	/* 钩子 B：满充票拦截 */
 	ret = register_kprobe(&vote_kp);
 	if (!ret) {
 		vote_kp_ok = true;
-		pr_info("lcffix: vote kprobe @ %px (full_hook=%d)\n",
-			vote_kp.addr, full_hook);
+		pr_info("lcffix: vote kprobe @ %px (full_hook=%d)\n", vote_kp.addr, full_hook);
 	} else {
 		pr_warn("lcffix: register_kprobe(vote) -> %d (full_hook 不可用)\n", ret);
 	}
 
-	pr_info("lcffix: ready @ %s (addr=%px, enable=%d, maxactive=%d)\n",
-		chosen, lcf_krp.kp.addr, lcf_enable, LCF_MAXACTIVE);
-	pr_info("lcffix: 写入 /sys/module/lcffix/parameters/lcf_enable=1 才生效\n");
+	/* 两个钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
+	if (!puc_kp_ok && !vote_kp_ok) {
+		pr_err("lcffix: 两个钩子都未注册成功，拒绝加载\n");
+		return -ENOENT;
+	}
+
+	pr_info("lcffix: ready (puc=%d vote=%d) —— 写 ladder_hook/full_hook=1 才生效\n",
+		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0);
 	return 0;
 }
 
@@ -810,13 +725,12 @@ static void __exit lcffix_exit(void)
 		unregister_kprobe(&vote_kp);
 		vote_kp_ok = false;
 	}
-	unregister_kretprobe(&lcf_krp);
-	pr_info("lcffix: unloaded (seen=%d forced=%d nmissed=%d full_seen=%d full_blocked=%d)\n",
-		atomic_read(&lcf_seen), atomic_read(&lcf_forced), lcf_krp.nmissed,
-		atomic_read(&full_seen), atomic_read(&full_blocked));
+	pr_info("lcffix: unloaded (full_seen=%d full_blocked=%d puc_calls=%d puc_patched=%d)\n",
+		atomic_read(&full_seen), atomic_read(&full_blocked),
+		atomic_read(&puc_calls), atomic_read(&puc_patch));
 }
 
 module_init(lcffix_init);
 module_exit(lcffix_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("OnePlus 13: neutralize STRATEGY_LOW_CURR_FULL via kretprobe");
+MODULE_DESCRIPTION("OnePlus 13 CV charge helper: ladder endpoint rewrite + full-vote block");

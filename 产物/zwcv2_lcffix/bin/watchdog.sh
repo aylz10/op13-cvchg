@@ -63,7 +63,7 @@ else
 fi
 
 clear_all_forces
-# watchdog: clear lcffix hooks (zwcv2 被 SIGKILL 时钩子会残留)
+# watchdog: clear lcffix hooks（主控被 SIGKILL 时钩子会残留）
 P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 rm -rf "$MODDIR/logs/.zwcv2.lock" 2>/dev/null

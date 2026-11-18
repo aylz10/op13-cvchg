@@ -9,7 +9,6 @@ MODDIR=$(cd "$_udir" 2>/dev/null && pwd)
 if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"
     kill_module_procs all "$MODDIR"
-    lcf_set lcf_enable 0 || true
     P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
     P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
     rmmod lcffix 2>/dev/null
@@ -27,7 +26,6 @@ else
         sleep 1
         kill -9 $pids 2>/dev/null
     fi
-    echo 0 > /sys/module/lcffix/parameters/lcf_enable 2>/dev/null
     rmmod lcffix 2>/dev/null
     VOT_NODES="UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
     STOCK_HANDOVER_NODES="VOOC_CURR WIRED_FCC WIRED_ICL"

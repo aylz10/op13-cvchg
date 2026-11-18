@@ -10,7 +10,7 @@
 #   及协议封顶约束：PPS<=PPS_CAP_MAX(5000)、UFCS 原厂 100W DTBO 下封顶 9100（150W DTBO 下 <=UFCS_CAP_MAX=13700）。
 #   UFCS 目标 4560mV；PPS 目标 PPS_SETPOINT=4480mV（<4500mV DT 回落点，已移除 PPS 5V）。
 #   温控模型：<=50°C 走可定制折线降流；>=50°C(ENGAGE_MAX_TEMP=500) 释放全部节点、置位 $HT_HOLD_FILE 并
-#   置 lcf_enable=0 完整交还原厂（高温退出/重启均保持挂起），降至 <=ENGAGE_RESUME_TEMP(480) 后恢复接管。
+#   高温退出/重启时释放全部 force 交还原厂（保持挂起），降至 <=ENGAGE_RESUME_TEMP(480) 后恢复接管。
 #   FAILSAFE(4575mV)：电芯安全红线对全协议保持 4575mV，锁存优先级高于高温退出。
 # =============================================================================
 DRY_RUN=$DRY_RUN
@@ -50,10 +50,7 @@ LOG_DIR=$LOG_DIR
 mkdir -p "$LOG_DIR" 2>/dev/null
 LOGCSV=$LOG_DIR/zwcv2-run-$(date +%s).csv
 INTEGRAL_CLAMP=200
-# 粗调段（v1.6.3）：离上限还远时按绝对值爬升，避免"早接管 + 1%/拍"造成 2 分钟软启动
-# （实测原厂 UFCS 接管时 3.4A，1%/拍 ≈ 50mA/s，需 117s 才到 9.1A；原厂自己是 ~630mA/s）
-RAMP_COARSE_MA=500          # 每拍绝对增量 mA（0 = 关闭，退回纯 1%/拍）
-RAMP_COARSE_BELOW_PCT=85    # 目标低于 cap 的该百分比时才用粗调段
+# 粗调段参数 RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 由 zwcv1.conf 提供（见 common.sh）
 MAX_STEP_EMERG_PCT=8
 pid_integral=0
 pid_last_error=0
@@ -534,13 +531,11 @@ if [ "$_ht_active" = "0" ]; then
     if is_num "$_init_temp" && [ "$_init_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
         ht_hold_set
     fi
-    lcf_set lcf_enable 0 || true
     release_all
     mmi_restore
     log "STARTUP_HIGH_TEMP_HOLD temp=${_init_temp:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP -> stock (protocol switches deferred)"
 elif ht_hold_exists; then
     ht_hold_clear
-    lcf_set lcf_enable 1 || true
     release_all
     mmi_restore
     apply_protocol_switches
@@ -708,19 +703,12 @@ while true; do
             }
             release_all
             ht_hold_set
-            lcf_set lcf_enable 0 || true
             high_temp_logged=1
         elif ! ht_hold_exists; then
             log "HIGH_TEMP_HOLD temp=$g_temp >= $ENGAGE_MAX_TEMP -> wait <= $ENGAGE_RESUME_TEMP (re-hold)"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_HOLD"
             release_all
             ht_hold_set
-            lcf_set lcf_enable 0 || true
-        else
-            read_val "$LCF_PARAM_DIR/lcf_enable"
-            if [ "$_rv" = "1" ] || [ "$_rv" = "Y" ]; then
-                lcf_set lcf_enable 0 || true
-            fi
         fi
         high_temp_hold=1
         sleep 5
@@ -730,14 +718,12 @@ while true; do
             ht_hold_clear
             high_temp_hold=0
             high_temp_logged=0
-            lcf_set lcf_enable 1 || true
             check_protocol_safety
             apply_protocol_switches
             log "HIGH_TEMP_RESUME temp=$g_temp <= $ENGAGE_RESUME_TEMP ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE"
         else
             if [ "$engaged" = "1" ]; then
                 release_all
-                lcf_set lcf_enable 0 || true
             fi
             sleep 5
             continue

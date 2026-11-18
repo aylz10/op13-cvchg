@@ -334,14 +334,34 @@ function closeModal() {
     host.appendChild(box);
   }
 
+  // full_stat = "seen blocked kprobe_ok"；取第 2 个字段
+  function fullBlocked(d) {
+    var s = (d && d.FULL_STAT) || "";
+    var parts = s.split(/\s+/);
+    return parts.length >= 2 ? (parts[1] || "0") : "0";
+  }
+
+  // puc_stat = "calls patched kprobe_ok poisoned src desc_off skipped reason"
+  function ladderStateText(d) {
+    if (!d || d.HOOK_LOADED !== "1") return "模块未加载";
+    if (d.LADDER_HOOK !== "1") return "未开启";
+    var p = ((d.PUC_STAT) || "").split(/\s+/);
+    if (p.length >= 8) {
+      if (p[3] === "1") return "已停写（校验失败，需重置）";
+      if (p[2] === "0") return "未注册（锚点解析失败）";
+    }
+    return "正常";
+  }
+
   function renderNotices(d) {
     var hasK = hasKsu();
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
     var key = [
       hasK ? 1 : 0,
       d.MOD_DISABLED || "",
-      d.LCF_LOADED || "",
-      d.LCF_ENABLE || "",
+      d.HOOK_LOADED || "",
+      d.LADDER_HOOK || "",
+      d.FULL_HOOK || "",
       d.CTL_PHASE || "",
       d.HT_HOLD || "",
       d.CFG_UFCS_ENABLE || "",
@@ -368,10 +388,10 @@ function closeModal() {
       addNotice("warn", "模块在 KernelSU 中处于禁用状态。");
     }
     if (!isHt && d.CFG_UFCS_ENABLE === "1") {
-      if (d.LCF_LOADED !== "1") {
-        addNotice("warn", "lcffix 内核模块未加载，UFCS 满电防断充钩子未启用（不影响关闭 UFCS）。");
-      } else if (d.LCF_ENABLE !== "Y") {
-        addNotice("warn", "lcffix 内核开关未激活（lcf_enable=N），UFCS 满电防断充钩子未启用。");
+      if (d.HOOK_LOADED !== "1") {
+        addNotice("warn", "内核辅助模块未加载，满充票拦截/阶梯改写均不可用（不影响关闭 UFCS）。");
+      } else if (d.FULL_HOOK !== "1") {
+        addNotice("warn", "满充票拦截未开启（full_hook=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
       }
     }
     if (isHt) {
@@ -523,7 +543,7 @@ function closeModal() {
     var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
     $("protoChip").textContent = "协议 " + protoName;
     $("socChip").textContent = "真实SOC " + (d.BATT_SOC || "—") + "%";
-    $("lcfChip").textContent = d.LCF_ENABLE === "Y" ? ("LCF 拦截 " + (d.LCF_FORCED || 0)) : (isHt ? "LCF 高温退回" : "LCF 未生效");
+    $("hookChip").textContent = d.FULL_HOOK === "1" ? ("满充票拦截 " + (fullBlocked(d) || 0)) : (isHt ? "钩子 高温退回" : "钩子 未生效");
 
     var uiSoc = Math.max(0, Math.min(100, num(d.UI_SOC, 0)));
     $("socRing").style.setProperty("--soc", String(uiSoc));
@@ -591,14 +611,15 @@ function closeModal() {
     $("pidZw").textContent = num(d.ZW_PID, 0) > 0 ? d.ZW_PID : "未运行";
     $("pidWd").textContent = num(d.WD_PID, 0) > 0 ? d.WD_PID : "未运行";
     $("pidCw").textContent = num(d.CW_PID, 0) > 0 ? d.CW_PID : "空闲";
-    $("lcfSeen").textContent = d.LCF_SEEN || "0";
-    $("lcfForced").textContent = d.LCF_FORCED || "0";
-    $("lcfNmissed").textContent = d.LCF_NMISSED || "0";
+    $("pucPatched").textContent = d.PUC_PATCHED || "0";
+    $("pucSkipped").textContent = d.PUC_SKIPPED || "0";
+    $("ladderState").textContent = ladderStateText(d);
     $("battInfo").textContent = (d.BATT_SOH || "—") + "% · " + (d.BATT_RM || "—") + "/" + (d.BATT_FCC || "—") + " mAh";
-    setSwitch("lcfEnableSwitch", d.LCF_ENABLE === "Y");
-    setSwitch("lcfDebugSwitch", d.LCF_DEBUG === "Y");
-    $("lcfEnableSwitch").disabled = d.LCF_LOADED !== "1";
-    $("lcfDebugSwitch").disabled = d.LCF_LOADED !== "1";
+    setSwitch("ladderSwitch", d.LADDER_HOOK === "1");
+    setSwitch("fullHookSwitch", d.FULL_HOOK === "1");
+    $("ladderSwitch").disabled = d.HOOK_LOADED !== "1";
+    $("fullHookSwitch").disabled = d.HOOK_LOADED !== "1";
+    if ($("ladderResetHint")) $("ladderResetHint").textContent = ladderStateText(d);
 
     if (!state.dirty) {
       fillTuningForm(d);
@@ -664,6 +685,9 @@ function closeModal() {
     $("inKi").value = valOr(d.CFG_KI, 1);
     $("inKd").value = valOr(d.CFG_KD, 6);
     $("inTermCurr").value = valOr(d.CFG_TERM_CURR, 1100);
+    $("inFullHookTemp").value = valOr(d.CFG_FULL_HOOK_MAX_TEMP, 500);
+    $("inRampCoarse").value = valOr(d.CFG_RAMP_COARSE_MA, 500);
+    $("inRampPct").value = valOr(d.CFG_RAMP_COARSE_BELOW_PCT, 85);
     $("inTermSoc").value = valOr(d.CFG_TERM_SOC, 100);
     $("inTermCount").value = valOr(d.CFG_TERM_COUNT, 3);
     $("inGaugeRate").value = valOr(d.CFG_GAUGE_RATE, 1000);
@@ -1584,7 +1608,10 @@ function closeModal() {
         ["TERM_SOC", "inTermSoc", "TERM_SOC", 1],
         ["TERM_COUNT", "inTermCount", "TERM_COUNT", 1],
         ["GAUGE_RATE", "inGaugeRate", "GAUGE_RATE", 1],
-        ["VOTABLE_DIV", "inVotableDiv", "VOTABLE_DIV", 1]
+        ["VOTABLE_DIV", "inVotableDiv", "VOTABLE_DIV", 1],
+        ["FULL_HOOK_MAX_TEMP", "inFullHookTemp", "FULL_HOOK_MAX_TEMP", 1],
+        ["RAMP_COARSE_MA", "inRampCoarse", "RAMP_COARSE_MA", 1],
+        ["RAMP_COARSE_BELOW_PCT", "inRampPct", "RAMP_COARSE_BELOW_PCT", 1]
       ];
       if (d.CFG_TEMP_PRESET === "custom") {
         spec.push(
@@ -1645,58 +1672,41 @@ function closeModal() {
     });
 
     // Diag Tab events
-    $("lcfEnableSwitch").addEventListener("click", function () {
-      if (!state.status) return;
-      var currentlyOn = state.status.LCF_ENABLE === "Y";
-      if (currentlyOn) {
-        openModal("关闭 LCF 屏蔽", "关闭 lcf_enable 将停用 UFCS 满电防断充钩子（不会改动你的协议开关配置）。确认关闭？", async function () {
-          setBusy(true);
-          mutationGen++;
-          try {
-            var res = await execAsync(sh("set_lcf enable 0"));
-            var kv = parseKV(res.out);
-            if (kv.RESULT !== "ok") {
-              toast(formatCmdError(res, kv, "关闭 lcf_enable 失败"));
-              await loadStatus(true);
-              return;
-            }
-            toast("已关闭 lcf_enable");
+    function hookToggle(btnId, field, node, label) {
+      $(btnId).addEventListener("click", async function () {
+        if (!state.status) return;
+        var on = state.status[field] === "1";
+        var next = on ? "0" : "1";
+        setBusy(true);
+        mutationGen++;
+        try {
+          var res = await execAsync(sh("set_hook " + node + " " + next));
+          var kv = parseKV(res.out);
+          if (kv.RESULT !== "ok") {
+            toast(formatCmdError(res, kv, (on ? "关闭" : "开启") + label + " 失败"));
             await loadStatus(true);
-          } finally { setBusy(false); }
-        });
-      } else {
-        (async function () {
-          setBusy(true);
-          mutationGen++;
-          try {
-            var res = await execAsync(sh("set_lcf enable 1"));
-            var kv = parseKV(res.out);
-            if (kv.RESULT !== "ok") {
-              toast(formatCmdError(res, kv, "启用 lcf_enable 失败"));
-              await loadStatus(true);
-              return;
-            }
-            toast("已启用 lcf_enable");
-            await loadStatus(true);
-          } finally { setBusy(false); }
-        })();
-      }
-    });
+            return;
+          }
+          toast((on ? "已关闭 " : "已开启 ") + label);
+          await loadStatus(true);
+        } finally { setBusy(false); }
+      });
+    }
+    hookToggle("ladderSwitch", "LADDER_HOOK", "ladder", "阶梯末档改写");
+    hookToggle("fullHookSwitch", "FULL_HOOK", "full", "满充票拦截");
 
-    $("lcfDebugSwitch").addEventListener("click", async function () {
-      if (!state.status) return;
-      var next = state.status.LCF_DEBUG === "Y" ? "0" : "1";
+    $("ladderResetBtn").addEventListener("click", async function () {
       setBusy(true);
       mutationGen++;
       try {
-        var res = await execAsync(sh("set_lcf debug " + next));
+        var res = await execAsync(sh("set_hook reset 1"));
         var kv = parseKV(res.out);
         if (kv.RESULT !== "ok") {
-          toast(formatCmdError(res, kv, "切换 lcf_debug 失败"));
+          toast(formatCmdError(res, kv, "重置阶梯钩子失败"));
           await loadStatus(true);
           return;
         }
-        toast(next === "1" ? "已开启 LCF 内核调试日志" : "已关闭 LCF 内核调试日志");
+        toast("已清除停写标记，拔插充电器后生效");
         await loadStatus(true);
       } finally { setBusy(false); }
     });

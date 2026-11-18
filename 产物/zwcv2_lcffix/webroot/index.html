@@ -59,7 +59,7 @@
             <div class="hero-tags">
               <span class="chip accent" id="protoChip">协议 —</span>
               <span class="chip" id="socChip">SOC —%</span>
-              <span class="chip" id="lcfChip">LCF —</span>
+              <span class="chip" id="hookChip">钩子 —</span>
             </div>
           </div>
           <div class="hero-ring-wrap">
@@ -338,6 +338,18 @@
             <input id="inTermSoc" type="number" step="1" min="90" max="100">
           </label>
           <label class="field">
+            <span>满充票温度阀 FULL_HOOK_MAX_TEMP (0.1℃)</span>
+            <input id="inFullHookTemp" type="number" step="5" min="300" max="500">
+          </label>
+          <label class="field">
+            <span>粗调步长 RAMP_COARSE_MA (mA/拍，0=关)</span>
+            <input id="inRampCoarse" type="number" step="50" min="0" max="2000">
+          </label>
+          <label class="field">
+            <span>粗调启用阈值 RAMP_COARSE_BELOW_PCT (%cap)</span>
+            <input id="inRampPct" type="number" step="5" min="0" max="100">
+          </label>
+          <label class="field">
             <span>连续确认次数 TERM_COUNT (1–10)</span>
             <input id="inTermCount" type="number" step="1" min="1" max="10">
           </label>
@@ -418,8 +430,8 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>进程与内核模块 (lcffix)</h2>
-            <p>运行守护与 kretprobe 拦截计数</p>
+            <h2>进程与内核钩子</h2>
+            <p>运行守护与 kprobe 拦截计数</p>
           </div>
         </div>
         <div class="kv-grid">
@@ -427,25 +439,32 @@
           <div class="kv-cell"><span>zwcv2.sh PID</span><b id="pidZw">—</b></div>
           <div class="kv-cell"><span>watchdog PID</span><b id="pidWd">—</b></div>
           <div class="kv-cell"><span>charger_wait PID</span><b id="pidCw">—</b></div>
-          <div class="kv-cell"><span>LCF 命中 seen</span><b id="lcfSeen">—</b></div>
-          <div class="kv-cell"><span>LCF 拦截 forced</span><b id="lcfForced">—</b></div>
-          <div class="kv-cell"><span>漏挡 nmissed</span><b id="lcfNmissed">—</b></div>
+          <div class="kv-cell"><span>末档改写次数</span><b id="pucPatched">—</b></div>
+          <div class="kv-cell"><span>跳过曲线次数</span><b id="pucSkipped">—</b></div>
+          <div class="kv-cell"><span>阶梯钩子状态</span><b id="ladderState">—</b></div>
           <div class="kv-cell"><span>电池健康 / 容量</span><b id="battInfo">—</b></div>
         </div>
 
         <div class="miuix-row compact">
           <div class="row-text">
-            <b>启用 LCF 屏蔽 (lcf_enable)</b>
-            <span>UFCS 满电防断充内核钩子；50°C 交还原厂时自动关闭，降温后恢复（与协议开关解耦）</span>
+            <b>阶梯末档改写 (ladder_hook)</b>
+            <span>把三方 PPS/UFCS 曲线末档从 4500mV 抬到 4570mV，避免策略提前 curve exit 掉 5V</span>
           </div>
-          <button class="miuix-switch" id="lcfEnableSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+          <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
         </div>
         <div class="miuix-row compact">
           <div class="row-text">
-            <b>内核调试日志 (lcf_debug)</b>
-            <span>在 dmesg 打印每次 *ret_val 归零详情</span>
+            <b>满充票拦截 (full_hook)</b>
+            <span>拦下内核"低电流误判满充"，把满充判定推迟到 4560mV；温度超过 FULL_HOOK_MAX_TEMP 自动关闭</span>
           </div>
-          <button class="miuix-switch" id="lcfDebugSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+          <button class="miuix-switch" id="fullHookSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <b>重置阶梯钩子</b>
+            <span id="ladderResetHint">校验失败会永久停写（poison）；点此清除后重新拔插充电器生效</span>
+          </div>
+          <button class="text-btn" id="ladderResetBtn" type="button">重置</button>
         </div>
       </section>
 

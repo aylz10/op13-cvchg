@@ -1,4 +1,2 @@
-0xa608af5e	register_kretprobe	vmlinux	EXPORT_SYMBOL_GPL	
-0x5ff55291	unregister_kretprobe	vmlinux	EXPORT_SYMBOL_GPL	
 0xa65c6def	alt_cb_patch_nops	vmlinux	EXPORT_SYMBOL	
 0xdcb764ad	memset	vmlinux	EXPORT_SYMBOL	

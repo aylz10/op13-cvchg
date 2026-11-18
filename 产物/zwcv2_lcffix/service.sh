@@ -2,7 +2,7 @@
 # fail-safe：服务起手清满充钩子
 P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-# zwcv2 + lcffix 开机自启服务 v1.4.2-timer（UFCS/PPS 非 SVOOC 多协议恒压 + >=50°C 交还原厂 + watchdog）
+# 开机自启服务（UFCS/PPS 多协议恒压 + >=50°C 交还原厂 + watchdog）
 case "$0" in
     */*) _sdir=${0%/*} ;;
     *)   _sdir=. ;;
@@ -52,13 +52,11 @@ service_sync_lifecycle() {
             fi
             ht_hold_set
         fi
-        lcf_set lcf_enable 0 || true
         clear_all_forces
         return 1
     fi
     if ht_hold_exists; then
         ht_hold_clear
-        lcf_set lcf_enable 1 || true
         echo "[$(log_ts)] HIGH_TEMP_RESUME_SERVICE temp=${_bt:-NA} <= $ENGAGE_RESUME_TEMP" >> "$LOG"
     fi
     [ "$force_clear" = "1" ] && clear_all_forces
@@ -86,18 +84,15 @@ _boot_bt=""
 read_batt_temp && _boot_bt=$_batt_temp
 if ht_hold_is_active "$_boot_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
     ht_hold_set
-    lcf_set lcf_enable 0 || true
     clear_all_forces
     echo "[$(log_ts)] HIGH_TEMP_BOOT_HOLD temp=${_boot_bt:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP" >> "$LOG"
 else
     ht_hold_clear
-    lcf_set lcf_enable 1 || true
-    if [ -w "$LCF_PARAM_DIR/lcf_enable" ]; then
-        read_val "$LCF_PARAM_DIR/lcf_enable"; _en=$_rv
-        read_val "$LCF_PARAM_DIR/lcf_stat"; _st=$_rv
-        echo "[$(log_ts)] armed: enable=$_en stat=$_st" >> "$LOG"
+    if [ -w "$LCF_PARAM_DIR/puc_stat" ]; then
+        read_val "$LCF_PARAM_DIR/puc_stat"; _ps=$_rv
+        echo "[$(log_ts)] hooks: puc_stat=$_ps" >> "$LOG"
     else
-        echo "[$(log_ts)] ERROR: lcf_enable 不可写，LCF hook 未生效" >> "$LOG"
+        echo "[$(log_ts)] ERROR: lcffix 参数目录不可写，钩子无法控制" >> "$LOG"
     fi
     clear_all_forces
     apply_protocol_modes
@@ -129,7 +124,7 @@ while true; do
     if service_sync_lifecycle 1; then
         echo "[$(log_ts)] pre-start clear forces + protocol mode (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE)" >> "$LOG"
     else
-        echo "[$(log_ts)] pre-start high-temp hold -> keep stock & lcf_enable=0" >> "$LOG"
+        echo "[$(log_ts)] pre-start high-temp hold -> keep stock (forces released)" >> "$LOG"
     fi
     echo "[$(log_ts)] charger online -> start zwcv2" >> "$LOG"
     sh "$MODDIR/bin/zwcv2.sh" >> "$LOG" 2>&1

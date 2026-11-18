@@ -56,10 +56,9 @@ lcffix_loaded() {
 }
 
 lcffix_armed() {
+    # LCF kretprobe 已于 v1.7.0 移除；现在"armed"= 模块已加载且钩子参数可写
     lcffix_loaded || return 1
-    read_val "$LCF_PARAM_DIR/lcf_enable"
-    [ "$_rv" = "Y" ] || [ "$_rv" = "1" ] || return 1
-    return 0
+    [ -w "$LCF_PARAM_DIR/full_hook" ] || [ -w "$LCF_PARAM_DIR/ladder_hook" ]
 }
 
 lcf_set() {
@@ -376,7 +375,7 @@ conf_set_defaults() {
     FAILSAFE=4575
     FULL_HOOK_ENABLE=0
     FULL_HOOK_MV=4560
-    FULL_HOOK_MAX_TEMP=420
+    FULL_HOOK_MAX_TEMP=500
     LADDER_HOOK_ENABLE=1
     LADDER_MV_MARGIN=10
     FAILSAFE_HOLD_TICKS=3
@@ -393,6 +392,8 @@ conf_set_defaults() {
     KI=1
     KD=6
     TERM_CURR=1100
+    RAMP_COARSE_MA=500
+    RAMP_COARSE_BELOW_PCT=85
     TERM_SOC=100
     TERM_COUNT=3
     GAUGE_RATE=1000
@@ -426,7 +427,7 @@ conf_set_var() {
             _conf_is_curve=1
             return 0
             ;;
-        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -510,7 +511,9 @@ conf_parse_file() {
     if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=10; fi
     # 0 = auto（关闭静态钳位，交由运行期塌陷闭环）；2000..5000 = 静态硬顶
     if [ "$FULL_HOOK_MV" -lt 4400 ] || [ "$FULL_HOOK_MV" -gt 4600 ]; then FULL_HOOK_MV=4560; fi
-    if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 500 ]; then FULL_HOOK_MAX_TEMP=420; fi
+    if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 500 ]; then FULL_HOOK_MAX_TEMP=500; fi
+    if [ "$RAMP_COARSE_MA" -lt 0 ] || [ "$RAMP_COARSE_MA" -gt 2000 ]; then RAMP_COARSE_MA=500; fi
+    if [ "$RAMP_COARSE_BELOW_PCT" -lt 0 ] || [ "$RAMP_COARSE_BELOW_PCT" -gt 100 ]; then RAMP_COARSE_BELOW_PCT=85; fi
 
     # 跨键规则（必须在整份 conf 解析完之后执行，避免键序影响）
     #  a) FV_MAX(框架满充点) 必须 >= 模块恒压目标，否则框架会在 SETPOINT 之下先判满（基线 bug）

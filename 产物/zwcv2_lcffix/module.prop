@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=恒压充电模块
-version=v1.6.3-ramp
-versionCode=27
+version=v1.7.0-nolcf
+versionCode=28
 author=枫落1911
-description=v1.6.3-ramp：修复 v1.5.0 引入的"起始爬升慢"回归——e5380ef 把 UFCS 接管门槛 high_v_mv 从 8000 降到 6500，模块在 vbus 7.36V/ibat 3.4A 时即接管，而 PID 只按 +1%/拍（≈50mA/s）爬升，导致到 9.1A 需 117 秒（v1.4.2 时代原厂先自己爬到 8-9A，仅 25 秒）。新增"粗调段"：目标低于 cap 的 85% 且端压低于 CV 目标 120mV 以上时，每拍 +500mA（≈450mA/s，仍慢于原厂 630mA/s），模拟 23 拍≈25 秒到 9.1A；PPS 同理由 165 秒降到 ~15 秒。参数 RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 可调（0=关闭）。
+description=v1.7.0-nolcf：移除 LCF kretprobe（实测 full_hook 完全覆盖其作用：LCF 关闭 + full_hook 开启，原厂100W UFCS 3%→100% 32.7 分钟、尾段 vbus 9082-9143mV 零掉压、满充票拦截 92 次），内核模块从三钩子简化为两钩子（阶梯末档改写 + 满充票拦截）；FULL_HOOK_MAX_TEMP 默认 420→500 补上 LCF 删除后 42-50℃ 的空窗；WebUI 移除 LCF 卡片，改为两个钩子开关 + 阶梯钩子重置按钮，新增 FULL_HOOK_MAX_TEMP / RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 三个可调参数。
 updateJson=
