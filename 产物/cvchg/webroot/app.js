@@ -657,7 +657,7 @@ function closeModal() {
     $("inEngageMaxTemp").value = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
     $("inEngageResumeTemp").value = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
 
-    $("inCapMax").value = valOr(d.CFG_CAP_MAX, 12500);
+    $("inCapMax").value = valOr(d.CFG_CAP_MAX, 13700);
     $("inPpsCapMax").value = valOr(d.CFG_PPS_CAP_MAX, 5000);
     $("inSocCv").value = valOr(d.CFG_SOC_CV_ONLY, 85);
     $("inVbatCv").value = valOr(d.CFG_VBAT_CV_ONLY, 4560);
@@ -1866,6 +1866,7 @@ function closeModal() {
         ["ENGAGE_MAX_TEMP", "inEngageMaxTemp", "退回阈值 MAX_TEMP", 10],
         ["ENGAGE_RESUME_TEMP", "inEngageResumeTemp", "恢复阈值 RESUME_TEMP", 10],
         ["CAP_MAX", "inCapMax", "CAP_MAX", 1],
+        ["DERATE_FLOOR_MA", "inThermalFloor", "温控最低电流", 1],
         ["PPS_CAP_MAX", "inPpsCapMax", "PPS_CAP_MAX", 1],
         ["SOC_CV_ONLY", "inSocCv", "SOC_CV_ONLY", 1],
         ["VBAT_CV_ONLY", "inVbatCv", "VBAT_CV_ONLY", 1],
@@ -2109,6 +2110,30 @@ function closeModal() {
     document.removeEventListener("pointerdown", once);
     tryFullscreen();
   }, { passive: true });
+  // 左右滑动切页（阈值 60px，且横向位移必须明显大于纵向，避免和纵向滚动打架）
+  function bindTabSwipe() {
+    var app = $("app");
+    if (!app) return;
+    var TABS = ["overview", "tuning", "diag"];
+    var sx = 0, sy = 0, tracking = false;
+    app.addEventListener("touchstart", function (e) {
+      if (e.touches.length !== 1) { tracking = false; return; }
+      sx = e.touches[0].clientX; sy = e.touches[0].clientY; tracking = true;
+    }, { passive: true });
+    app.addEventListener("touchend", function (e) {
+      if (!tracking || e.changedTouches.length !== 1) return;
+      tracking = false;
+      var dx = e.changedTouches[0].clientX - sx;
+      var dy = e.changedTouches[0].clientY - sy;
+      if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+      var i = TABS.indexOf(state.tab);
+      if (i < 0) return;
+      var next = dx < 0 ? i + 1 : i - 1;
+      if (next < 0 || next >= TABS.length) return;
+      switchTab(TABS[next]);
+    }, { passive: true });
+  }
+
   // 弹性回弹（自绘，参数取自 hybrid_mount：上限 96px / 阻力 0.5）
   function bindElasticBounce() {
     var app = $("app");
@@ -2168,6 +2193,7 @@ function closeModal() {
   initTheme();
   bindEvents();
   bindElasticBounce();
+  bindTabSwipe();
   Promise.all([
     whenInsets(120),
     loadStatus(true).catch(function () {}),
