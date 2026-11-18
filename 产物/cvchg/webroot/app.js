@@ -14,11 +14,7 @@
   var POLL_MS = 2500;
   var OP_TIMEOUT_MS = 25000;
 
-  var PRESETS = {
-    comfort:    { tlo: 380, tmid: 400, thi: 480, istar: 4109, floor: 910 },
-    balanced:   { tlo: 410, tmid: 450, thi: 500, istar: 4877, floor: 910 },
-    aggressive: { tlo: 420, tmid: 460, thi: 500, istar: 5453, floor: 910 }
-  };
+;
 
   var PROTO_MAP = {
     "0": "未接入",
@@ -105,7 +101,6 @@
   var mutationGen = 0;
   var modalCallback = null;
   var lastNoticeKey = null;
-  var lastCurveKey = null;
   var lastCsvListKey = null;
 
   function $(id) { return document.getElementById(id); }
@@ -260,7 +255,11 @@
   function openModal(title, body, onConfirm) {
     $("modalTitle").textContent = title;
     $("modalBody").textContent = body;
-    modalCallback = onConfirm;
+    // 乐观确认：立即关闭弹窗，命令在后台执行（否则二级界面按钮会"卡好几秒"）
+    modalCallback = function () {
+      closeModal();
+      try { if (onConfirm) onConfirm(); } catch (e) { console.error(e); }
+    };
     $("modalBackdrop").hidden = false;
     syncScrollLock();
   }
@@ -977,49 +976,6 @@ function closeModal() {
     return pt.vbat / 1000;
   }
 
-  function calcSeriesDomain(points, key, kv) {
-    var minV = Infinity, maxV = -Infinity, minIdx = 0, maxIdx = 0;
-    for (var i = 0; i < points.length; i++) {
-      var val = getSeriesVal(points[i], key);
-      if (val < minV) { minV = val; minIdx = i; }
-      if (val > maxV) { maxV = val; maxIdx = i; }
-    }
-    if (!isFinite(minV)) return { lo: 0, hi: 1, min: 0, max: 0, minIdx: 0, maxIdx: 0 };
-    var domMin = minV, domMax = maxV;
-    if (key === "power") {
-      domMin = Math.min(domMin, num(kv.MIN_W, domMin));
-      domMax = Math.max(domMax, num(kv.PEAK_W, domMax));
-      return { lo: 0, hi: Math.max(10, domMax * 1.08), min: minV, max: maxV, minIdx: minIdx, maxIdx: maxIdx };
-    }
-    if (key === "current") {
-      domMin = Math.min(domMin, num(kv.MIN_MA, domMin));
-      domMax = Math.max(domMax, num(kv.PEAK_MA, domMax));
-      return { lo: 0, hi: Math.max(500, domMax * 1.08), min: minV, max: maxV, minIdx: minIdx, maxIdx: maxIdx };
-    }
-    if (key === "temp") {
-      domMin = Math.min(domMin, num(kv.MIN_T, domMin));
-      domMax = Math.max(domMax, num(kv.PEAK_T, domMax));
-      var tPad = Math.max(1.5, (domMax - domMin) * 0.16);
-      return {
-        lo: Math.floor((domMin - tPad) * 10) / 10,
-        hi: Math.ceil((domMax + tPad) * 10) / 10,
-        min: minV, max: maxV, minIdx: minIdx, maxIdx: maxIdx
-      };
-    }
-    if (key === "soc") {
-      var sLo = Math.max(0, Math.floor((domMin - 3) / 5) * 5);
-      var sHi = Math.min(100, Math.ceil((domMax + 3) / 5) * 5);
-      if (sHi - sLo < 10) { sLo = Math.max(0, sLo - 5); sHi = Math.min(100, sHi + 5); }
-      return { lo: sLo, hi: sHi > sLo ? sHi : sLo + 10, min: minV, max: maxV, minIdx: minIdx, maxIdx: maxIdx };
-    }
-    domMin = Math.min(domMin, num(kv.MIN_VBAT_MV, domMin * 1000) / 1000);
-    domMax = Math.max(domMax, num(kv.MAX_VBAT_MV, domMax * 1000) / 1000);
-    var vPad = Math.max(0.03, (domMax - domMin) * 0.16);
-    var vLo = Math.max(2.5, Math.floor((domMin - vPad) * 100) / 100);
-    var vHi = Math.min(4.7, Math.ceil((domMax + vPad) * 100) / 100);
-    return { lo: vLo, hi: vHi > vLo ? vHi : vLo + 0.1, min: minV, max: maxV, minIdx: minIdx, maxIdx: maxIdx };
-  }
-
   function createKvCell(label, valueText, subText) {
     var cell = document.createElement("div");
     cell.className = "kv-cell";
@@ -1083,26 +1039,9 @@ function closeModal() {
   //   右轴 = 电流(包)   —— 语义**永久固定**，不再"谁先开谁占右"
   //   温度 / SOC / 电压 —— 归一化曲线，固定物理域，无刻度、只标极值
   // 这样 W÷V 反推电流的错误（BR 的 ×2 坑）也不会发生：口径在浮层与轴标题里写明。
-  var CSV_FIXED_DOMAIN = {
-    temp: { lo: 20, hi: 45 },
-    soc: { lo: 0, hi: 100 },
-    vbat: { lo: 3.0, hi: 4.5 }
-  };
+;
 
   // 归一化曲线的显示域：跟随本次会话数据（留 8% 余量），保证最小跨度
-  function normDomain(points, key, minSpan) {
-    var lo = Infinity, hi = -Infinity;
-    for (var i = 0; i < points.length; i++) {
-      var v = getSeriesVal(points[i], key);
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
-    }
-    if (!isFinite(lo) || !isFinite(hi)) return { lo: 0, hi: 1 };
-    // 与 BatteryRecorder 一致：每条曲线严格按自身 min~max 归一化，不留余量、不做物理夹紧
-    if (hi - lo < minSpan) { var mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
-    return { lo: lo, hi: hi };
-  }
-
   // 降采样：时间桶内保留 首/最小/最大/末 四个真实采样点（保尖峰，绝不插值）
   function downsampleIdx(points, key, target) {
     var n = points.length;
@@ -1702,9 +1641,6 @@ function closeModal() {
     // 开关/分段按钮是 <button>，改状态时不触发 input/change，要单独兜
     panel.addEventListener("click", function (e) {
       var t = e.target;
-      // 开关是即时生效的，不进入"待保存"状态；只有分段按钮算未保存
-      while (t && t !== panel && !(t.classList && t.classList.contains("seg-btn"))) t = t.parentElement;
-      if (t && t !== panel && !state.dirty) setDirty(true);
     }, true);
   })();
 

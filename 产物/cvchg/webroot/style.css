@@ -538,53 +538,11 @@ html, body {
 }
 
 /* Segmented Control (MIUIX) */
-.segmented {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 4px;
-  padding: 4px;
-  border-radius: 14px;
-  background: var(--mx-surface-2);
-  margin-bottom: 14px;
-}
-.seg-btn {
-  border: 0;
-  background: transparent;
-  color: var(--mx-text-sec);
-  font-size: 13px;
-  font-weight: 600;
-  padding: 8px 4px;
-  border-radius: 10px;
-  cursor: pointer;
-  transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
-}
-.seg-btn.active {
-  background: var(--mx-surface);
-  color: var(--mx-primary-text);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
-}
-
-.curve-preview {
-  background: var(--mx-surface-2);
-  border-radius: 16px;
-  padding: 10px 12px 10px;
-}
 .curve-preview svg {
   width: 100%;
   height: 112px;
   display: block;
 }
-.curve-points {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--mx-text-sec);
-  font-variant-numeric: tabular-nums;
-}
-
 /* MIUIX Preference Rows & SuperSwitch */
 .miuix-row {
   display: flex;
@@ -769,8 +727,7 @@ html, body {
   color: var(--mx-primary-text);
 }
 .save-bar.dirty { transform: translate3d(-50%, 0, 0); opacity: 1; pointer-events: auto; }
-.topbar h1, .brand-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.save-bar.dirty span { color: var(--mx-primary-text); font-weight: 600; }
+.topbar h1, .save-bar.dirty span { color: var(--mx-primary-text); font-weight: 600; }
 .save-bar-btns { display: flex; gap: 8px; }
 
 /* Diag Tab */
@@ -1088,10 +1045,6 @@ body.modal-open::-webkit-scrollbar {
   color: var(--mx-text-sec) !important;
   line-height: 1.4 !important;
   font-variant-numeric: tabular-nums;
-}
-.csv-modal-close {
-  flex: none;
-  background: var(--mx-surface-2);
 }
 .csv-series-bar {
   display: flex;
