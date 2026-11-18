@@ -263,11 +263,11 @@ html, body {
 .notice {
   display: flex;
   align-items: flex-start;
-  gap: 9px;
-  padding: 11px 14px;
-  border-radius: 16px;
-  font-size: 12.5px;
-  line-height: 1.45;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: 14px;
+  font-size: 12px;
+  line-height: 1.4;
   background: var(--mx-primary-tint);
   color: var(--mx-primary-text);
 }
@@ -1356,8 +1356,8 @@ body.modal-open::-webkit-scrollbar {
   --mx-spring-bounce: linear(0,.0462,.1572,.2996,.4495,.5914,.716,.8191,.8996,.9591,1.0001,
     1.026,1.0401,1.0456,1.0451,1.041,1.0348,1.028,1.0212,1.0152,1.01,1.0059,1.0028,1.0006,.9992);
 }
-.nav-item svg { transition: transform .251s var(--mx-spring-nav); transform: translate3d(0,0,0) scale(1); }
-.nav-item.active svg { transform: translate3d(0,-1px,0) scale(1.12); }
+.nav-item svg { }
+/* 图标不单独缩放：只随胶囊一起按压缩放 */
 @media (prefers-reduced-motion: reduce) { .tab-panel.active { animation: none; } .nav-item svg { transition: none; } }
 
 /* ===== 底部导航 · MD3（数值照抄 Hybrid Mount MD3 皮肤） ===== */
@@ -1376,7 +1376,7 @@ body.modal-open::-webkit-scrollbar {
 .nav-item::before {
   content: "";
   position: absolute;
-  inset: 3px 2px;                     /* 整块按钮 = 包住图标+文字的大胶囊 */
+  inset: -1px -6px;                   /* 整块按钮 = 包住图标+文字的大胶囊 */
   border-radius: 999px;
   background: transparent;
   opacity: 0;
