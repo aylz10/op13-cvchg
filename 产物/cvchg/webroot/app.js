@@ -1930,7 +1930,10 @@ function closeModal() {
         setSwitch("unlockHvSwitch", false);
         var hvInputs = $("hvFields").querySelectorAll("input");
         for (var i = 0; i < hvInputs.length; i++) hvInputs[i].disabled = true;
-        fillHvFields(state.status);
+        // 关锁时放弃未保存改动：清 dirty 后从设备重新读取，避免"值已还原但保存栏还在"
+        setDirty(false);
+        loadStatus(true);
+        toast("已锁定高压参数，未保存的高压改动已放弃");
         return;
       }
       openModal("解锁高压保护参数", "修改 SETPOINT / PPS_SETPOINT / HARD_RED / FAILSAFE 直接影响电芯过压保护边界，建议保持默认基线。确认解锁编辑？", function () {
@@ -1943,7 +1946,7 @@ function closeModal() {
 
     // Diag Tab events
     function hookToggle(btnId, field, node, label) {
-      $(btnId).addEventListener("click", async function () {
+      onEl(btnId, "click", async function () {
         if (!state.status) return;
         var on = state.status[field] === "1";
         var next = on ? "0" : "1";

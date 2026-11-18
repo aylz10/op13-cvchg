@@ -577,6 +577,10 @@ if ! check_nodes; then
     exit 1
 fi
 log "cvchg v1.5.0-ladder start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+# 启动时按 conf 恢复钩子节点：service.sh 会先清零内核节点，
+# 否则"满充票拦截/阶梯改写"在重启控制服务后会静默失效（且控制器只在充电中才重新打开）
+if [ "${FULL_HOOK_ENABLE:-0}" = "1" ]; then cv_set full_hook 1 >/dev/null 2>&1 && full_hook_on=1; fi
+if [ "${LADDER_HOOK_ENABLE:-0}" = "1" ]; then cv_set ladder_hook 1 >/dev/null 2>&1 && ladder_hook_on=1; fi
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""

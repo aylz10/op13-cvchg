@@ -281,7 +281,8 @@ html, body {
 .notice.warn { background: var(--mx-amber-tint); color: var(--mx-amber); }
 .notice.danger { background: var(--mx-red-tint); color: var(--mx-red); }
 .notice.ok { background: var(--mx-green-tint); color: var(--mx-green); }
-.notice > *, .notice-ico { min-width: 0; }
+.notice > *, .notice { overflow-wrap: anywhere; }
+.notice-ico { min-width: 0; overflow-wrap: anywhere; }
 .notice-ico {
   width: 18px;
   height: 18px;
@@ -1405,3 +1406,7 @@ body.modal-open::-webkit-scrollbar {
   .nav-item { transition-duration: .01ms; }
   .nav-item:active, .nav-item.is-pressed { transform: none; }
 }
+
+/* 长文件名/长 token 不撑破容器 */
+#csvModalSub, .csv-modal-sub, .node-name { overflow-wrap: anywhere; min-width: 0; }
+.node-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
