@@ -142,11 +142,11 @@ html, body {
   max-width: 520px;
   margin: 0 auto;
   height: 100%;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior: auto;   /* 恢复触顶/触底回弹 */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;            /* 滚动交给每个 tab-panel */
   scrollbar-width: none;
-  padding: calc(12px + var(--top-inset)) 16px calc(150px + var(--bottom-inset));
+  padding: 0;
 }
 
 /* Topbar (MIUIX clean header) */
@@ -287,8 +287,35 @@ html, body {
 .notice-ico span { color: var(--mx-surface); }
 
 /* Tab Panels (instant switch, zero composite stutter) */
-.tab-panel { display: none; }
-.tab-panel.active { display: block; }
+/* ===== 滑轨（数值照抄 Hybrid Mount） ===== */
+.mx-swipe {
+  flex: 1; min-height: 0;
+  overflow: clip;              /* clip 而非 hidden：hidden 会另建滚动容器 */
+  touch-action: pan-y;
+}
+.mx-swipe__track {
+  display: flex;
+  height: 100%;
+  width: calc(var(--mx-tab-count) * 100%);
+  transform: translateX(calc(var(--mx-base, 0%) + var(--mx-drag, 0px)));
+  transition: transform .4s cubic-bezier(.2, 1, .2, 1);
+  will-change: transform;
+}
+.mx-swipe__track.is-dragging { transition: none; }
+.tab-panel {
+  display: block;
+  width: calc(100% / var(--mx-tab-count));
+  flex: 0 0 auto;
+  height: 100%;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: auto;
+  touch-action: pan-y;
+  scrollbar-width: none;
+  padding: calc(12px + var(--top-inset)) 16px calc(150px + var(--bottom-inset));
+}
+.tab-panel::-webkit-scrollbar { width: 0; height: 0; display: none; }
+.tab-panel[aria-hidden="true"] { pointer-events: none; }
 
 /* MIUIX Cards */
 .miuix-card {
@@ -1316,14 +1343,8 @@ body.modal-open::-webkit-scrollbar {
 }
 
 /* ===== tab 切换动画（缓动取自 hybrid_mount 的 .4s cubic-bezier(.2,1,.2,1)） ===== */
-.tab-panel.active {
-  animation: mx-tab-in .26s cubic-bezier(.2,1,.2,1) both;
-  backface-visibility: hidden;
-}
-@keyframes mx-tab-in {
-  from { opacity: 0; transform: translate3d(0, 8px, 0); }
-  to   { opacity: 1; transform: translate3d(0, 0, 0); }
-}
+.tab-panel.active { }
+
 /* 导航图标 Q 弹（弹簧尺度来自库内 Jf(.7,987)：4.6% 过冲，0.251s） */
 :root {
   --mx-spring-nav: linear(0,.0462,.1572,.2996,.4495,.5914,.716,.8191,.8996,.9591,1.0001,

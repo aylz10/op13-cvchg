@@ -22,7 +22,7 @@
        这里改为永不隐藏。首屏防抖只靠延迟数据渲染，不靠隐藏 UI。 */
   </style>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=20">
+  <link rel="stylesheet" href="style.css?v=21">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -64,7 +64,9 @@
     <div class="notices" id="notices" aria-live="polite"></div>
 
     <!-- TAB 1: 总览控制 -->
-    <main class="tab-panel active" id="tab-overview">
+    <div class="mx-swipe" id="mxSwipe">
+    <div class="mx-swipe__track" id="mxTrack" style="--mx-tab-count:3">
+<main class="tab-panel active" id="tab-overview">
       <section class="miuix-card hero-card">
         <div class="hero-top">
           <div class="hero-metric">
@@ -557,7 +559,8 @@
         </div>
         <pre class="log-pre" id="logPre">加载中…</pre>
       </section>
-    </main>
+    </main>    </div>
+  </div>
   </div>
 
   <!-- MIUIX 悬浮底部胶囊导航栏 -->
@@ -661,6 +664,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=29"></script>
+  <script src="app.js?v=30"></script>
 </body>
 </html>

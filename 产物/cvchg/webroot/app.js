@@ -1626,41 +1626,88 @@ function closeModal() {
       mkLine(pwrs, 0, maxP, "var(--mx-primary)");
   }
 
-  var tabScroll = { overview: 0, tuning: 0, diag: 0 };
-  function switchTab(tab) {
-    if (state.tab === tab) return;
-    var appEl = $("app");
-    if (appEl) tabScroll[state.tab] = appEl.scrollTop;
-    state.tab = tab;
-    var panels = document.querySelectorAll(".tab-panel");
-    for (var i = 0; i < panels.length; i++) {
-      var on = panels[i].id === "tab-" + tab;
-      if (on) {
-        panels[i].classList.remove("active");
-        void panels[i].offsetWidth;          // 强制 reflow，让进场动画可重播
-        panels[i].classList.add("active");
-      } else {
-        panels[i].classList.remove("active");
-      }
+  var TAB_NAMES = ["overview", "tuning", "diag"];
+  var TAB_ORDER = { overview: 0, tuning: 1, diag: 2 };
+  var curIdx = 0;
+
+  function applyTab(i) {
+    i = Math.max(0, Math.min(TAB_NAMES.length - 1, i));
+    curIdx = i;
+    var tab = TAB_NAMES[i];
+    var track = $("mxTrack");
+    if (track) {
+      track.style.setProperty("--mx-base", (i * -(100 / TAB_NAMES.length)) + "%");
+      track.style.setProperty("--mx-drag", "0px");
     }
-    if (appEl) {
-      var maxS = Math.max(0, appEl.scrollHeight - appEl.clientHeight);
-      appEl.scrollTop = Math.min(tabScroll[tab] || 0, maxS);   // 绘制前设回，避免"瞬移"
+    var panels = document.querySelectorAll(".tab-panel");
+    for (var k = 0; k < panels.length; k++) {
+      var on = k === i;
+      panels[k].classList.toggle("active", on);
+      if (on) { panels[k].removeAttribute("aria-hidden"); panels[k].removeAttribute("inert"); }
+      else { panels[k].setAttribute("aria-hidden", "true"); panels[k].setAttribute("inert", ""); }
     }
     var navs = document.querySelectorAll(".nav-item");
     for (var j = 0; j < navs.length; j++) {
       navs[j].classList.toggle("active", navs[j].getAttribute("data-tab") === tab);
     }
+    state.tab = tab;
     if (tab === "overview" && state.csvLoaded) {
       setTimeout(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} }, 30);
     }
     if (tab === "diag") {
       var needChart = !state.csvLoaded;
       state.csvLoaded = true;
-      requestAnimationFrame(function () {
-        setTimeout(function () { loadDiag(needChart); }, 0);
-      });
+      requestAnimationFrame(function () { setTimeout(function () { loadDiag(needChart); }, 0); });
     }
+  }
+
+  function switchTab(tab) {
+    if (TAB_ORDER[tab] === undefined || state.tab === tab) return;
+    applyTab(TAB_ORDER[tab]);
+  }
+
+  // 跟手滑轨画布
+  function bindSwipe() {
+    var wrap = $("mxSwipe"), track = $("mxTrack");
+    if (!wrap || !track) return;
+    var N = TAB_NAMES.length, sx = 0, sy = 0, dx = 0, axis = null, dragging = false, raf2 = 0;
+    function paint() { raf2 = 0; track.style.setProperty("--mx-drag", dx + "px"); }
+    function sched() { if (!raf2) raf2 = requestAnimationFrame(paint); }
+    wrap.addEventListener("touchstart", function (e) {
+      if (e.touches.length !== 1) return;
+      sx = e.touches[0].clientX; sy = e.touches[0].clientY;
+      dx = 0; axis = null; dragging = true;
+      track.classList.add("is-dragging");
+      track.style.setProperty("--mx-drag", "0px");
+    }, { passive: true });
+    wrap.addEventListener("touchmove", function (e) {
+      if (!dragging || e.touches.length !== 1) return;
+      var mx = e.touches[0].clientX - sx, my = e.touches[0].clientY - sy;
+      if (axis === null) {
+        var amx = Math.abs(mx);
+        if (amx === 0 || amx < Math.abs(my)) return;   // 纵向优先：交给原生滚动
+        axis = "h";
+      }
+      if (e.cancelable) e.preventDefault();
+      var d = mx;
+      if ((curIdx === 0 && d > 0) || (curIdx === N - 1 && d < 0)) d /= 3;   // 边缘阻尼
+      dx = d; sched();
+    }, { passive: false });
+    function end() {
+      if (!dragging) return;
+      dragging = false; axis = null;
+      track.classList.remove("is-dragging");
+      var w = wrap.clientWidth || 0;
+      var th = w ? Math.min(w * 0.22, 96) : 64;
+      var next = curIdx;
+      if (dx < -th && curIdx < N - 1) next = curIdx + 1;
+      else if (dx > th && curIdx > 0) next = curIdx - 1;
+      dx = 0;
+      track.style.setProperty("--mx-drag", "0px");
+      applyTab(next);
+    }
+    wrap.addEventListener("touchend", end, { passive: true });
+    wrap.addEventListener("touchcancel", end, { passive: true });
   }
 
   // 首次触摸时尝试进入全屏（隐藏状态栏/任务栏）；WebView 不支持则静默失败
@@ -2110,30 +2157,6 @@ function closeModal() {
     document.removeEventListener("pointerdown", once);
     tryFullscreen();
   }, { passive: true });
-  // 左右滑动切页（阈值 60px，且横向位移必须明显大于纵向，避免和纵向滚动打架）
-  function bindTabSwipe() {
-    var app = $("app");
-    if (!app) return;
-    var TABS = ["overview", "tuning", "diag"];
-    var sx = 0, sy = 0, tracking = false;
-    app.addEventListener("touchstart", function (e) {
-      if (e.touches.length !== 1) { tracking = false; return; }
-      sx = e.touches[0].clientX; sy = e.touches[0].clientY; tracking = true;
-    }, { passive: true });
-    app.addEventListener("touchend", function (e) {
-      if (!tracking || e.changedTouches.length !== 1) return;
-      tracking = false;
-      var dx = e.changedTouches[0].clientX - sx;
-      var dy = e.changedTouches[0].clientY - sy;
-      if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
-      var i = TABS.indexOf(state.tab);
-      if (i < 0) return;
-      var next = dx < 0 ? i + 1 : i - 1;
-      if (next < 0 || next >= TABS.length) return;
-      switchTab(TABS[next]);
-    }, { passive: true });
-  }
-
   // 弹性回弹（自绘，参数取自 hybrid_mount：上限 96px / 阻力 0.5）
   function bindElasticBounce() {
     var app = $("app");
@@ -2193,7 +2216,7 @@ function closeModal() {
   initTheme();
   bindEvents();
   // bindElasticBounce();  // 已停用：自绘触顶/触底回弹手感不对，等 agent-16 给出官方做法
-  bindTabSwipe();
+  bindSwipe();
   Promise.all([
     whenInsets(120),
     loadStatus(true).catch(function () {}),
