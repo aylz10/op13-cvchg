@@ -1307,14 +1307,8 @@ function closeModal() {
       if (v > hi) hi = v;
     }
     if (!isFinite(lo) || !isFinite(hi)) return { lo: 0, hi: 1 };
+    // 与 BatteryRecorder 一致：每条曲线严格按自身 min~max 归一化，不留余量、不做物理夹紧
     if (hi - lo < minSpan) { var mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
-    var pad = (hi - lo) * 0.08;
-    lo = lo - pad; hi = hi + pad;
-    // 物理下限：电流/功率不为负；温度不超出 -10~80；单芯电压 2.5~5.0V
-    if (key === "current" || key === "power") lo = Math.max(0, lo);
-    if (key === "temp") { lo = Math.max(-10, lo); hi = Math.min(80, hi); }
-    if (key === "vbat") { lo = Math.max(2.5, lo); hi = Math.min(5.0, hi); }
-    if (hi - lo < 0.001) hi = lo + minSpan;
     return { lo: lo, hi: hi };
   }
 
@@ -1454,7 +1448,9 @@ function closeModal() {
         if (mm.key === "power") { val = pt.power; ry = val / axP; }
         else { var d = domains[mm.key] || { lo: 0, hi: 1 }; val = getSeriesVal(pt, mm.key); ry = (val - d.lo) / (d.hi - d.lo || 1); }
         ry = Math.max(0, Math.min(1, ry));
-        ysArr[mm.key].push(H - padB - ry * plotH);
+        // 功率用整轴；其余系列归一化后在绘图区 90% 高度内展开（顶部留白，避免与轴标题打架）
+        var yy2 = (mm.key === "power") ? (H - padB - ry * plotH) : (padT + (1 - ry) * plotH * 0.92);
+        ysArr[mm.key].push(yy2);
       }
     }
     csvDetailPlot = { W: W, H: H, padL: padL, padR: padR, padT: padT, padB: padB, active: active, px: px, ys: ysArr, rect: null };
@@ -1482,7 +1478,7 @@ function closeModal() {
     }
 
     // 各系列最高/最低点标注（同侧按系列序号错行，避免堆在一起）
-    var slotMax = 0, slotMin = 0;
+    var placed = [];
     for (var ti = 0; ti < active.length; ti++) {
       var mm2 = active[ti];
       var hiIdx = -1, loIdx = -1, hiV = -Infinity, loV = Infinity;
@@ -1501,16 +1497,26 @@ function closeModal() {
           : mm2.key === "soc" ? Math.round(v) + "%"
           : v.toFixed(3) + "V";
         html.push('<circle cx="' + px[idx2].toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + mm2.color + '"/>');
-        var topL = padT + 4, botL = H - padB - 2;
-        var ty = isMax ? (yy - 5 - slotMax * 9) : (yy + 10 + slotMin * 9);
-        if (ty > botL) ty = yy - 5 - slotMin * 9;          // 底部放不下 -> 翻到点上方
-        if (ty < topL) ty = yy + 10 + slotMax * 9;         // 顶部放不下 -> 翻到点下方
-        ty = Math.max(topL, Math.min(botL, ty));
         var tx = Math.max(padL + 20, Math.min(W - padR - 18, px[idx2]));
+        // 先贴着点放；只有和已放置的标签撞车时才顺移，尽量别离开曲线
+        var topL = padT + 4, botL = H - padB + 2;
+        var ty = isMax ? (yy - 5) : (yy + 9);
+        for (var attempt = 0; attempt < 4; attempt++) {
+          var clash = false;
+          for (var qq = 0; qq < placed.length; qq++) {
+            if (Math.abs(placed[qq].y - ty) < 8 && Math.abs(placed[qq].x - tx) < 46) { clash = true; break; }
+          }
+          if (!clash) break;
+          ty += isMax ? -9 : 9;
+        }
+        if (ty > botL) ty = yy - 5;
+        if (ty < topL) ty = yy + 9;
+        ty = Math.max(topL, Math.min(botL, ty));
+        placed.push({ x: tx, y: ty });
         html.push('<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" fill="' + mm2.color + '" font-size="8" font-weight="700">' + txt + '</text>');
       };
-      tagAt(hiIdx, true); slotMax++;
-      if (loIdx !== hiIdx) { tagAt(loIdx, false); slotMin++; }
+      tagAt(hiIdx, true);
+      if (loIdx !== hiIdx) tagAt(loIdx, false);
     }
 
     var xShort = (t1 - t0) < 120;
@@ -1529,7 +1535,7 @@ function closeModal() {
       if (state.csvSeries.temp) parts.push("温度 " + domains.temp.lo.toFixed(1) + "–" + domains.temp.hi.toFixed(1) + "℃");
       if (state.csvSeries.soc) parts.push("SOC 0–100%");
       if (state.csvSeries.vbat) parts.push("电压 " + domains.vbat.lo.toFixed(2) + "–" + domains.vbat.hi.toFixed(2) + "V(单芯)");
-      $("csvAxisNote").textContent = "各曲线按自身量程缩放：" + parts.join("　·　");
+      $("csvAxisNote").textContent = "归一化显示（各曲线按自身最小–最大拉满）：" + parts.join("　·　");
     }
 
     svg.innerHTML = html.join("");
