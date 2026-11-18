@@ -107,6 +107,8 @@
 html, body {
   margin: 0;
   padding: 0;
+  height: 100%;
+  overflow: hidden;   /* 文档本身不再滚动：滚动改由 .app 承担，滚动条才可控 */
   background: var(--mx-bg);
   color: var(--mx-text);
   font-family: "MiSans", "HarmonyOS Sans SC", "PingFang SC", -apple-system, BlinkMacSystemFont, "Noto Sans SC", sans-serif;
@@ -136,10 +138,16 @@ html, body {
   to { transform: translateX(350%); }
 }
 
+.app::-webkit-scrollbar { width: 0; height: 0; display: none; }
 .app {
   width: 100%;
   max-width: 520px;
   margin: 0 auto;
+  height: 100%;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
   padding: calc(12px + var(--top-inset)) 16px calc(104px + var(--bottom-inset));
 }
 
@@ -1246,6 +1254,7 @@ body.modal-open::-webkit-scrollbar {
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .mx-chevron{ margin-left:8px; color:var(--mx-text-muted); flex:none; }
 
+.mx-sheet-layer[hidden]{ display:none !important; }
 .mx-sheet-layer{ position:fixed; inset:0; z-index:300; display:flex;
   align-items:flex-end; justify-content:center; padding:12px;
   padding-bottom:calc(12px + var(--bottom-inset,0px)); }
