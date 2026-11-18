@@ -1445,10 +1445,14 @@ function closeModal() {
     var maxP = 0;
     for (var k = 0; k < points.length; k++) if (points[k].power > maxP) maxP = points[k].power;
     maxP = Math.max(maxP, num(kv.PEAK_W, 0));
-    var axP = niceCeil(maxP * 1.06, [15, 30, 45, 60, 80, 100, 120, 150, 200]);
+    // 覆盖到 200W（本机峰值 124W），4 等分后每格都是整数
+    var axP = niceCeil(maxP * 1.06, [20, 30, 40, 60, 80, 100, 120, 140, 160, 200]);
     // 与 BatteryRecorder 一致：SOC 固定 0~100、单芯电压固定 2.8~5.0V、
     // 温度按 20℃ 档位、电流按自身 min~max（BR 不显示电流，这条是我们自己的取舍）
-    var domains = { temp: tempBucketDomain(points), soc: { lo: 0, hi: 100 }, vbat: { lo: 2.8, hi: 5.0 }, current: normDomain(points, "current", 500) };
+    var domains = { temp: tempBucketDomain(points), soc: { lo: 0, hi: 100 }, vbat: { lo: 2.8, hi: 5.0 }, current: { lo: 0, hi: niceCeil(Math.max(1000, (function () {
+      var mx = 0; for (var ci2 = 0; ci2 < points.length; ci2++) if (points[ci2].ibat > mx) mx = points[ci2].ibat;
+      return mx * 1.05;
+    })()), [2000, 4000, 6000, 8000, 10000, 12000, 14000]) } };
 
     var t0 = points[0].ts, t1 = points[points.length - 1].ts;
     var useTs = points.length > 1 && t1 > t0 && t0 > 0;
@@ -1548,7 +1552,7 @@ function closeModal() {
     if ($("csvAxisNote")) {
       var parts = [];
       if (state.csvSeries.power) parts.push("左轴 功率(包) 0–" + axP + "W");
-      if (state.csvSeries.current) parts.push("电流 " + Math.round(domains.current.lo) + "–" + Math.round(domains.current.hi) + "mA");
+      if (state.csvSeries.current) parts.push("电流 0–" + Math.round(domains.current.hi) + "mA");
       if (state.csvSeries.temp) parts.push("温度 " + domains.temp.lo + "–" + domains.temp.hi + "℃ 档");
       if (state.csvSeries.soc) parts.push("SOC 0–100%");
       if (state.csvSeries.vbat) parts.push("电压 2.8–5.0V(单芯)");
@@ -1770,6 +1774,17 @@ function closeModal() {
         setTimeout(function () { loadDiag(needChart); }, 0);
       });
     }
+  }
+
+  // 首次触摸时尝试进入全屏（隐藏状态栏/任务栏）；WebView 不支持则静默失败
+  function tryFullscreen() {
+    try {
+      if (document.fullscreenElement) return;
+      var el = document.documentElement;
+      if (!el.requestFullscreen) return;
+      var pr = el.requestFullscreen({ navigationUI: "hide" });
+      if (pr && pr.catch) pr.catch(function () {});
+    } catch (e) {}
   }
 
   function initTheme() {
@@ -2181,6 +2196,10 @@ function closeModal() {
     });
   }
 
+  document.addEventListener("pointerdown", function once() {
+    document.removeEventListener("pointerdown", once);
+    tryFullscreen();
+  }, { passive: true });
   initTheme();
   bindEvents();
   loadStatus(true);

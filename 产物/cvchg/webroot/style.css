@@ -1084,9 +1084,10 @@ body.modal-open::-webkit-scrollbar {
   -webkit-user-select: none;
   cursor: crosshair;
 }
+/* 去掉读数卡的描边（只保留底色） */
 .csv-detail-readout {
   background: var(--mx-surface-2);
-  border: 1px solid var(--mx-border);
+  border: 0;
   border-radius: 13px;
   padding: 9px 12px;
   margin-bottom: 10px;
@@ -1195,7 +1196,7 @@ body.modal-open::-webkit-scrollbar {
   gap: 5px;
   padding: 7px 13px;
   border-radius: 999px;
-  border: 1px solid var(--mx-border);
+  border: 0;
   background: var(--mx-surface-2);
   color: var(--mx-text-sec);
   font-size: 12px;
@@ -1215,3 +1216,7 @@ body.modal-open::-webkit-scrollbar {
 .csv-modal-sheet::-webkit-scrollbar { width: 0; height: 0; display: none; }
 
 #csvScrubGroup { pointer-events: none; }
+
+/* 全局隐藏滚动条（主界面也有） */
+html, body { scrollbar-width: none; -ms-overflow-style: none; }
+html::-webkit-scrollbar, body::-webkit-scrollbar { width: 0; height: 0; display: none; }
