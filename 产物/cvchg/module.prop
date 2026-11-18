@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.9.0-thermal
-versionCode=33
+version=v1.9.1-uifix
+versionCode=34
 author=枫落1911
-description=v1.9.0-thermal：温控改为闭环。删除原拟合降流曲线（TEMP_PRESET/TLO/TMID/THI/I*/ENGAGE 预设覆盖）与 UFCS_CAP_100W，改为"温度外环 + 电压内环"级联：实时读 batt_temp 与温升速率，用预测温度提前收放电流，把电池温度稳定在 THERMAL_TARGET（默认 45.0°C），与高温交接(ENGAGE_MAX_TEMP)完全解耦。WebUI 只剩目标温度与温控最低电流两项。100W 头实测 cap=9100 稳定；150W 头按功率表给 13636mA。
+description=v1.9.1-uifix：WebUI 信息架构重整——充电会话CSV→总览；协议与实验策略、内核钩子开关→调参；诊断只留计数器与日志。智能温控卡改用 tele-grid 遥测版式并新增「预测温度」「温控电流上限」。修复 webui.sh 残留调用已删除的 derate_ceiling_calc（曾导致 status 报错）、删除残留的 PRESET 写入逻辑。
 updateJson=

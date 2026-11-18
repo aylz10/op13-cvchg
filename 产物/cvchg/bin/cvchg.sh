@@ -386,6 +386,7 @@ thermal_step() {
     t_prev=$t
     # 预测温度(0.1C)：当前温度 + 平均温升速率 * 预测时域
     pred=$(( t + dt_ema * pred_s / 1000 ))
+    _th_pred=$pred
     margin=$(( target - pred ))
     if [ "$margin" -gt "$dead" ]; then
         delta=$(( margin * k_up ))
@@ -400,12 +401,14 @@ thermal_step() {
     [ "$ith_cur" -gt "$cap" ] && ith_cur=$cap
     [ "$ith_cur" -lt "$floor" ] && ith_cur=$floor
     _th_ceil=$ith_cur
+    _th_pred=$pred
 }
 
 set_initial_target() {
     local ceiling
     thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
     ceiling=$_th_ceil
+    printf '%s %s %s %s\n' "$g_temp" "${_th_pred:-0}" "$ith_cur" "$ceiling" > "$MODDIR/logs/.thermal" 2>/dev/null
     target_current=$g_ibat_ma
     [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ] && target_current=1200
     [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300

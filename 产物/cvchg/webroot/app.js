@@ -565,6 +565,8 @@ function closeModal() {
     $("curveCeilBadge").textContent = "当前温限 " + effCeil + " mA";
     if ($("thermalTemp")) $("thermalTemp").textContent = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
     if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
+    if ($("thermalCeil")) $("thermalCeil").textContent = (d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0) ? d.DYN_CEILING : "—";
+    if ($("thermalPred")) $("thermalPred").textContent = (d.THERMAL_PRED && num(d.THERMAL_PRED, 0) > 0) ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
     if (protoConflict) {
       var curProtoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
       if (isHt) {
@@ -723,6 +725,8 @@ function closeModal() {
     $("curveCeilBadge").textContent = "当前温限 " + effCeil + " mA";
     if ($("thermalTemp")) $("thermalTemp").textContent = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
     if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
+    if ($("thermalCeil")) $("thermalCeil").textContent = (d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0) ? d.DYN_CEILING : "—";
+    if ($("thermalPred")) $("thermalPred").textContent = (d.THERMAL_PRED && num(d.THERMAL_PRED, 0) > 0) ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
 
     // Overview Switches & Protocol Disable Node States
     var ufcsOn = d.CFG_UFCS_ENABLE === "1";

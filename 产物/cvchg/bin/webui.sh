@@ -120,10 +120,14 @@ EOF
     cap_for_proto "$chgtype" "$adp_pw" "$cpa_pw" "$CAP_MAX" "$PPS_CAP_MAX" || true
     dyn_cap=${_proto_cap:-0}
     max_cap=${_proto_max_cap:-$CAP_MAX}
-    derate_ceiling_calc "${batt_temp:-250}" "$dyn_cap" "$max_cap" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
-    dyn_ceil=$_ceil
-    derate_ceiling_calc "${batt_temp:-250}" "$max_cap" "$max_cap" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
-    curve_ceil=$_ceil
+    dyn_cap=${_proto_cap:-0}
+    max_cap=${_proto_max_cap:-$CAP_MAX}
+    # 温控上限由 cvchg.sh 的闭环实时写入状态文件（logs/.thermal：T pred ith ceiling）
+    dyn_ceil=""; th_pred=""; th_tgt=${THERMAL_TARGET:-450}
+    if [ -r "$MODDIR/logs/.thermal" ]; then
+        read -r th_t th_pred dyn_ceil _th_r < "$MODDIR/logs/.thermal" 2>/dev/null || true
+    fi
+    curve_ceil=$dyn_ceil
 
     ibat_abs=${ibat_ma#-}
     is_num "$ibat_abs" || ibat_abs=0
@@ -247,6 +251,8 @@ EOF
     echo "DYN_CAP=$dyn_cap"
     echo "DYN_CEILING=$dyn_ceil"
     echo "CURVE_CEILING=$curve_ceil"
+    echo "THERMAL_PRED=${th_pred:-}"
+    echo "THERMAL_TGT=${th_tgt:-}"
     echo "UFCS_DIS_ACTIVE=$ufcs_dis_act"
     echo "UFCS_DIS_VAL=$ufcs_dis_val"
     echo "VOOC_DIS_ACTIVE=$vooc_dis_act"
@@ -390,33 +396,13 @@ cmd_set_conf() {
             printf 'RESULT=fail\nCODE=%s\nDETAIL=%s\n' "${_conf_err_code:-invalid_value}" "${_conf_err_detail:-$k}"
             return 1
         fi
-        [ "$k" = "TEMP_PRESET" ] && preset_set=1
         [ "${_conf_is_curve:-0}" = "1" ] && curve_arg=1
     done
 
-    if [ "$preset_set" = "1" ] && [ "$TEMP_PRESET" != "custom" ] && [ "$curve_arg" = "0" ]; then
-        apply_temp_preset_vars "$TEMP_PRESET"
-    fi
 
     if ! conf_validate_vars; then
         printf 'RESULT=fail\nCODE=%s\nDETAIL=%s\n' "${_conf_err_code:-invalid_value}" "${_conf_err_detail:-conf}"
         return 1
-    fi
-
-    if [ "$preset_set" = "1" ] && [ "$TEMP_PRESET" != "custom" ] && [ "$curve_arg" = "0" ]; then
-        set -- "$@" \
-            "!TEMP_DERATE_TLO=$TEMP_DERATE_TLO" \
-            "!TEMP_DERATE_TMID=$TEMP_DERATE_TMID" \
-            "!TEMP_DERATE_THI=$TEMP_DERATE_THI" \
-            "!DERATE_I_STAR=$DERATE_I_STAR" \
-            "!DERATE_FLOOR_MA=$DERATE_FLOOR_MA"
-    elif [ "$preset_set" = "1" ] && [ "$TEMP_PRESET" = "custom" ]; then
-        set -- "$@" \
-            "TEMP_DERATE_TLO=$TEMP_DERATE_TLO" \
-            "TEMP_DERATE_TMID=$TEMP_DERATE_TMID" \
-            "TEMP_DERATE_THI=$TEMP_DERATE_THI" \
-            "DERATE_I_STAR=$DERATE_I_STAR" \
-            "DERATE_FLOOR_MA=$DERATE_FLOOR_MA"
     fi
 
     conf_update_keys "$@" || { printf 'RESULT=fail\nCODE=write_failed\n'; return 1; }

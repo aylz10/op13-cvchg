@@ -100,7 +100,7 @@
         </div>
       </section>
 
-            <section class="miuix-card">
+      <section class="miuix-card">
         <div class="card-head">
           <div>
             <h2>智能温控（闭环）</h2>
@@ -108,17 +108,77 @@
           </div>
           <span class="badge" id="curveCeilBadge">当前上限 —</span>
         </div>
-        <div class="form-grid">
-          <div class="field">
+        <div class="tele-grid">
+          <div class="tele-item">
             <span>电池温度</span>
             <b class="tele-val"><span id="thermalTemp">—</span> <small>°C</small></b>
           </div>
-          <div class="field">
+          <div class="tele-item">
             <span>目标温度</span>
             <b class="tele-val"><span id="thermalTargetVal">—</span> <small>°C</small></b>
           </div>
+          <div class="tele-item">
+            <span>预测温度</span>
+            <b class="tele-val"><span id="thermalPred">—</span> <small>°C</small></b>
+          </div>
+          <div class="tele-item">
+            <span>温控电流上限</span>
+            <b class="tele-val"><span id="thermalCeil">—</span> <small>mA</small></b>
+          </div>
         </div>
       </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>充电会话 CSV 曲线</h2>
+            <p>最近 10 份会话的离线趋势预览、交互分析与导出</p>
+          </div>
+          <div class="head-btns">
+            <button class="text-btn" id="openCsvDetailBtn" type="button">详细分析</button>
+            <button class="text-btn" id="exportCsvBtn" type="button">导出到 Download</button>
+          </div>
+        </div>
+        <div class="csv-toolbar">
+          <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话"></select>
+        </div>
+        <div class="csv-stats" id="csvStats">
+          <span>点数 —</span>
+          <span>峰值功率 —</span>
+          <span>峰值温度 —</span>
+          <span>Reset —</span>
+        </div>
+        <div class="csv-chart-wrap csv-chart-clickable" id="csvChartTrigger" role="button" tabindex="0" aria-label="打开充电会话曲线详细分析">
+          <svg id="csvSvg" viewBox="0 0 340 150" preserveAspectRatio="none"></svg>
+          <div class="chart-legend">
+            <i class="lg-pwr"></i><span>功率 (W)</span>
+            <i class="lg-vbat"></i><span>电压 (V)</span>
+            <i class="lg-temp"></i><span>温度 (°C)</span>
+            <span class="chart-tap-hint">点击详细分析 ›</span>
+          </div>
+        </div>
+      </section>
+
+      
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>服务与安全运维</h2>
+            <p id="svcSummary">服务状态检测中…</p>
+          </div>
+        </div>
+        <div class="action-grid">
+          <button class="miuix-btn tinted" id="restartSvcBtn" type="button">重启控制服务</button>
+          <button class="miuix-btn danger-tinted" id="stopClearBtn" type="button">停用并释放节点</button>
+          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">仅清强控节点/MMI</button>
+          <button class="miuix-btn neutral" id="resetConfBtn" type="button">恢复默认配置</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- TAB 2: 参数调优 -->
+    <main class="tab-panel" id="tab-tuning">
 
       <section class="miuix-card list-card">
         <div class="card-head">
@@ -169,25 +229,6 @@
           <button class="miuix-switch" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
       </section>
-
-      <section class="miuix-card">
-        <div class="card-head">
-          <div>
-            <h2>服务与安全运维</h2>
-            <p id="svcSummary">服务状态检测中…</p>
-          </div>
-        </div>
-        <div class="action-grid">
-          <button class="miuix-btn tinted" id="restartSvcBtn" type="button">重启控制服务</button>
-          <button class="miuix-btn danger-tinted" id="stopClearBtn" type="button">停用并释放节点</button>
-          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">仅清强控节点/MMI</button>
-          <button class="miuix-btn neutral" id="resetConfBtn" type="button">恢复默认配置</button>
-        </div>
-      </section>
-    </main>
-
-    <!-- TAB 2: 参数调优 -->
-    <main class="tab-panel" id="tab-tuning">
             <section class="miuix-card">
         <div class="card-head">
           <div>
@@ -206,6 +247,38 @@
           </label>
         </div>
       </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
+            <h2>内核钩子开关</h2>
+            <p>两个 kprobe 拦截的总开关；计数器在「诊断」页</p>
+          </div>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <b>阶梯末档改写 (ladder_hook)</b>
+            <span>把三方 PPS/UFCS 曲线末档从 4500mV 抬到 4570mV，避免策略提前 curve exit 掉 5V</span>
+          </div>
+          <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <b>满充票拦截 (full_hook)</b>
+            <span>拦下内核"低电流误判满充"，把满充判定推迟到 4560mV；温度超过 FULL_HOOK_MAX_TEMP 自动关闭</span>
+          </div>
+          <button class="miuix-switch" id="fullHookSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <b>重置阶梯钩子</b>
+            <span id="ladderResetHint">校验失败会永久停写（poison）；点此清除后重新拔插充电器生效</span>
+          </div>
+          <button class="text-btn" id="ladderResetBtn" type="button">重置</button>
+        </div>
+      </section>
+
+
 
       <section class="miuix-card">
         <div class="card-head">
@@ -296,7 +369,7 @@
         <summary class="card-head accordion-head">
           <div>
             <h2>进阶控制参数</h2>
-            <p>PID 增益 (KP/KI/KD)、满充终止判据与底层刷新分频</p>
+            <p>电压环（恒压）PID 与计时/采样参数——与温控曲线无关；一般无需改动</p>
           </div>
           <span class="accordion-chev" aria-hidden="true">▾</span>
         </summary>
@@ -429,27 +502,6 @@
           <div class="kv-cell"><span>电池健康 / 容量</span><b id="battInfo">—</b></div>
         </div>
 
-        <div class="miuix-row compact">
-          <div class="row-text">
-            <b>阶梯末档改写 (ladder_hook)</b>
-            <span>把三方 PPS/UFCS 曲线末档从 4500mV 抬到 4570mV，避免策略提前 curve exit 掉 5V</span>
-          </div>
-          <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
-        </div>
-        <div class="miuix-row compact">
-          <div class="row-text">
-            <b>满充票拦截 (full_hook)</b>
-            <span>拦下内核"低电流误判满充"，把满充判定推迟到 4560mV；温度超过 FULL_HOOK_MAX_TEMP 自动关闭</span>
-          </div>
-          <button class="miuix-switch" id="fullHookSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
-        </div>
-        <div class="miuix-row compact">
-          <div class="row-text">
-            <b>重置阶梯钩子</b>
-            <span id="ladderResetHint">校验失败会永久停写（poison）；点此清除后重新拔插充电器生效</span>
-          </div>
-          <button class="text-btn" id="ladderResetBtn" type="button">重置</button>
-        </div>
       </section>
 
       <section class="miuix-card">
@@ -465,36 +517,7 @@
         </div>
       </section>
 
-      <section class="miuix-card">
-        <div class="card-head">
-          <div>
-            <h2>充电会话 CSV 曲线</h2>
-            <p>最近 10 份会话的离线趋势预览、交互分析与导出</p>
-          </div>
-          <div class="head-btns">
-            <button class="text-btn" id="openCsvDetailBtn" type="button">详细分析</button>
-            <button class="text-btn" id="exportCsvBtn" type="button">导出到 Download</button>
-          </div>
-        </div>
-        <div class="csv-toolbar">
-          <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话"></select>
-        </div>
-        <div class="csv-stats" id="csvStats">
-          <span>点数 —</span>
-          <span>峰值功率 —</span>
-          <span>峰值温度 —</span>
-          <span>Reset —</span>
-        </div>
-        <div class="csv-chart-wrap csv-chart-clickable" id="csvChartTrigger" role="button" tabindex="0" aria-label="打开充电会话曲线详细分析">
-          <svg id="csvSvg" viewBox="0 0 340 150" preserveAspectRatio="none"></svg>
-          <div class="chart-legend">
-            <i class="lg-pwr"></i><span>功率 (W)</span>
-            <i class="lg-vbat"></i><span>电压 (V)</span>
-            <i class="lg-temp"></i><span>温度 (°C)</span>
-            <span class="chart-tap-hint">点击详细分析 ›</span>
-          </div>
-        </div>
-      </section>
+      
 
       <section class="miuix-card">
         <div class="card-head">
@@ -597,6 +620,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=10"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>
