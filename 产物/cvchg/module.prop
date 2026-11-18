@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.8.1-probe
-versionCode=30
+version=v1.8.2-adaptive
+versionCode=31
 author=枫落1911
-description=v1.8.1-probe：新增只读探针 ufcs_probe（C 阶段）——在 vote() 钩子里 dump UFCS_CURR 的 chip 三字段 (0xf1c=votable MIN 聚合结果 / 0xbd4=MAX_VOTER 初值来源 / 0x101c=ufcs_pr_set_pdo 二次夹断后的实际 PDO 电流)，值变化才打印、上限 400 条，只读不改任何值。用于在只有 100W 头的情况下验证"抬 votable 是否会被 0xbd4 二次夹断"。
+description=v1.8.2-adaptive：UFCS 电流上限改为自适应——cap = min(功率查表, ADAPTER_IMAX_VOTER, 13700)，插 100W 头自动 9100、插 150W 头自动跟随其 PDO，永不因超请求而掉协议（实测 100W 头设 9150 会在 2 秒内 type 变 0）。同时修复"协议掉线被误判为拔线"：改以 usb/online 判定真拔线，协议掉线但电缆仍插着时记 PROTO_LOST 并等待重新握手，不再退出（原逻辑要等 service 60 秒才重启）。新增 conf 键 UFCS_CAP_100W。
 updateJson=

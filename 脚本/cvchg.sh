@@ -61,6 +61,7 @@ engaged=0
 active_proto=0
 term_hits=0
 dropped_to_5v=0
+proto_lost_hits=0
 warn_tick=0
 saw_high_v=0
 done_full=0
@@ -623,11 +624,25 @@ while true; do
         exit 1
     fi
     if [ "$g_online" != "1" ]; then
+        # 区分"真拔线"与"协议掉线"：以 VBUS 是否存在（usb/online）为准。
+        # 第三方 PPS 头过热、或请求超过适配器 PDO 时，都会出现 wired_online=0 / type=0
+        # 但电缆仍插着（usb/online=1）的情况 —— 此时不能退出，否则要等 service 60s 才重启。
+        read_val "$USB_ONLINE_FILE"; _usb_on=$_rv
+        if [ "$_usb_on" = "0" ] || [ -z "$_usb_on" ]; then
+            if [ "$engaged" = "1" ]; then
+                release_all
+            fi
+            log "unplugged (usb_online=${_usb_on:-NA}), exit"
+            exit 0
+        fi
         if [ "$engaged" = "1" ]; then
             release_all
+            proto_lost_hits=$((proto_lost_hits + 1))
+            log "PROTO_LOST type=$g_chgtype vbat=$g_vbat_mv ibat=$g_ibat_ma usb_online=1 hits=$proto_lost_hits -> wait re-negotiate (not exit)"
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PROTO_LOST"
         fi
-        log "unplugged, exit"
-        exit 0
+        sleep 2
+        continue
     fi
     if [ "$done_full" = "1" ]; then
         sleep 5

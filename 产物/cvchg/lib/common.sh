@@ -12,6 +12,8 @@
 : "${CONTENTFILE:=$BATTDIR/battery_log_content}"
 : "${CVCHG_PARAM_DIR:=/sys/module/cvchg/parameters}"
 : "${UFCS_CAP_MAX:=13700}"
+: "${USB_ONLINE_FILE:=/sys/class/power_supply/usb/online}"
+_aimax=0
 # Active module control votables (9 nodes; VOOC_DISABLE is controlled via VOOC_ENABLE while SVOOC runtime stays stock)
 : "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE}"
 # Legacy/stock SVOOC & wired votables: NEVER controlled or activated by this module;
@@ -178,17 +180,51 @@ cap_for_proto() {
     p=$a
     [ "$c" -lt "$p" ] && p=$c
     cap_from_power "$p"
-    if [ "$chgtype" = "15" ] && [ "$p" -le 100000 ] && [ "$_cap" -gt 9100 ]; then
-        _cap=9100
+    # 原厂 100W DTBO 下 UFCS 的电流上限（默认 9100 = 11000mV x 9100mA）。
+    # 可用 conf 键 UFCS_CAP_100W 调整；实际电流仍受 MAX_VOTER/ADAPTER_IMAX 等 voter 与适配器能力约束。
+    # 仅对">=100W 且申报 <=100W"的 UFCS 适配器生效（此时 cap_from_power 给的是 9100）：
+    #   _cap >= 9100 才替换 -> 33W/55W 等小头不受影响
+    # UFCS_CAP_100W 默认 9100（保持原行为）；调高即"脚本层故意请求超过 100W 头的额定电流"，
+    # 实际电流仍受适配器能力/线材/内核 voter 约束。
+    if [ "$chgtype" = "15" ] && [ "$p" -le 100000 ] && [ "$_cap" -ge 9100 ]; then
+        _cap=${UFCS_CAP_100W:-9100}
     fi
     cap=$_cap
     [ "$cap" -gt "$_proto_max_cap" ] && cap=$_proto_max_cap
+    # UFCS：以适配器自报能力为上限（v1.8.2）。ADAPTER_IMAX_VOTER 由内核按充电头 PDO 投票；
+    # 请求超过它会让 UFCS 栈直接掉协议（实测 100W 头设 9150 → 2 秒内 type 变 0），
+    # 所以必须"插什么头就多少"，而不是写死。最后再压一道 13700 绝对硬上限。
+    if [ "$chgtype" = "15" ]; then
+        read_adapter_imax
+        if [ "$p" -le 100000 ]; then
+            # <=100W 头：以适配器自报值为界（避免超请求掉协议）；aimax=0 时只用 UFCS_CAP_100W
+            [ "$_aimax" -gt 0 ] && [ "$cap" -gt "$_aimax" ] && cap=$_aimax
+        else
+            # >100W 头：只有自报值确实 >9100 才采信，避免 DT 残留的 9100 把 150W 头钉死
+            [ "$_aimax" -gt 9100 ] && [ "$cap" -gt "$_aimax" ] && cap=$_aimax
+        fi
+        [ "$cap" -gt 13700 ] && cap=13700
+    fi
     _proto_pow=$p
     _proto_cap=$cap
     [ "$cap" -gt 0 ]
 }
 
 # Power (mW) -> strictly monotonic 11V-bus current cap (mA) into global $_cap
+# 读 UFCS 适配器自报电流上限（ADAPTER_IMAX_VOTER 当前值）；零 fork，逐行读
+read_adapter_imax() {
+    local l
+    _aimax=0
+    [ -r /proc/oplus-votable/UFCS_CURR/status ] || return 0
+    while IFS= read -r l; do
+        case "$l" in
+            *ADAPTER_IMAX_VOTER*) _aimax=${l##*v=}; break ;;
+        esac
+    done < /proc/oplus-votable/UFCS_CURR/status
+    is_num "$_aimax" || _aimax=0
+    return 0
+}
+
 cap_from_power() {
     local mw=$1 w
     is_num "$mw" || { _cap=0; return 0; }
@@ -364,6 +400,7 @@ conf_set_defaults() {
     PPS_ENABLE=1
     CAP_MAX=12500
     PPS_CAP_MAX=5000
+    UFCS_CAP_100W=9100
     SOC_CV_ONLY=85
     VBAT_CV_ONLY=4560
     SETPOINT=4560
@@ -427,7 +464,7 @@ conf_set_var() {
             _conf_is_curve=1
             return 0
             ;;
-        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|UFCS_CAP_100W|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -489,6 +526,7 @@ conf_parse_file() {
 
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 13700 ]; then CAP_MAX=12500; fi
     if [ "$PPS_CAP_MAX" -lt 500 ] || [ "$PPS_CAP_MAX" -gt 5000 ]; then PPS_CAP_MAX=5000; fi
+    if [ "$UFCS_CAP_100W" -lt 5000 ] || [ "$UFCS_CAP_100W" -gt 13700 ]; then UFCS_CAP_100W=9100; fi
     if [ "$SOC_CV_ONLY" -gt 100 ]; then SOC_CV_ONLY=85; fi
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
 
