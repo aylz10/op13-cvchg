@@ -370,7 +370,7 @@ function closeModal() {
       d.WIRED_ONLINE || "",
       d.CHARGE_TYPE || "",
       d.CFG_PRESET_OVERRIDE || "",
-      d.CFG_TEMP_PRESET || "",
+      d.CFG_THERMAL_TARGET || "",
       d.CFG_ENGAGE_MAX_TEMP || "",
       d.CFG_ENGAGE_RESUME_TEMP || "",
       d.CFG_FAILSAFE_RECOVER_MV || ""
@@ -415,9 +415,6 @@ function closeModal() {
       } else {
         addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
       }
-    }
-    if (d.CFG_PRESET_OVERRIDE === "1" && d.CFG_TEMP_PRESET !== "custom") {
-      addNotice("info", "检测到 cvchg.conf 存在未注释的曲线覆盖项，当前温度拐点已被手动覆盖。");
     }
   }
 
@@ -564,24 +561,168 @@ function closeModal() {
     $("targetVal").textContent = d.LAST_TARGET_MA || "0";
     $("targetUnit").textContent = "mA · TR " + trText;
 
-    // Preset Segmented Control & Curve
-    var preset = d.CFG_TEMP_PRESET || "balanced";
-    var btns = $("presetSeg").querySelectorAll(".seg-btn");
-    for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle("active", btns[i].getAttribute("data-preset") === preset);
-    }
+    // 智能温控（闭环）状态
     $("curveCeilBadge").textContent = "当前温限 " + effCeil + " mA";
-    renderCurveSvg(
-      num(d.CFG_TEMP_DERATE_TLO, 410),
-      num(d.CFG_TEMP_DERATE_TMID, 450),
-      num(d.CFG_TEMP_DERATE_THI, 500),
-      num(d.CFG_DERATE_I_STAR, 4877),
-      num(d.CFG_DERATE_FLOOR_MA, 910),
-      num(d.CFG_CAP_MAX, 12500),
-      num(d.BATT_TEMP, 0),
-      num(d.CFG_ENGAGE_MAX_TEMP, 500),
-      num(d.CFG_ENGAGE_RESUME_TEMP, 480)
-    );
+    if ($("thermalTemp")) $("thermalTemp").textContent = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
+    if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
+    if (protoConflict) {
+      var curProtoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
+      if (isHt) {
+        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
+      } else {
+        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
+      }
+    }
+  
+  }
+
+  function renderCurveSvg(tlo, tmid, thi, istar, floor, capMax, currTemp01, engageMax, engageResume) {
+    var svg = $("curveSvg");
+    if (!svg) return;
+    engageMax = num(engageMax, 500);
+    engageResume = num(engageResume, 480);
+    var cKey = [tlo, tmid, thi, istar, floor, capMax, currTemp01, engageMax, engageResume].join("|");
+    if (cKey === lastCurveKey) return;
+    lastCurveKey = cKey;
+    var W = 320, H = 116, padL = 28, padR = 12, padT = 12, padB = 20;
+    var minT = 300, maxT = Math.max(520, engageMax + 20);
+    var maxI = Math.max(capMax || 12500, istar || 5000, 3000);
+
+    function tx(t) { return padL + ((t - minT) / (maxT - minT)) * (W - padL - padR); }
+    function ty(i) { return H - padB - (Math.max(0, Math.min(i, maxI)) / maxI) * (H - padT - padB); }
+
+    var x0 = tx(minT), x1 = tx(tlo), x2 = tx(tmid), x3 = tx(thi);
+    var cutT = Math.max(minT, Math.min(maxT, engageMax));
+    var xCut = tx(cutT), xMax = tx(maxT);
+    var yTop = ty(maxI), yMid = ty(Math.min(istar, maxI)), yBot = ty(floor);
+
+    var ptsArr = [
+      x0.toFixed(1) + "," + yTop.toFixed(1),
+      x1.toFixed(1) + "," + yTop.toFixed(1),
+      x2.toFixed(1) + "," + yMid.toFixed(1)
+    ];
+    var areaEndX = x3;
+    if (thi <= cutT) {
+      ptsArr.push(x3.toFixed(1) + "," + yBot.toFixed(1));
+      if (cutT > thi) ptsArr.push(xCut.toFixed(1) + "," + yBot.toFixed(1));
+      areaEndX = xCut;
+    } else {
+      var cutI = tmid >= thi ? floor : (istar + (floor - istar) * (cutT - tmid) / (thi - tmid));
+      ptsArr.push(xCut.toFixed(1) + "," + ty(cutI).toFixed(1));
+      areaEndX = xCut;
+    }
+    var pts = ptsArr.join(" ");
+    var areaPts = pts + " " + areaEndX.toFixed(1) + "," + (H - padB) + " " + x0.toFixed(1) + "," + (H - padB);
+
+    var html =
+      '<defs><linearGradient id="mxCurveGrad" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="var(--mx-primary)" stop-opacity="0.28"/>' +
+      '<stop offset="100%" stop-color="var(--mx-primary)" stop-opacity="0.02"/>' +
+      '</linearGradient></defs>';
+
+    if (xCut < xMax) {
+      html += '<rect x="' + xCut.toFixed(1) + '" y="' + padT + '" width="' + (xMax - xCut).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="var(--mx-red-tint)" rx="2"/>';
+    }
+    html += '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) + '" stroke="var(--mx-divider)" stroke-width="1"/>';
+    html += '<text x="2" y="' + (yTop + 4) + '" fill="var(--mx-text-muted)" font-size="9">' + (maxI / 1000).toFixed(1) + 'A</text>';
+    html += '<text x="2" y="' + (yBot + 3) + '" fill="var(--mx-text-muted)" font-size="9">' + (floor / 1000).toFixed(1) + 'A</text>';
+    html += '<text x="' + x0 + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">30°</text>';
+    html += '<text x="' + (x1 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (tlo / 10).toFixed(0) + '°</text>';
+    html += '<text x="' + (x2 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (tmid / 10).toFixed(0) + '°</text>';
+    html += '<text x="' + (x3 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (thi / 10).toFixed(0) + '°</text>';
+    html += '<text x="' + (xMax - 15) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (maxT / 10).toFixed(0) + '°</text>';
+
+    html += '<polygon points="' + areaPts + '" fill="url(#mxCurveGrad)"/>';
+    html += '<polyline points="' + pts + '" fill="none" stroke="var(--mx-primary)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>';
+    html += '<circle cx="' + x1 + '" cy="' + yTop + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
+    html += '<circle cx="' + x2 + '" cy="' + yMid + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
+    if (thi <= cutT) {
+      html += '<circle cx="' + x3 + '" cy="' + yBot + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
+    }
+
+    if (engageResume >= minT && engageResume < cutT) {
+      var xRes = tx(engageResume);
+      html += '<line x1="' + xRes.toFixed(1) + '" y1="' + (padT + 14) + '" x2="' + xRes.toFixed(1) + '" y2="' + (H - padB) + '" stroke="var(--mx-text-muted)" stroke-width="1" stroke-dasharray="2 3" stroke-opacity="0.5"/>';
+    }
+    html += '<line x1="' + xCut.toFixed(1) + '" y1="' + padT + '" x2="' + xCut.toFixed(1) + '" y2="' + (H - padB) + '" stroke="var(--mx-red)" stroke-width="1.4" stroke-dasharray="3 2"/>';
+    html += '<text x="' + (xCut - 3).toFixed(1) + '" y="' + (padT + 9) + '" text-anchor="end" fill="var(--mx-red)" font-size="8.5" font-weight="600">交还原厂 ' + (engageMax / 10).toFixed(0) + '°</text>';
+
+    if (currTemp01 > 0) {
+      var clampedT = Math.max(minT, Math.min(maxT, currTemp01));
+      var cx = tx(clampedT);
+      html += '<line x1="' + cx + '" y1="' + padT + '" x2="' + cx + '" y2="' + (H - padB) + '" stroke="var(--mx-amber)" stroke-width="1.6" stroke-dasharray="3 3"/>';
+    }
+    svg.innerHTML = html;
+
+    var ptsBar = $("curvePoints");
+    if (ptsBar) {
+      ptsBar.textContent = "";
+      var items = [
+        "TLO " + (tlo / 10).toFixed(1) + "°C",
+        "TMID " + (tmid / 10).toFixed(1) + "°C (" + istar + "mA)",
+        "THI " + (thi / 10).toFixed(1) + "°C",
+        "地板 " + floor + "mA · 退回 " + (engageMax / 10).toFixed(1) + "°C"
+      ];
+      for (var pIdx = 0; pIdx < items.length; pIdx++) {
+        var sp = document.createElement("span");
+        sp.textContent = items[pIdx];
+        ptsBar.appendChild(sp);
+      }
+    }
+  }
+
+  function valOr(v, fallback) {
+    return (v !== undefined && v !== null && v !== "") ? v : fallback;
+  }
+
+  function renderStatus(d) {
+    d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
+    d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
+    d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
+
+    state.status = d;
+    $("verText").textContent = d.MOD_VERSION || "—";
+
+    var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
+    var pill = $("phasePill");
+    pill.className = "status-pill " + (ph.cls || "");
+    $("phaseText").textContent = ph.text;
+
+    renderNotices(d);
+
+    var pwrW = (num(d.PACK_MW, 0) / 1000).toFixed(1);
+    $("heroPower").textContent = pwrW;
+    $("heroKicker").textContent = d.WIRED_ONLINE === "1" ? "2S 实时包功率" : "未接入电源 · 电池待机";
+
+    var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
+    $("protoChip").textContent = "协议 " + protoName;
+    $("socChip").textContent = "真实SOC " + (d.BATT_SOC || "—") + "%";
+    $("hookChip").textContent = d.FULL_HOOK === "1" ? ("满充票拦截 " + (fullBlocked(d) || 0)) : (isHt ? "钩子 高温退回" : "钩子 未生效");
+
+    var uiSoc = Math.max(0, Math.min(100, num(d.UI_SOC, 0)));
+    $("socRing").style.setProperty("--soc", String(uiSoc));
+    $("socRingVal").textContent = d.UI_SOC || "—";
+
+    $("vbatVal").textContent = d.VBAT_MV || "—";
+    $("ibatVal").textContent = d.IBAT_MA || "—";
+    var bt = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
+    var st = (num(d.SHELL_TEMP, 0) / 10).toFixed(1);
+    $("tempVal").textContent = bt + " / " + st;
+    var adpW = (num(d.ADAPTER_POWER, 0) / 1000).toFixed(1);
+    $("vbusVal").textContent = d.VBUS_MV || "—";
+    $("vbusUnit").textContent = "mV · " + adpW + "W";
+
+    var effCeil = (num(d.DYN_CAP, 0) > 0 && d.DYN_CEILING) ? d.DYN_CEILING : (d.CURVE_CEILING || "—");
+    $("capVal").textContent = (d.DYN_CAP || "0") + " / " + effCeil;
+    var trText = (d.TIMER_COUNT || "0") + "/" + valOr(d.CFG_TIMER_RESET_MAX, 8);
+    $("targetVal").textContent = d.LAST_TARGET_MA || "0";
+    $("targetUnit").textContent = "mA · TR " + trText;
+
+    // 智能温控（闭环）状态
+    $("curveCeilBadge").textContent = "当前温限 " + effCeil + " mA";
+    if ($("thermalTemp")) $("thermalTemp").textContent = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
+    if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
 
     // Overview Switches & Protocol Disable Node States
     var ufcsOn = d.CFG_UFCS_ENABLE === "1";
@@ -629,21 +770,11 @@ function closeModal() {
   }
 
   function syncCurveSectionUi(d, updateValues) {
-    var isCustom = d.CFG_TEMP_PRESET === "custom";
-    $("customCurveDesc").textContent = isCustom
-      ? "当前为自定义温控曲线，保存后立即生效（最高 50°C）"
-      : "当前使用预设「" + d.CFG_TEMP_PRESET + "」；切到自定义即可修改";
-    $("switchCustomBtn").hidden = isCustom;
-
-    var curveInputs = $("customCurveFields").querySelectorAll("input");
-    for (var i = 0; i < curveInputs.length; i++) curveInputs[i].disabled = !isCustom;
-
-    if (updateValues || !isCustom) {
-      $("inTlo").value = (num(d.CFG_TEMP_DERATE_TLO, 410) / 10).toFixed(1);
-      $("inTmid").value = (num(d.CFG_TEMP_DERATE_TMID, 450) / 10).toFixed(1);
-      $("inThi").value = (num(d.CFG_TEMP_DERATE_THI, 500) / 10).toFixed(1);
-      $("inIstar").value = valOr(d.CFG_DERATE_I_STAR, 4877);
-      $("inFloor").value = valOr(d.CFG_DERATE_FLOOR_MA, 910);
+    if ($("inThermalTarget") && (updateValues || !state.dirty)) {
+      $("inThermalTarget").value = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
+    }
+    if ($("inThermalFloor") && (updateValues || !state.dirty)) {
+      $("inThermalFloor").value = valOr(d.CFG_DERATE_FLOOR_MA, 910);
     }
   }
 
@@ -1408,45 +1539,6 @@ function closeModal() {
       toast("已刷新");
     });
 
-    // Preset Segmented Control (optimistic UI for zero scroll/tap lag)
-    var segs = $("presetSeg").querySelectorAll(".seg-btn");
-    for (var s = 0; s < segs.length; s++) {
-      segs[s].addEventListener("click", function () {
-        var preset = this.getAttribute("data-preset");
-        if (preset === "custom") {
-          applyConfPairs(["TEMP_PRESET=custom"], { keepDirty: state.dirty }).then(function (ok) {
-            if (ok) switchTab("tuning");
-          });
-          return;
-        }
-        // Optimistic update immediately
-        for (var b = 0; b < segs.length; b++) {
-          segs[b].classList.toggle("active", segs[b].getAttribute("data-preset") === preset);
-        }
-        var pDef = PRESETS[preset];
-        if (pDef && state.status) {
-          state.status.CFG_TEMP_PRESET = preset;
-          state.status.CFG_TEMP_DERATE_TLO = String(pDef.tlo);
-          state.status.CFG_TEMP_DERATE_TMID = String(pDef.tmid);
-          state.status.CFG_TEMP_DERATE_THI = String(pDef.thi);
-          state.status.CFG_DERATE_I_STAR = String(pDef.istar);
-          state.status.CFG_DERATE_FLOOR_MA = String(pDef.floor);
-          renderCurveSvg(
-            pDef.tlo, pDef.tmid, pDef.thi, pDef.istar, pDef.floor,
-            num(state.status.CFG_CAP_MAX, 12500),
-            num(state.status.BATT_TEMP, 0),
-            num(state.status.CFG_ENGAGE_MAX_TEMP, 500),
-            num(state.status.CFG_ENGAGE_RESUME_TEMP, 480)
-          );
-        }
-        applyConfPairs(["TEMP_PRESET=" + preset], { quiet: true, revertOnFail: true, keepDirty: true });
-      });
-    }
-
-    $("switchCustomBtn").addEventListener("click", function () {
-      applyConfPairs(["TEMP_PRESET=custom"], { keepDirty: state.dirty });
-    });
-
     function handleProtoSwitchClick(cfgKey, switchId) {
       if (!state.status) return;
       var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
@@ -1615,15 +1707,7 @@ function closeModal() {
         ["RAMP_COARSE_MA", "inRampCoarse", "RAMP_COARSE_MA", 1],
         ["RAMP_COARSE_BELOW_PCT", "inRampPct", "RAMP_COARSE_BELOW_PCT", 1]
       ];
-      if (d.CFG_TEMP_PRESET === "custom") {
-        spec.push(
-          ["TEMP_DERATE_TLO", "inTlo", "TLO", 10],
-          ["TEMP_DERATE_TMID", "inTmid", "TMID", 10],
-          ["TEMP_DERATE_THI", "inThi", "THI", 10],
-          ["DERATE_I_STAR", "inIstar", "I*", 1],
-          ["DERATE_FLOOR_MA", "inFloor", "地板电流", 1]
-        );
-      }
+      spec.push(["THERMAL_TARGET", "inThermalTarget", "目标温度", 10]);
       if (state.hvUnlocked) {
         spec.push(
           ["SETPOINT", "inSetpoint", "SETPOINT", 1],
@@ -1640,7 +1724,6 @@ function closeModal() {
       }
       var pairs = [];
       var vals = {};
-      if (d.CFG_TEMP_PRESET === "custom") pairs.push("TEMP_PRESET=custom");
       for (var sIdx = 0; sIdx < spec.length; sIdx++) {
         var row = spec[sIdx];
         var val = readNumInput(row[1], row[2], row[3]);

@@ -93,7 +93,9 @@ cmd_status() {
 
     cvchg_loaded && hook_ld=1
     read_val "$CVCHG_PARAM_DIR/full_hook"; hook_full=${_rv:-N}
+    case "$hook_full" in Y|y|1) hook_full=1 ;; *) hook_full=0 ;; esac
     read_val "$CVCHG_PARAM_DIR/ladder_hook"; hook_ladder=${_rv:-N}
+    case "$hook_ladder" in Y|y|1) hook_ladder=1 ;; *) hook_ladder=0 ;; esac
     read_val "$CVCHG_PARAM_DIR/puc_stat"; puc_stat=$_rv
     read_val "$CVCHG_PARAM_DIR/full_stat"; full_stat=$_rv
     if [ -n "$puc_stat" ]; then
@@ -258,12 +260,7 @@ EOF
     echo "LAST_NOTE=$last_note"
     echo "TIMER_COUNT=${timer_count:-0}"
 
-    echo "CFG_TEMP_PRESET=$TEMP_PRESET"
-    echo "CFG_PRESET_OVERRIDE=$PRESET_OVERRIDE"
-    echo "CFG_TEMP_DERATE_TLO=$TEMP_DERATE_TLO"
-    echo "CFG_TEMP_DERATE_TMID=$TEMP_DERATE_TMID"
-    echo "CFG_TEMP_DERATE_THI=$TEMP_DERATE_THI"
-    echo "CFG_DERATE_I_STAR=$DERATE_I_STAR"
+    echo "CFG_THERMAL_TARGET=$THERMAL_TARGET"
     echo "CFG_DERATE_FLOOR_MA=$DERATE_FLOOR_MA"
     echo "CFG_ENGAGE_MAX_TEMP=$ENGAGE_MAX_TEMP"
     echo "CFG_ENGAGE_RESUME_TEMP=$ENGAGE_RESUME_TEMP"

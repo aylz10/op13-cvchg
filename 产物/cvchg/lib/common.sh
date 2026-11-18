@@ -180,15 +180,6 @@ cap_for_proto() {
     p=$a
     [ "$c" -lt "$p" ] && p=$c
     cap_from_power "$p"
-    # 原厂 100W DTBO 下 UFCS 的电流上限（默认 9100 = 11000mV x 9100mA）。
-    # 可用 conf 键 UFCS_CAP_100W 调整；实际电流仍受 MAX_VOTER/ADAPTER_IMAX 等 voter 与适配器能力约束。
-    # 仅对">=100W 且申报 <=100W"的 UFCS 适配器生效（此时 cap_from_power 给的是 9100）：
-    #   _cap >= 9100 才替换 -> 33W/55W 等小头不受影响
-    # UFCS_CAP_100W 默认 9100（保持原行为）；调高即"脚本层故意请求超过 100W 头的额定电流"，
-    # 实际电流仍受适配器能力/线材/内核 voter 约束。
-    if [ "$chgtype" = "15" ] && [ "$p" -le 100000 ] && [ "$_cap" -ge 9100 ]; then
-        _cap=${UFCS_CAP_100W:-9100}
-    fi
     cap=$_cap
     [ "$cap" -gt "$_proto_max_cap" ] && cap=$_proto_max_cap
     # UFCS：以适配器自报能力为上限（v1.8.2）。ADAPTER_IMAX_VOTER 由内核按充电头 PDO 投票；
@@ -197,7 +188,7 @@ cap_for_proto() {
     if [ "$chgtype" = "15" ]; then
         read_adapter_imax
         if [ "$p" -le 100000 ]; then
-            # <=100W 头：以适配器自报值为界（避免超请求掉协议）；aimax=0 时只用 UFCS_CAP_100W
+            # <=100W 头：以适配器自报值为界（避免超请求掉协议）
             [ "$_aimax" -gt 0 ] && [ "$cap" -gt "$_aimax" ] && cap=$_aimax
         else
             # >100W 头：只有自报值确实 >9100 才采信，避免 DT 残留的 9100 把 150W 头钉死
@@ -251,58 +242,6 @@ cap_from_power() {
         150) _cap=13636 ;;
         *) _cap=$(( mw / 11 )) ;;
     esac
-}
-
-apply_temp_preset_vars() {
-    case "$1" in
-        comfort)
-            TEMP_DERATE_TLO=380
-            TEMP_DERATE_TMID=400
-            TEMP_DERATE_THI=480
-            DERATE_I_STAR=4109
-            DERATE_FLOOR_MA=910
-            ;;
-        aggressive)
-            TEMP_DERATE_TLO=420
-            TEMP_DERATE_TMID=460
-            TEMP_DERATE_THI=500
-            DERATE_I_STAR=5453
-            DERATE_FLOOR_MA=910
-            ;;
-        balanced|*)
-            TEMP_DERATE_TLO=410
-            TEMP_DERATE_TMID=450
-            TEMP_DERATE_THI=500
-            DERATE_I_STAR=4877
-            DERATE_FLOOR_MA=910
-            ;;
-    esac
-}
-
-# Usage: derate_ceiling_calc <t> <cap> <cap_max> <tlo> <tmid> <thi> <istar> <floor> -> sets $_ceil
-derate_ceiling_calc() {
-    local t=$1 cap=$2 cap_max=$3 tlo=$4 tmid=$5 thi=$6 istar=$7 floor=$8
-    is_num "$t" || t=250
-    is_num "$cap" || cap=0
-    is_num "$cap_max" || cap_max=12500
-    is_num "$tlo" || tlo=410
-    is_num "$tmid" || tmid=450
-    is_num "$thi" || thi=500
-    is_num "$istar" || istar=4877
-    is_num "$floor" || floor=910
-    [ "$cap" -le 0 ] && cap=$cap_max
-    [ "$cap" -lt "$floor" ] && { _ceil=$cap; return 0; }
-    [ "$istar" -gt "$cap" ] && istar=$cap
-    [ "$istar" -lt "$floor" ] && istar=$floor
-    if [ "$t" -le "$tlo" ] || [ "$tmid" -le "$tlo" ]; then
-        _ceil=$cap
-    elif [ "$t" -le "$tmid" ]; then
-        _ceil=$(( cap + (istar - cap) * (t - tlo) / (tmid - tlo) ))
-    elif [ "$t" -le "$thi" ] && [ "$thi" -gt "$tmid" ]; then
-        _ceil=$(( istar + (floor - istar) * (t - tmid) / (thi - tmid) ))
-    else
-        _ceil=$floor
-    fi
 }
 
 # Parse battery_log_head + battery_log_content into global $_blog (17 pipe-separated fields)
@@ -390,9 +329,8 @@ ht_hold_is_active() {
 }
 
 conf_set_defaults() {
-    TEMP_PRESET=balanced
-    PRESET_OVERRIDE=0
-    apply_temp_preset_vars balanced
+    THERMAL_TARGET=450
+    DERATE_FLOOR_MA=910
     ENGAGE_MAX_TEMP=500
     ENGAGE_RESUME_TEMP=480
     UFCS_ENABLE=1
@@ -400,7 +338,6 @@ conf_set_defaults() {
     PPS_ENABLE=1
     CAP_MAX=13700
     PPS_CAP_MAX=5000
-    UFCS_CAP_100W=9100
     SOC_CV_ONLY=85
     VBAT_CV_ONLY=4560
     SETPOINT=4560
@@ -445,12 +382,6 @@ conf_set_var() {
     _conf_err_code=""
     _conf_err_detail=""
     case "$k" in
-        TEMP_PRESET)
-            case "$v" in
-                comfort|balanced|aggressive|custom) TEMP_PRESET=$v; return 0 ;;
-                *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
-            esac
-            ;;
         UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE)
             case "$v" in
                 0) eval "$k=0"; return 0 ;;
@@ -458,13 +389,13 @@ conf_set_var() {
                 *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
             esac
             ;;
-        TEMP_DERATE_TLO|TEMP_DERATE_TMID|TEMP_DERATE_THI|DERATE_I_STAR|DERATE_FLOOR_MA)
+        DERATE_FLOOR_MA)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             _conf_is_curve=1
             return 0
             ;;
-        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|UFCS_CAP_100W|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|THERMAL_TARGET|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -488,35 +419,12 @@ conf_parse_file() {
             v=${v%%#*}
             trim_str "$v"; v=$_ts
             case "$k" in
-                TEMP_DERATE_TLO)   if is_num "$v"; then ov_tlo=$v; PRESET_OVERRIDE=1; fi ;;
-                TEMP_DERATE_TMID)  if is_num "$v"; then ov_tmid=$v; PRESET_OVERRIDE=1; fi ;;
-                TEMP_DERATE_THI)   if is_num "$v"; then ov_thi=$v; PRESET_OVERRIDE=1; fi ;;
-                DERATE_I_STAR)     if is_num "$v"; then ov_istar=$v; PRESET_OVERRIDE=1; fi ;;
-                DERATE_FLOOR_MA)   if is_num "$v"; then ov_floor=$v; PRESET_OVERRIDE=1; fi ;;
                 *) conf_set_var "$k" "$v" || true ;;
             esac
         done < "$f"
     fi
 
-    apply_temp_preset_vars "$TEMP_PRESET"
-    [ -n "$ov_tlo" ] && TEMP_DERATE_TLO=$ov_tlo
-    [ -n "$ov_tmid" ] && TEMP_DERATE_TMID=$ov_tmid
-    [ -n "$ov_thi" ] && TEMP_DERATE_THI=$ov_thi
-    [ -n "$ov_istar" ] && DERATE_I_STAR=$ov_istar
-    [ -n "$ov_floor" ] && DERATE_FLOOR_MA=$ov_floor
-    [ "$TEMP_DERATE_THI" -gt 500 ] && TEMP_DERATE_THI=500
-    if [ "$TEMP_DERATE_TLO" -lt 200 ] || [ "$TEMP_DERATE_TLO" -gt 480 ] || \
-       [ "$TEMP_DERATE_TLO" -ge "$TEMP_DERATE_TMID" ] || \
-       [ "$TEMP_DERATE_TMID" -ge "$TEMP_DERATE_THI" ]; then
-        TEMP_PRESET=balanced
-        PRESET_OVERRIDE=0
-        apply_temp_preset_vars balanced
-    fi
-    if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then
-        DERATE_FLOOR_MA=910
-    fi
-    [ "$DERATE_I_STAR" -lt "$DERATE_FLOOR_MA" ] && DERATE_I_STAR=$DERATE_FLOOR_MA
-    [ "$DERATE_I_STAR" -gt 13700 ] && DERATE_I_STAR=13700
+    [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ] && THERMAL_TARGET=450
 
     [ "$ENGAGE_MAX_TEMP" -gt 500 ] && ENGAGE_MAX_TEMP=500
     [ "$ENGAGE_MAX_TEMP" -lt 350 ] && ENGAGE_MAX_TEMP=500
@@ -526,7 +434,6 @@ conf_parse_file() {
 
     if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 13700 ]; then CAP_MAX=13700; fi
     if [ "$PPS_CAP_MAX" -lt 500 ] || [ "$PPS_CAP_MAX" -gt 5000 ]; then PPS_CAP_MAX=5000; fi
-    if [ "$UFCS_CAP_100W" -lt 5000 ] || [ "$UFCS_CAP_100W" -gt 13700 ]; then UFCS_CAP_100W=9100; fi
     if [ "$SOC_CV_ONLY" -gt 100 ]; then SOC_CV_ONLY=85; fi
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
 
@@ -582,10 +489,6 @@ conf_parse_file() {
 conf_validate_vars() {
     _conf_err_code=""
     _conf_err_detail=""
-    case "$TEMP_PRESET" in
-        comfort|balanced|aggressive|custom) ;;
-        *) _conf_err_code=invalid_value; _conf_err_detail=TEMP_PRESET; return 1 ;;
-    esac
     case "$UFCS_ENABLE" in
         0|1) ;;
         *) _conf_err_code=invalid_value; _conf_err_detail=UFCS_ENABLE; return 1 ;;
@@ -608,17 +511,11 @@ conf_validate_vars() {
         *) _conf_err_code=invalid_value; _conf_err_detail=TIMER_RESET; return 1 ;;
     esac
 
-    if ! is_num "$TEMP_DERATE_TLO" || ! is_num "$TEMP_DERATE_TMID" || ! is_num "$TEMP_DERATE_THI" || \
-       [ "$TEMP_DERATE_TLO" -lt 200 ] || [ "$TEMP_DERATE_TLO" -gt 480 ] || \
-       [ "$TEMP_DERATE_TLO" -ge "$TEMP_DERATE_TMID" ] || \
-       [ "$TEMP_DERATE_TMID" -ge "$TEMP_DERATE_THI" ] || \
-       [ "$TEMP_DERATE_THI" -gt 500 ]; then
-        _conf_err_code=invalid_curve; _conf_err_detail=TLO_TMID_THI; return 1
+    if ! is_num "$THERMAL_TARGET" || [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=THERMAL_TARGET; return 1
     fi
-    if ! is_num "$DERATE_FLOOR_MA" || ! is_num "$DERATE_I_STAR" || \
-       [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ] || \
-       [ "$DERATE_I_STAR" -lt "$DERATE_FLOOR_MA" ] || [ "$DERATE_I_STAR" -gt 13700 ]; then
-        _conf_err_code=invalid_curve; _conf_err_detail=ISTAR_FLOOR; return 1
+    if ! is_num "$DERATE_FLOOR_MA" || [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=DERATE_FLOOR_MA; return 1
     fi
     if ! is_num "$ENGAGE_MAX_TEMP" || ! is_num "$ENGAGE_RESUME_TEMP" || \
        [ "$ENGAGE_MAX_TEMP" -lt 350 ] || [ "$ENGAGE_MAX_TEMP" -gt 500 ] || \
@@ -837,7 +734,7 @@ conf_write_default() {
 # 修改后通常 2~5s 热重载生效（通过 WebUI 保存也会自动通知或更新）；
 # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。
 
-TEMP_PRESET=balanced
+THERMAL_TARGET=450
 UFCS_ENABLE=1
 VOOC_ENABLE=1
 PPS_ENABLE=1
@@ -845,13 +742,10 @@ SOC_CV_ONLY=85
 VBAT_CV_ONLY=4560
 FAILSAFE_HOLD_TICKS=3
 
-# ---- 温度降流曲线（仅 TEMP_PRESET=custom 时以下 5 项生效；<=50°C，I*<=13700）----
-# 预设：comfort(380/400/480,4109/910) | balanced(410/450/500,4877/910) | aggressive(420/460/500,5453/910)
-# TEMP_DERATE_TLO=410
-# TEMP_DERATE_TMID=450
-# TEMP_DERATE_THI=500
-# DERATE_I_STAR=4877
-# DERATE_FLOOR_MA=910
+# ---- 智能温控（闭环）：把充电中的电池温度稳定在 THERMAL_TARGET ----
+# 控制器实时读取 batt_temp 与温升速率，用"预测温度"提前收放电流，代替原来固定的降流折线。
+# THERMAL_TARGET=450  目标温度 0.1°C（450=45.0°C；范围 300~500）
+# DERATE_FLOOR_MA=910 温控允许的最低电流（下限保护）
 
 # ---- 50°C 高温退回原厂（滞回窗口；单位 0.1°C）----
 # ENGAGE_MAX_TEMP=500

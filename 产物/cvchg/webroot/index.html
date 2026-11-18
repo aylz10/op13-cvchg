@@ -100,29 +100,22 @@
         </div>
       </section>
 
-      <section class="miuix-card">
+            <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>温控曲线与模式</h2>
-            <p id="curveSummary">选择温控预设，下一拍自动生效</p>
+            <h2>智能温控（闭环）</h2>
+            <p id="curveSummary">实时预测温升并动态限流，把电池温度稳定在目标值</p>
           </div>
           <span class="badge" id="curveCeilBadge">当前上限 —</span>
         </div>
-
-        <div class="segmented" id="presetSeg" role="tablist" aria-label="温控预设">
-          <button type="button" class="seg-btn" data-preset="comfort">舒适</button>
-          <button type="button" class="seg-btn" data-preset="balanced">均衡</button>
-          <button type="button" class="seg-btn" data-preset="aggressive">激进</button>
-          <button type="button" class="seg-btn" data-preset="custom">自定义</button>
-        </div>
-
-        <div class="curve-preview">
-          <svg id="curveSvg" viewBox="0 0 320 116" preserveAspectRatio="none" aria-label="温控降流曲线图"></svg>
-          <div class="curve-points" id="curvePoints">
-            <span>TLO —</span>
-            <span>TMID —</span>
-            <span>THI —</span>
-            <span>地板 —</span>
+        <div class="form-grid">
+          <div class="field">
+            <span>电池温度</span>
+            <b class="tele-val"><span id="thermalTemp">—</span> <small>°C</small></b>
+          </div>
+          <div class="field">
+            <span>目标温度</span>
+            <b class="tele-val"><span id="thermalTargetVal">—</span> <small>°C</small></b>
           </div>
         </div>
       </section>
@@ -195,34 +188,21 @@
 
     <!-- TAB 2: 参数调优 -->
     <main class="tab-panel" id="tab-tuning">
-      <section class="miuix-card">
+            <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>自定义温控曲线 (≤50°C)</h2>
-            <p id="customCurveDesc">当前使用预设曲线；切换至“自定义”可自由修改</p>
+            <h2>智能温控目标</h2>
+            <p>闭环控制：实时读取温升速率与预测温度，自动收放电流把电池温度稳定在此值</p>
           </div>
-          <button class="text-btn" id="switchCustomBtn" type="button">切到自定义</button>
         </div>
-        <div class="form-grid" id="customCurveFields">
+        <div class="form-grid">
           <label class="field">
-            <span>起降温度 TLO (°C, 20–48)</span>
-            <input id="inTlo" type="number" step="0.1" min="20" max="48">
+            <span>目标平衡温度 (°C, 30–50)</span>
+            <input id="inThermalTarget" type="number" step="0.5" min="30" max="50">
           </label>
           <label class="field">
-            <span>中段拐点 TMID (°C, 21–49)</span>
-            <input id="inTmid" type="number" step="0.1" min="21" max="49">
-          </label>
-          <label class="field">
-            <span>地板温度 THI (°C, 22–50)</span>
-            <input id="inThi" type="number" step="0.1" min="22" max="50">
-          </label>
-          <label class="field">
-            <span>拐点电流 I* (mA, ≤13700)</span>
-            <input id="inIstar" type="number" step="50" min="300" max="13700">
-          </label>
-          <label class="field">
-            <span>最低地板 (mA, 300–2000)</span>
-            <input id="inFloor" type="number" step="10" min="300" max="2000">
+            <span>温控最低电流 (mA, 300–2000)</span>
+            <input id="inThermalFloor" type="number" step="10" min="300" max="2000">
           </label>
         </div>
       </section>
@@ -617,6 +597,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

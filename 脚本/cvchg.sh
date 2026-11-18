@@ -61,6 +61,11 @@ engaged=0
 active_proto=0
 term_hits=0
 dropped_to_5v=0
+thermal_init=0
+ith_cur=0
+t_prev=0
+dt_ema=0
+_th_ceil=0
 proto_lost_hits=0
 warn_tick=0
 saw_high_v=0
@@ -261,6 +266,7 @@ release_all() {
 
     log "RELEASE_ALL forces"
     clear_all_forces
+    thermal_init=0
     engaged=0
     cv_only=0
     failsafe_hits=0
@@ -349,10 +355,57 @@ set_cv_only() {
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,CV_ONLY"
     fi
 }
+# ============================================================================
+# 智能温控闭环（外环）：把充电中的电池温度稳定在 THERMAL_TARGET
+#   输入 $1=batt_temp(0.1C) $2=cap_current $3=floor $4=target(0.1C)
+#   输出 $_th_ceil（交给电压环当做电流上限）
+# 与"高温交接"(ENGAGE_MAX_TEMP)完全解耦：这里只降流，不交出控制权。
+# 原理：电池热惯性 3~10 分钟，纯反馈必然过冲，因此用温升速率做"预测温度"提前收油门。
+# ============================================================================
+thermal_step() {
+    local t=$1 cap=$2 floor=$3 target=$4
+    local d pred margin delta
+    local k_up=20 k_dn=60 pred_s=60 dead=3 up_max=300 dn_max=800
+
+    is_num "$t" || { _th_ceil=$cap; return 0; }
+    is_num "$cap" || cap=0
+    [ "$cap" -le 0 ] && { _th_ceil=0; return 0; }
+    is_num "$floor" || floor=910
+    is_num "$target" || target=450
+    [ "$cap" -lt "$floor" ] && { _th_ceil=$cap; return 0; }
+
+    if [ "$thermal_init" != "1" ]; then
+        ith_cur=$cap
+        t_prev=$t
+        dt_ema=0
+        thermal_init=1
+    fi
+    # 温升速率 EMA（单位 0.001 * 0.1C/s；约 32 拍窗口 ≈ 半分钟，抗 0.1C 量化噪声）
+    d=$(( (t - t_prev) * 1000 ))
+    dt_ema=$(( dt_ema + (d - dt_ema) / 32 ))
+    t_prev=$t
+    # 预测温度(0.1C)：当前温度 + 平均温升速率 * 预测时域
+    pred=$(( t + dt_ema * pred_s / 1000 ))
+    margin=$(( target - pred ))
+    if [ "$margin" -gt "$dead" ]; then
+        delta=$(( margin * k_up ))
+    elif [ "$margin" -lt $(( 0 - dead )) ]; then
+        delta=$(( margin * k_dn ))
+    else
+        delta=0
+    fi
+    [ "$delta" -gt "$up_max" ] && delta=$up_max
+    [ "$delta" -lt $(( 0 - dn_max )) ] && delta=$(( 0 - dn_max ))
+    ith_cur=$(( ith_cur + delta ))
+    [ "$ith_cur" -gt "$cap" ] && ith_cur=$cap
+    [ "$ith_cur" -lt "$floor" ] && ith_cur=$floor
+    _th_ceil=$ith_cur
+}
+
 set_initial_target() {
     local ceiling
-    derate_ceiling_calc "$g_temp" "$cap_current" "$CAP_MAX" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
-    ceiling=$_ceil
+    thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
+    ceiling=$_th_ceil
     target_current=$g_ibat_ma
     [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ] && target_current=1200
     [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
@@ -794,6 +847,11 @@ while true; do
         last_timer_reset_ms=$pid_last_ms
         if [ "$dropped_to_5v" = "1" ]; then
             dropped_to_5v=0
+thermal_init=0
+ith_cur=0
+t_prev=0
+dt_ema=0
+_th_ceil=0
             log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv target=$target_current"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
         else
@@ -859,8 +917,8 @@ while true; do
     else
         failsafe_hits=0
     fi
-    derate_ceiling_calc "$g_temp" "$cap_current" "$CAP_MAX" "$TEMP_DERATE_TLO" "$TEMP_DERATE_TMID" "$TEMP_DERATE_THI" "$DERATE_I_STAR" "$DERATE_FLOOR_MA"
-    ceiling=$_ceil
+    thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
+    ceiling=$_th_ceil
     # APDO 塌陷闭环（在端压降流之前判断，避免把"电压顶到"误判成塌陷）
     if [ "$g_vbat_mv" -ge "$eff_hard_red" ]; then
         next_curr=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
@@ -915,7 +973,7 @@ while true; do
     if [ "$target_current" -gt "$ceiling" ]; then
         target_current=$ceiling
         write_current "$target_current" || continue
-        log "TEMP_DERATE t=$g_temp -> ceiling=$ceiling mA target=$target_current"
+        log "THERMAL t=$g_temp pred=$(( g_temp + dt_ema * 60 / 1000 )) tgt=$THERMAL_TARGET ith=$ith_cur ceiling=$ceiling target=$target_current"
     fi
     now=$(now_ms)
     dt_ms=$(( now - pid_last_ms ))

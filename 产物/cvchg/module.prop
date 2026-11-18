@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.8.3-cap13700
-versionCode=32
+version=v1.9.0-thermal
+versionCode=33
 author=枫落1911
-description=v1.8.3-cap13700：CAP_MAX 默认 12500→13700（150W 头可到 13636mA ≈124W）；UFCS cap 自适应 ADAPTER_IMAX_VOTER 并保留 13700 绝对硬上限；新增 conf/WebUI 参数 UFCS_CAP_100W；协议掉线改用 usb/online 判定，不再误判为拔线。实测 100W 头 cap=9100 稳定不掉协议、60 秒零 PROTO_LOST。
+description=v1.9.0-thermal：温控改为闭环。删除原拟合降流曲线（TEMP_PRESET/TLO/TMID/THI/I*/ENGAGE 预设覆盖）与 UFCS_CAP_100W，改为"温度外环 + 电压内环"级联：实时读 batt_temp 与温升速率，用预测温度提前收放电流，把电池温度稳定在 THERMAL_TARGET（默认 45.0°C），与高温交接(ENGAGE_MAX_TEMP)完全解耦。WebUI 只剩目标温度与温控最低电流两项。100W 头实测 cap=9100 稳定；150W 头按功率表给 13636mA。
 updateJson=
