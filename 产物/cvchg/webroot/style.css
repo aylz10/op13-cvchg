@@ -1068,9 +1068,8 @@ body.modal-open::-webkit-scrollbar {
 }
 .csv-detail-chart-wrap {
   background: var(--mx-surface-2);
-  border-radius: 16px;
-  padding: 10px 8px 6px;
-  border: 1px solid var(--mx-border);
+  border-radius: var(--radius-inner, 13px);
+  padding: 12px 10px 8px;
   margin-bottom: 9px;
 }
 .csv-detail-chart-wrap svg {

@@ -1307,7 +1307,7 @@ function closeModal() {
     }
     if (!active.length) active.push(CSV_SERIES_META[0]);
 
-    var W = 360, H = 198, padL = 44, padR = 48, padT = 16, padB = 20;
+    var W = 360, H = 198, padL = 44, padR = 48, padT = 26, padB = 20;
     var plotW = W - padL - padR;
     var plotH = H - padT - padB;
     var normH = plotH * 0.9;
@@ -1359,36 +1359,31 @@ function closeModal() {
     // 横向网格（跟随左轴 4 档）
     for (var g = 0; g <= 4; g++) {
       var gy = padT + (g / 4) * plotH;
-      html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-divider)" stroke-width="1"' + (g < 4 ? ' stroke-dasharray="3 3"' : '') + '/>');
+      html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-border)" stroke-width="1"/>');
     }
-    // 左轴：功率 W
-    for (var gl = 0; gl <= 4; gl++) {
-      var lv = axP * (4 - gl) / 4;
-      html.push('<text x="' + (padL - 5) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-primary)" font-size="9">' + Math.round(lv) + '</text>');
+    // 左轴：功率 W（仅在该系列开启时显示）
+    if (state.csvSeries.power) {
+      for (var gl = 0; gl <= 4; gl++) {
+        var lv = axP * (4 - gl) / 4;
+        html.push('<text x="' + (padL - 5) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9">' + Math.round(lv) + '</text>');
+      }
+      html.push('<text x="' + (padL - 5) + '" y="' + (padT - 12) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="8.5" font-weight="600">功率 W</text>');
     }
-    html.push('<text x="' + (padL - 5) + '" y="' + (padT - 4) + '" text-anchor="end" fill="var(--mx-primary)" font-size="9" font-weight="700">功率 W</text>');
-    // 右轴：电流 mA（单位与刻度都固定）
-    for (var gr = 0; gr <= 4; gr++) {
-      var rv = axI * (4 - gr) / 4;
-      var rt = axI >= 1000 ? (rv / 1000).toFixed(rv % 1000 === 0 && rv !== 0 ? 0 : 1) + 'A' : Math.round(rv) + '';
-      html.push('<text x="' + (W - padR + 5) + '" y="' + (padT + (gr / 4) * plotH + 3).toFixed(1) + '" text-anchor="start" fill="var(--mx-curr)" font-size="9">' + rt + '</text>');
+    // 右轴：电流 mA（语义永久固定，仅在该系列开启时显示）
+    if (state.csvSeries.current) {
+      for (var gr = 0; gr <= 4; gr++) {
+        var rv = axI * (4 - gr) / 4;
+        var rt = axI >= 1000 ? (rv / 1000).toFixed(rv % 1000 === 0 && rv !== 0 ? 0 : 1) + 'A' : Math.round(rv) + '';
+        html.push('<text x="' + (W - padR + 5) + '" y="' + (padT + (gr / 4) * plotH + 3).toFixed(1) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9">' + rt + '</text>');
+      }
+      html.push('<text x="' + (W - padR + 5) + '" y="' + (padT - 12) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="8.5" font-weight="600">电流 mA</text>');
     }
-    html.push('<text x="' + (W - padR + 5) + '" y="' + (padT - 4) + '" text-anchor="start" fill="var(--mx-curr)" font-size="9" font-weight="700">电流 mA</text>');
 
     // 曲线
     for (var ci = 0; ci < active.length; ci++) {
       var m2 = active[ci];
-      var strokeW = m2.key === "power" ? 1.7 : (m2.key === "current" ? 1.4 : 1.1);
+      var strokeW = m2.key === "power" ? 1.6 : (m2.key === "current" ? 1.25 : 1.0);
       html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round" points="' + poly[m2.key].join(" ") + '"/>');
-    }
-
-    // 峰值线（功率）+ 绘图区外右侧预留带的标签
-    var peakIdx = 0;
-    for (var pp = 0; pp < points.length; pp++) if (points[pp].power > points[peakIdx].power) peakIdx = pp;
-    if (points[peakIdx].power > 0) {
-      var py = plotPts[peakIdx].ys.power;
-      html.push('<line x1="' + padL + '" y1="' + py.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + py.toFixed(1) + '" stroke="var(--mx-red)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>');
-      html.push('<text x="' + (W - padR + 5) + '" y="' + (py + 3).toFixed(1) + '" text-anchor="start" fill="var(--mx-red)" font-size="9" font-weight="700">' + points[peakIdx].power.toFixed(1) + 'W</text>');
     }
 
     // X 轴时间
@@ -1407,7 +1402,10 @@ function closeModal() {
       if (state.csvSeries.temp) norm.push("温度 " + CSV_FIXED_DOMAIN.temp.lo + "–" + CSV_FIXED_DOMAIN.temp.hi + "°C");
       if (state.csvSeries.soc) norm.push("SOC 0–100%");
       if (state.csvSeries.vbat) norm.push("电压 3.0–4.5V(单芯)");
-      $("csvAxisNote").textContent = (norm.length ? "左轴 功率(包) · 右轴 电流(包) · 归一化：" + norm.join(" / ") : "左轴 功率(包) · 右轴 电流(包)");
+      var axisTxt = [];
+      if (state.csvSeries.power) axisTxt.push("左轴 功率(包)");
+      if (state.csvSeries.current) axisTxt.push("右轴 电流(包)");
+      $("csvAxisNote").textContent = axisTxt.join(" · ") + (norm.length ? " · 归一化：" + norm.join(" / ") : "");
     }
 
     html.push('<g id="csvScrubGroup"></g>');
@@ -1440,7 +1438,7 @@ function closeModal() {
     state.csvScrubIdx = null;
     syncSeriesChipsUi();
     renderCsvDetailKpis(kv, detail.points);
-    renderCsvDetailChart();
+    try { renderCsvDetailChart(); } catch (e) { csvDetailPlot = null; }
     $("csvModalBackdrop").hidden = false;
     syncScrollLock();
   }
@@ -1893,7 +1891,8 @@ function closeModal() {
         }
         state.csvSeries[sk] = !state.csvSeries[sk];
         syncSeriesChipsUi();
-        renderCsvDetailChart();
+        try { renderCsvDetailChart(); } catch (e2) { csvDetailPlot = null; }
+        updateCsvScrubVisual();
       });
     }
 
