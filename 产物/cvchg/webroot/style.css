@@ -256,14 +256,21 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* #notices 是 .app 的直接子节点（不在 .tab-panel 内），必须自己吃左右留白，
+     否则通知条会贴到屏幕边缘 */
+  flex: none;
+  padding: 0 16px;
   margin-bottom: 12px;
 }
 .notices:empty { display: none; }
 
 .notice {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 7px;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
   padding: 9px 12px;
   border-radius: 14px;
   font-size: 12px;
@@ -274,6 +281,7 @@ html, body {
 .notice.warn { background: var(--mx-amber-tint); color: var(--mx-amber); }
 .notice.danger { background: var(--mx-red-tint); color: var(--mx-red); }
 .notice.ok { background: var(--mx-green-tint); color: var(--mx-green); }
+.notice > *, .notice-ico { min-width: 0; }
 .notice-ico {
   width: 18px;
   height: 18px;
@@ -937,6 +945,7 @@ html, body {
 
 /* Floating Bottom Pill Nav (MIUIX signature, GPU-promoted without heavy blur) */
 .floating-nav {
+  overflow: hidden;
   position: fixed;
   left: 50%;
   bottom: calc(14px + var(--bottom-inset));
@@ -1376,7 +1385,7 @@ body.modal-open::-webkit-scrollbar {
 .nav-item::before {
   content: "";
   position: absolute;
-  inset: -1px -6px;                   /* 整块按钮 = 包住图标+文字的大胶囊 */
+  inset: 2px 1px;                     /* 收在导航条内，不溢出 */
   border-radius: 999px;
   background: transparent;
   opacity: 0;

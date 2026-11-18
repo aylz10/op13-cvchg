@@ -1697,7 +1697,8 @@ function closeModal() {
     // 开关/分段按钮是 <button>，改状态时不触发 input/change，要单独兜
     panel.addEventListener("click", function (e) {
       var t = e.target;
-      while (t && t !== panel && !(t.classList && (t.classList.contains("miuix-switch") || t.classList.contains("seg-btn")))) t = t.parentElement;
+      // 开关是即时生效的，不进入"待保存"状态；只有分段按钮算未保存
+      while (t && t !== panel && !(t.classList && t.classList.contains("seg-btn"))) t = t.parentElement;
       if (t && t !== panel && !state.dirty) setDirty(true);
     }, true);
   })();
@@ -1851,8 +1852,11 @@ function closeModal() {
     });
 
     onEl("discardBtn", "click", function () {
-      if (state.status) fillTuningForm(state.status);
-      toast("已撤销未保存修改");
+      setDirty(false);
+      // 开关类改动是即时生效的，不能拿缓存 status 回填（会显示成"撤销了但后端没变"），
+      // 直接从后端重新拉一次真实值
+      loadStatus(true);
+      toast("已撤销未保存修改（开关类改动已即时生效，不受撤销影响）");
     });
 
     onEl("saveConfBtn", "click", function () {
