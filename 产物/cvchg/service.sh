@@ -2,6 +2,17 @@
 # fail-safe：服务起手清满充钩子
 P=/sys/module/cvchg/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 P=/sys/module/cvchg/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+
+# 按 conf 立即恢复钩子节点：上面两行是"清零兜底"，但如果用户上次把钩子开着，
+# 这里必须马上写回去，否则在没插充电器时 UI 会显示为关闭（与 conf 不一致）
+C=$MODDIR/cvchg.conf
+    [ -f "$C" ] || C=${_sdir:-/data/adb/modules/cvchg}/cvchg.conf
+if [ -f "$C" ]; then
+    _fh=$(grep -E '^FULL_HOOK_ENABLE=' "$C" | tail -1 | cut -d= -f2 | tr -d ' ')
+    _lh=$(grep -E '^LADDER_HOOK_ENABLE=' "$C" | tail -1 | cut -d= -f2 | tr -d ' ')
+    [ "$_fh" = "1" ] && [ -w /sys/module/cvchg/parameters/full_hook ] && echo 1 > /sys/module/cvchg/parameters/full_hook 2>/dev/null
+    [ "$_lh" = "1" ] && [ -w /sys/module/cvchg/parameters/ladder_hook ] && echo 1 > /sys/module/cvchg/parameters/ladder_hook 2>/dev/null
+fi
 # 开机自启服务（UFCS/PPS 多协议恒压 + >=50°C 交还原厂 + watchdog）
 case "$0" in
     */*) _sdir=${0%/*} ;;

@@ -455,9 +455,22 @@ cmd_clear_forces() {
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
+# 按 conf 把两个钩子节点写回去（service.sh 启动时会先清零，避免插拔后状态与 conf 不一致）
+restore_hooks_from_conf() {
+    local c="$MODDIR/cvchg.conf" fh lh
+    [ -f "$c" ] || return 0
+    fh=$(grep -E '^FULL_HOOK_ENABLE=' "$c" | tail -1 | cut -d= -f2 | tr -d ' ')
+    lh=$(grep -E '^LADDER_HOOK_ENABLE=' "$c" | tail -1 | cut -d= -f2 | tr -d ' ')
+    [ "$fh" = "1" ] && echo 1 > /sys/module/cvchg/parameters/full_hook 2>/dev/null
+    [ "$lh" = "1" ] && echo 1 > /sys/module/cvchg/parameters/ladder_hook 2>/dev/null
+    return 0
+}
+
 cmd_restart_service() {
     stop_services_only
     setsid sh "$MODDIR/service.sh" >/dev/null 2>&1 < /dev/null &
+    sleep 1
+    restore_hooks_from_conf
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
