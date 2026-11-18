@@ -1226,9 +1226,9 @@ function closeModal() {
     var metrics = document.createElement("div");
     metrics.className = "readout-metrics";
     var pairs = [
-      ["功率", pt.power.toFixed(1) + "W"],
+      ["功率(包)", pt.power.toFixed(1) + "W"],
       ["电流", pt.ibat + "mA"],
-      ["单芯", (pt.vbat / 1000).toFixed(3) + "V"],
+      ["单芯电压", (pt.vbat / 1000).toFixed(3) + "V"],
       ["温度", pt.temp.toFixed(1) + "°C"],
       ["VBUS", (pt.vbus / 1000).toFixed(2) + "V"],
       ["目标", pt.target + "mA"]
@@ -1272,6 +1272,23 @@ function closeModal() {
     return v.toFixed(meta.dec === 3 ? 2 : (meta.dec === 1 ? 1 : 0)) + unit;
   }
 
+  function niceCeil(v, steps) {
+    for (var i = 0; i < steps.length; i++) { if (v <= steps[i]) return steps[i]; }
+    var m = steps[steps.length - 1];
+    return Math.ceil(v / m) * m;
+  }
+
+  // 多量纲显示策略（参考 BatteryRecorder 的做法，但修正它的问题）：
+  //   左轴 = 功率(包)   —— 唯一"真轴"，也是会话主指标
+  //   右轴 = 电流(包)   —— 语义**永久固定**，不再"谁先开谁占右"
+  //   温度 / SOC / 电压 —— 归一化曲线，固定物理域，无刻度、只标极值
+  // 这样 W÷V 反推电流的错误（BR 的 ×2 坑）也不会发生：口径在浮层与轴标题里写明。
+  var CSV_FIXED_DOMAIN = {
+    temp: { lo: 20, hi: 45 },
+    soc: { lo: 0, hi: 100 },
+    vbat: { lo: 3.0, hi: 4.5 }
+  };
+
   function renderCsvDetailChart() {
     var svg = $("csvDetailSvg");
     if (!svg) return;
@@ -1290,75 +1307,91 @@ function closeModal() {
     }
     if (!active.length) active.push(CSV_SERIES_META[0]);
 
-    var W = 360, H = 198, padL = 36, padR = 36, padT = 18, padB = 22;
+    var W = 360, H = 198, padL = 44, padR = 48, padT = 16, padB = 20;
     var plotW = W - padL - padR;
     var plotH = H - padT - padB;
+    var normH = plotH * 0.9;
 
-    var domains = {};
-    for (var di = 0; di < active.length; di++) {
-      domains[active[di].key] = calcSeriesDomain(points, active[di].key, kv);
+    // 轴量程（吸附到 nice 档位）
+    var maxP = 0, maxI = 0;
+    for (var k = 0; k < points.length; k++) {
+      if (points[k].power > maxP) maxP = points[k].power;
+      if (points[k].ibat > maxI) maxI = points[k].ibat;
     }
+    maxP = Math.max(maxP, num(kv.PEAK_W, 0));
+    maxI = Math.max(maxI, num(kv.PEAK_MA, 0));
+    var axP = niceCeil(maxP * 1.06, [15, 30, 45, 60, 80, 100, 120, 150, 200]);
+    var axI = niceCeil(maxI * 1.06, [500, 1000, 2000, 3000, 5000, 8000, 10000, 13700]);
 
-    var t0 = points[0].ts;
-    var t1 = points[points.length - 1].ts;
+    var t0 = points[0].ts, t1 = points[points.length - 1].ts;
     var useTs = points.length > 1 && t1 > t0 && t0 > 0;
     var plotPts = [];
-    var polyCoords = {};
-    for (var ak = 0; ak < active.length; ak++) polyCoords[active[ak].key] = [];
+    var poly = {};
+    for (var pi = 0; pi < active.length; pi++) poly[active[pi].key] = [];
 
-    for (var pi = 0; pi < points.length; pi++) {
-      var pt = points[pi];
-      var ratioX = points.length === 1 ? 0.5 : (useTs ? ((pt.ts - t0) / (t1 - t0)) : (pi / (points.length - 1)));
-      ratioX = Math.max(0, Math.min(1, ratioX));
-      var x = padL + ratioX * plotW;
+    for (var p2 = 0; p2 < points.length; p2++) {
+      var pt = points[p2];
+      var rx = points.length === 1 ? 0.5 : (useTs ? ((pt.ts - t0) / (t1 - t0)) : (p2 / (points.length - 1)));
+      rx = Math.max(0, Math.min(1, rx));
+      var x = padL + rx * plotW;
       var ys = {};
       for (var aj = 0; aj < active.length; aj++) {
-        var meta = active[aj];
-        var dom = domains[meta.key];
-        var val = getSeriesVal(pt, meta.key);
-        var ry = (val - dom.lo) / (dom.hi - dom.lo || 1);
+        var meta = active[aj], val, ry;
+        if (meta.key === "power") { val = pt.power; ry = val / axP; }
+        else if (meta.key === "current") { val = pt.ibat; ry = val / axI; }
+        else {
+          var dom = CSV_FIXED_DOMAIN[meta.key] || { lo: 0, hi: 1 };
+          val = getSeriesVal(pt, meta.key);
+          ry = (val - dom.lo) / (dom.hi - dom.lo || 1);
+        }
         ry = Math.max(0, Math.min(1, ry));
-        var y = H - padB - ry * plotH;
+        var y = meta.key === "power" || meta.key === "current"
+          ? H - padB - ry * plotH
+          : padT + (1 - ry) * normH;
         ys[meta.key] = y;
-        polyCoords[meta.key].push(x.toFixed(1) + "," + y.toFixed(1));
+        poly[meta.key].push(x.toFixed(1) + "," + y.toFixed(1));
       }
       plotPts.push({ x: x, ys: ys });
     }
     csvDetailPlot = { W: W, H: H, padL: padL, padR: padR, padT: padT, padB: padB, active: active, pts: plotPts };
 
     var html = [];
-    // Horizontal dashed grid
-    for (var g = 0; g <= 3; g++) {
-      var gy = padT + (g / 3) * plotH;
-      var dash = g < 3 ? ' stroke-dasharray="3 3"' : "";
-      html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-divider)" stroke-width="1"' + dash + '/>');
+    // 横向网格（跟随左轴 4 档）
+    for (var g = 0; g <= 4; g++) {
+      var gy = padT + (g / 4) * plotH;
+      html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-divider)" stroke-width="1"' + (g < 4 ? ' stroke-dasharray="3 3"' : '') + '/>');
+    }
+    // 左轴：功率 W
+    for (var gl = 0; gl <= 4; gl++) {
+      var lv = axP * (4 - gl) / 4;
+      html.push('<text x="' + (padL - 5) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-primary)" font-size="9">' + Math.round(lv) + '</text>');
+    }
+    html.push('<text x="' + (padL - 5) + '" y="' + (padT - 4) + '" text-anchor="end" fill="var(--mx-primary)" font-size="9" font-weight="700">功率 W</text>');
+    // 右轴：电流 mA（单位与刻度都固定）
+    for (var gr = 0; gr <= 4; gr++) {
+      var rv = axI * (4 - gr) / 4;
+      var rt = axI >= 1000 ? (rv / 1000).toFixed(rv % 1000 === 0 && rv !== 0 ? 0 : 1) + 'A' : Math.round(rv) + '';
+      html.push('<text x="' + (W - padR + 5) + '" y="' + (padT + (gr / 4) * plotH + 3).toFixed(1) + '" text-anchor="start" fill="var(--mx-curr)" font-size="9">' + rt + '</text>');
+    }
+    html.push('<text x="' + (W - padR + 5) + '" y="' + (padT - 4) + '" text-anchor="start" fill="var(--mx-curr)" font-size="9" font-weight="700">电流 mA</text>');
+
+    // 曲线
+    for (var ci = 0; ci < active.length; ci++) {
+      var m2 = active[ci];
+      var strokeW = m2.key === "power" ? 1.7 : (m2.key === "current" ? 1.4 : 1.1);
+      html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round" points="' + poly[m2.key].join(" ") + '"/>');
     }
 
-    // Left axis labels (primary series)
-    var leftMeta = active[0];
-    var leftDom = domains[leftMeta.key];
-    html.push('<text x="' + (padL - 4) + '" y="' + (padT + 4) + '" text-anchor="end" fill="' + leftMeta.color + '" font-size="9.5" font-weight="600">' + abbrVal(leftDom.hi, leftMeta) + '</text>');
-    html.push('<text x="' + (padL - 4) + '" y="' + (H - padB) + '" text-anchor="end" fill="' + leftMeta.color + '" font-size="9.5">' + abbrVal(leftDom.lo, leftMeta) + '</text>');
-
-    // Right axis labels (secondary series if >=2 active)
-    if (active.length > 1) {
-      var rightMeta = active[1];
-      var rightDom = domains[rightMeta.key];
-      html.push('<text x="' + (W - 2) + '" y="' + (padT + 4) + '" text-anchor="end" fill="' + rightMeta.color + '" font-size="9.5" font-weight="600">' + abbrVal(rightDom.hi, rightMeta) + '</text>');
-      html.push('<text x="' + (W - 2) + '" y="' + (H - padB) + '" text-anchor="end" fill="' + rightMeta.color + '" font-size="9.5">' + abbrVal(rightDom.lo, rightMeta) + '</text>');
+    // 峰值线（功率）+ 绘图区外右侧预留带的标签
+    var peakIdx = 0;
+    for (var pp = 0; pp < points.length; pp++) if (points[pp].power > points[peakIdx].power) peakIdx = pp;
+    if (points[peakIdx].power > 0) {
+      var py = plotPts[peakIdx].ys.power;
+      html.push('<line x1="' + padL + '" y1="' + py.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + py.toFixed(1) + '" stroke="var(--mx-red)" stroke-width="1" stroke-dasharray="4 3" opacity="0.75"/>');
+      html.push('<text x="' + (W - padR + 5) + '" y="' + (py + 3).toFixed(1) + '" text-anchor="start" fill="var(--mx-red)" font-size="9" font-weight="700">' + points[peakIdx].power.toFixed(1) + 'W</text>');
     }
 
-    // 量程说明：各系列独立缩放，底部统一列出，避免轴标签被挤压
-    if ($("csvAxisNote")) {
-      var parts = [];
-      for (var ni = 0; ni < active.length; ni++) {
-        var nm = active[ni], nd = domains[nm.key];
-        parts.push(nm.label + " " + abbrVal(nd.lo, nm) + "–" + abbrVal(nd.hi, nm));
-      }
-      $("csvAxisNote").textContent = (active.length > 1 ? "各曲线按自身量程独立缩放：" : "") + parts.join("　·　");
-    }
-
-    // X-axis clock ticks
+    // X 轴时间
     var xShort = (t1 - t0) < 120;
     var fmtX = function (ts) { var s = fmtClock(ts, false); return xShort ? s : s.slice(0, 5); };
     html.push('<text x="' + padL + '" y="' + (H - 5) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t0) + '</text>');
@@ -1368,26 +1401,17 @@ function closeModal() {
     }
     html.push('<text x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t1) + '</text>');
 
-    // Series polylines (reverse order so primary draws on top)
-    for (var pl = active.length - 1; pl >= 0; pl--) {
-      var sm = active[pl];
-      html.push('<polyline points="' + polyCoords[sm.key].join(" ") + '" fill="none" stroke="' + sm.color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>');
-    }
-
-    // Peak & trough annotations on primary series (+ peak temp if active and non-primary)
-    function pushExtremumTag(idx, metaObj, labelPrefix) {
-      var px = plotPts[idx].x;
-      var py = plotPts[idx].ys[metaObj.key];
-      var valText = labelPrefix + getSeriesVal(points[idx], metaObj.key).toFixed(metaObj.dec) + metaObj.unit;
-      var lx = Math.max(padL + 26, Math.min(W - padR - 26, px));
-      var ly = py > padT + 14 ? (py - 6) : (py + 12);
-      html.push('<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="3" fill="' + metaObj.color + '" stroke="var(--mx-surface)" stroke-width="1.2"/>');
-      html.push('<text x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" text-anchor="middle" fill="' + metaObj.color + '" font-size="9.5" font-weight="700">' + valText + '</text>');
+    // 归一化曲线的量程说明
+    if ($("csvAxisNote")) {
+      var norm = [];
+      if (state.csvSeries.temp) norm.push("温度 " + CSV_FIXED_DOMAIN.temp.lo + "–" + CSV_FIXED_DOMAIN.temp.hi + "°C");
+      if (state.csvSeries.soc) norm.push("SOC 0–100%");
+      if (state.csvSeries.vbat) norm.push("电压 3.0–4.5V(单芯)");
+      $("csvAxisNote").textContent = (norm.length ? "左轴 功率(包) · 右轴 电流(包) · 归一化：" + norm.join(" / ") : "左轴 功率(包) · 右轴 电流(包)");
     }
 
     html.push('<g id="csvScrubGroup"></g>');
     svg.innerHTML = html.join("");
-    updateCsvScrubVisual();
   }
 
   function syncSeriesChipsUi() {
