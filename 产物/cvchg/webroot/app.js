@@ -1925,6 +1925,12 @@ function closeModal() {
     if (!panel) return;
     panel.addEventListener("input", function () { if (!state.dirty) setDirty(true); }, true);
     panel.addEventListener("change", function () { if (!state.dirty) setDirty(true); }, true);
+    // 开关/分段按钮是 <button>，改状态时不触发 input/change，要单独兜
+    panel.addEventListener("click", function (e) {
+      var t = e.target;
+      while (t && t !== panel && !(t.classList && (t.classList.contains("miuix-switch") || t.classList.contains("seg-btn")))) t = t.parentElement;
+      if (t && t !== panel && !state.dirty) setDirty(true);
+    }, true);
   })();
 
   // Bottom nav

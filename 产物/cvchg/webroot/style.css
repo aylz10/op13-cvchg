@@ -146,7 +146,7 @@ html, body {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: auto;   /* 恢复触顶/触底回弹 */
   scrollbar-width: none;
-  padding: calc(12px + var(--top-inset)) 16px calc(104px + var(--bottom-inset));
+  padding: calc(12px + var(--top-inset)) 16px calc(150px + var(--bottom-inset));
 }
 
 /* Topbar (MIUIX clean header) */
@@ -703,11 +703,20 @@ html, body {
 .save-bar {
   position: fixed;
   left: 50%;
-  bottom: calc(92px + var(--bottom-inset));
-  width: calc(100% - 32px);
-  max-width: 488px;
+  bottom: calc(84px + var(--bottom-inset));
+  width: auto;
+  max-width: calc(100% - 32px);
   z-index: 60;
-  transform: translate(-50%, 140%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px 7px 16px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--mx-surface);
+  box-shadow: 0 8px 28px rgba(0,0,0,.16);
+  white-space: nowrap;
+  transform: translate(-50%, 160%);
   opacity: 0;
   pointer-events: none;
   transition: transform .26s cubic-bezier(.2,1,.2,1), opacity .18s linear;
@@ -723,9 +732,9 @@ html, body {
   transform: translateZ(0);
 }
 .save-bar span {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--mx-text-sec);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mx-primary-text);
 }
 .save-bar.dirty { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
 .topbar h1, .brand-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
