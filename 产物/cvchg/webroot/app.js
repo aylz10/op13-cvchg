@@ -1211,10 +1211,17 @@ function closeModal() {
     timeEl.textContent = fmtClock(pt.ts, false) + " · SOC " + pt.soc + "% · " + (PROTO_MAP[pt.chgtype] || (pt.chgtype || "—"));
     top.appendChild(timeEl);
     if (pt.note) {
-      var noteEl = document.createElement("span");
-      noteEl.className = "readout-note";
-      noteEl.textContent = pt.note;
-      top.appendChild(noteEl);
+      var friendly = "";
+      var mAdj = /adj=(-?\d+)/.exec(pt.note);
+      var mErr = /err=(-?\d+)/.exec(pt.note);
+      if (mAdj) friendly += "每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%";
+      if (mErr) friendly += (friendly ? " · " : "") + "电压误差 " + mErr[1] + " mV";
+      if (friendly) {
+        var noteEl = document.createElement("span");
+        noteEl.className = "readout-note";
+        noteEl.textContent = friendly;
+        top.appendChild(noteEl);
+      }
     }
     var metrics = document.createElement("div");
     metrics.className = "readout-metrics";
@@ -1352,12 +1359,14 @@ function closeModal() {
     }
 
     // X-axis clock ticks
-    html.push('<text x="' + padL + '" y="' + (H - 5) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9.5">' + fmtClock(t0, false).slice(0, 5) + '</text>');
+    var xShort = (t1 - t0) < 120;
+    var fmtX = function (ts) { var s = fmtClock(ts, false); return xShort ? s : s.slice(0, 5); };
+    html.push('<text x="' + padL + '" y="' + (H - 5) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t0) + '</text>');
     if (points.length > 2) {
       var midTs = useTs ? (t0 + (t1 - t0) * 0.5) : points[Math.floor(points.length / 2)].ts;
-      html.push('<text x="' + (padL + plotW / 2).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="var(--mx-text-muted)" font-size="9.5">' + fmtClock(midTs, false).slice(0, 5) + '</text>');
+      html.push('<text x="' + (padL + plotW / 2).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(midTs) + '</text>');
     }
-    html.push('<text x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9.5">' + fmtClock(t1, false).slice(0, 5) + '</text>');
+    html.push('<text x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t1) + '</text>');
 
     // Series polylines (reverse order so primary draws on top)
     for (var pl = active.length - 1; pl >= 0; pl--) {
