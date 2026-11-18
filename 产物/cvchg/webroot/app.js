@@ -1083,6 +1083,11 @@ function closeModal() {
     var out = [];
     for (var i = 0; i < rows.length; i++) {
       var c = rows[i].split(",");
+      // 跳过表头/init 行/空行：SOC 与 VBAT 必须是纯数字且电压 > 0，
+      // 否则会生成一个"电流 0、功率 0、温度 0"的假点（既污染极值标注也会让曲线末端掉到 0）
+      var s0 = String(c[0] || "").trim(), s1 = String(c[1] || "").trim(), s2 = String(c[2] || "").trim();
+      if (!/^[0-9]+(\.[0-9]+)?$/.test(s0) || !/^[0-9]+$/.test(s1) || !/^[0-9]+$/.test(s2)) continue;
+      if (Number(s2) <= 0) continue;
       var vb = num(c[2], 0);
       var ib = Math.abs(num(c[3], 0));
       out.push({
@@ -1303,7 +1308,13 @@ function closeModal() {
     if (!isFinite(lo) || !isFinite(hi)) return { lo: 0, hi: 1 };
     if (hi - lo < minSpan) { var mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
     var pad = (hi - lo) * 0.08;
-    return { lo: lo - pad, hi: hi + pad };
+    lo = lo - pad; hi = hi + pad;
+    // 物理下限：电流/功率不为负；温度不超出 -10~80；单芯电压 2.5~5.0V
+    if (key === "current" || key === "power") lo = Math.max(0, lo);
+    if (key === "temp") { lo = Math.max(-10, lo); hi = Math.min(80, hi); }
+    if (key === "vbat") { lo = Math.max(2.5, lo); hi = Math.min(5.0, hi); }
+    if (hi - lo < 0.001) hi = lo + minSpan;
+    return { lo: lo, hi: hi };
   }
 
   // 降采样：时间桶内保留 首/最小/最大/末 四个真实采样点（保尖峰，绝不插值）
@@ -1469,7 +1480,8 @@ function closeModal() {
       html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + (m2.key === "power" ? 1.6 : 1.1) + '" stroke-linejoin="round" stroke-linecap="round" points="' + buf.join(" ") + '"/>');
     }
 
-    // 各系列最高/最低点标注
+    // 各系列最高/最低点标注（同侧按系列序号错行，避免堆在一起）
+    var slotMax = 0, slotMin = 0;
     for (var ti = 0; ti < active.length; ti++) {
       var mm2 = active[ti];
       var hiIdx = -1, loIdx = -1, hiV = -Infinity, loV = Infinity;
@@ -1488,13 +1500,16 @@ function closeModal() {
           : mm2.key === "soc" ? Math.round(v) + "%"
           : v.toFixed(3) + "V";
         html.push('<circle cx="' + px[idx2].toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + mm2.color + '"/>');
-        var ty = isMax ? yy - 5 : yy + 10;
-        ty = Math.max(9, Math.min(H - padB + 6, ty));
+        var topL = 10, botL = H - padB - 2;
+        var ty = isMax ? (yy - 5 - slotMax * 9) : (yy + 10 + slotMin * 9);
+        if (ty > botL) ty = yy - 5 - slotMin * 9;          // 底部放不下 -> 翻到点上方
+        if (ty < topL) ty = yy + 10 + slotMax * 9;         // 顶部放不下 -> 翻到点下方
+        ty = Math.max(topL, Math.min(botL, ty));
         var tx = Math.max(padL + 14, Math.min(W - padR - 14, px[idx2]));
         html.push('<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" fill="' + mm2.color + '" font-size="8" font-weight="700">' + txt + '</text>');
       };
-      tagAt(hiIdx, true);
-      if (loIdx !== hiIdx) tagAt(loIdx, false);
+      tagAt(hiIdx, true); slotMax++;
+      if (loIdx !== hiIdx) { tagAt(loIdx, false); slotMin++; }
     }
 
     var xShort = (t1 - t0) < 120;
