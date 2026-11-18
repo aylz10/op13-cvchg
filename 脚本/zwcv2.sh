@@ -589,6 +589,8 @@ while true; do
         _nowh=$(now_ms)
         if [ $(( _nowh - ${ladder_health_ms:-0} )) -ge 60000 ]; then
             ladder_health_ms=$_nowh
+            # 心跳：确认健康检查确实在执行（每分钟一行，便于排查"钩子死了没人发现"）
+            log "HEALTH tick hook_on=$ladder_hook_on puc_stat=[$(cat /sys/module/lcffix/parameters/puc_stat 2>/dev/null)]"
             ladder_health
         fi
     fi

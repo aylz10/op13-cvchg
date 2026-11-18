@@ -1,7 +1,7 @@
 id=zwcv2_lcffix
 name=恒压充电模块
-version=v1.6.1-anchor
-versionCode=25
+version=v1.6.2-skipfix
+versionCode=26
 author=枫落1911
-description=v1.6.1-anchor：puc 钩子改为**跨版本锚点自定位**——不再硬编码两份同名函数的 delta（实测每版不同：0x2654/0x26f0/0x260c/0x2698/0x2d1c/0x2f3c）与结构偏移（0x2f0/0x310/0x378），而是从唯一符号 puc2_strategy_register 里解出 v2 描述符地址 → desc+0x38 取 get_data → 再从其入口指纹解出 desc/level 偏移；任一步失败即不注册（fail-closed），可用 ladder_dup_delta 手工兜底。实测锚点解出的地址与硬编码 0x2d1c 完全一致。保留：末档改写（4500→4570）、满充票拦截、LCF kretprobe、单实例锁、钩子健康自检。
+description=v1.6.2-skipfix：修复"一条曲线不合预期就永久打死整个阶梯钩子"的错误失败模式——运行期校验失败改为跳过本次改写（可在 puc_stat 看到 skipped/skip_reason 计数与原因），只有地址级问题才 fail-closed；PUC_MAXROWS 16→32；puc_stat 扩为 8 列并打印实际 num 值；健康检查加每分钟心跳便于排查。实测原厂100W UFCS 3%→100% 32.7 分钟、尾段 vbus 9082-9143mV 零掉压、满充票拦截 92 次（LCF 全程关闭）。
 updateJson=

@@ -451,7 +451,7 @@ static atomic_t puc_calls = ATOMIC_INIT(0);
 static atomic_t puc_patch = ATOMIC_INIT(0);
 
 /* ---- P1：安全读取（OTA 偏移漂移时不得在 kprobe 上下文踩野地址）---- */
-#define PUC_MAXROWS   16
+#define PUC_MAXROWS   32
 #define PUC_MAXSAVE   256
 
 /* 注意：本内核的 Module.symvers 只有 9 个符号（手工 CRC 表），
@@ -462,12 +462,29 @@ static atomic_t puc_patch = ATOMIC_INIT(0);
 struct puc_save { unsigned long addr; u32 orig; u32 patched; };
 static struct puc_save puc_saved[PUC_MAXSAVE];
 static atomic_t puc_saved_n = ATOMIC_INIT(0);
-static atomic_t puc_poisoned = ATOMIC_INIT(0);   /* 1 = 校验失败，永久停写（fail-closed）*/
+static atomic_t puc_poisoned = ATOMIC_INIT(0);   /* 1 = 地址级校验失败，永久停写（fail-closed）*/
+/* v1.6.2：曲线"内容不合预期"时只跳过本次改写，不打死整个钩子 */
+static atomic_t puc_skipped = ATOMIC_INIT(0);
+static atomic_t puc_skip_reason = ATOMIC_INIT(0);
+static bool puc_skip_logged;
 
 static void puc_poison(const char *why)
 {
 	if (atomic_xchg(&puc_poisoned, 1) == 0)
 		pr_err("lcffix: puc disabled (%s) -> 停写；调试可写 ladder_force=1\n", why);
+}
+
+/* 运行期"这条曲线不符合预期" -> 跳过本次改写，不停写。首次打印具体原因与数值。*/
+static int puc_skip(int reason, const char *why, u32 num, u32 extra)
+{
+	atomic_inc(&puc_skipped);
+	atomic_set(&puc_skip_reason, reason);
+	if (!READ_ONCE(puc_skip_logged)) {
+		WRITE_ONCE(puc_skip_logged, true);
+		pr_info("lcffix: puc skip curve (%s) num=%u extra=%u -> 本次不改写\n",
+			why, num, extra);
+	}
+	return 0;
 }
 /* 显式清除 poison（默认 fail-closed：校验失败即永久停写，必须人工 reset）*/
 static int ladder_reset_set(const char *val, const struct kernel_param *kp)
@@ -606,35 +623,27 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		return 0;
 
 	desc = puc_rd_u64((const void *)(puc + (unsigned long)g_desc_off));
-	if (desc < KADDR_MIN || (desc & 7)) {
-		puc_poison("curve_desc ptr");
-		return 0;
-	}
+	if (desc < KADDR_MIN || (desc & 7))
+		return puc_skip(1, "curve_desc ptr", 0, (u32)desc);
 	rows = puc_rd_u64((const void *)desc);
 	num  = puc_rd_u32((const void *)(desc + 0x8));
-	if (rows < KADDR_MIN || (rows & 3) || num < 1 || num > PUC_MAXROWS) {
-		puc_poison("rows/num");
-		return 0;
-	}
+	if (rows < KADDR_MIN || (rows & 3))
+		return puc_skip(2, "rows ptr", num, (u32)rows);
+	if (num < 1 || num > PUC_MAXROWS)
+		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
 	puc_rd(buf, (const void *)rows, num * PUC_ROW_SZ);
 
 	/* 全表校验：值域 + vbat 单调不减 + 末档 flag==1 */
 	for (i = 0; i < (int)num; i++) {
 		u32 *r = &buf[i * 5];
 
-		if (r[1] < 3800 || r[1] > 4700 || r[2] > 20000 || r[0] > 12000 || (r[3] & ~7u)) {
-			puc_poison("row range");
-			return 0;
-		}
-		if (i && r[1] < buf[(i - 1) * 5 + 1]) {
-			puc_poison("row order");
-			return 0;
-		}
+		if (r[1] < 3800 || r[1] > 4700 || r[2] > 20000 || r[0] > 12000 || (r[3] & ~7u))
+			return puc_skip(4, "row range", num, r[1]);
+		if (i && r[1] < buf[(i - 1) * 5 + 1])
+			return puc_skip(5, "row order", num, r[1]);
 	}
-	if (!(buf[(num - 1) * 5 + 3] & 1u)) {
-		puc_poison("last flag bit0 not set");
-		return 0;
-	}
+	if (!(buf[(num - 1) * 5 + 3] & 1u))
+		return puc_skip(6, "last flag bit0 not set", num, buf[(num - 1) * 5 + 3]);
 
 	vbat = buf[(num - 1) * 5 + 1];
 	flg  = buf[(num - 1) * 5 + 3];
@@ -709,6 +718,10 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 	n += lcf_itoa(buf + n, g_ladder_src);
 	buf[n++] = ' ';
 	n += lcf_itoa(buf + n, g_desc_off);
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, atomic_read(&puc_skipped));
+	buf[n++] = ' ';
+	n += lcf_itoa(buf + n, atomic_read(&puc_skip_reason));
 	buf[n++] = '\n';
 	return n;
 }
@@ -716,7 +729,7 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops puc_stat_ops = { .get = puc_stat_get };
 static int puc_stat_val;
 module_param_cb(puc_stat, &puc_stat_ops, &puc_stat_val, 0444);
-MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off");
+MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
 
 static int __init lcffix_init(void)
 {

@@ -1,4 +1,4 @@
-# 恒压充电模块（KernelSU / Magisk）v1.6.1-anchor
+# 恒压充电模块（KernelSU / Magisk）v1.6.2-skipfix
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
 > 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
@@ -111,6 +111,29 @@ zwcv2_lcffix/
 ---
 
 ## 变更记录
+
+### v1.6.2-skipfix（versionCode=26）
+
+**修复：一条曲线不合预期 → 永久打死整个钩子（错误失败模式）**
+
+原厂 100W UFCS 实测发现 `puc disabled (rows/num)`：该曲线的 `num` 超出预期范围，旧实现在此 `puc_poison()`，导致**整条阶梯钩子永久停写**（`patched=0`，还看不见）。
+`rows/num` 这类**内容**异常本来就不该当成结构性问题。
+
+改为：
+
+| 失败类型 | 旧行为 | 新行为 |
+|---|---|---|
+| 地址/入口指纹（init） | poison（fail-closed） | **不变**（这是真结构性错误） |
+| `curve_desc` 指针非法 | poison | **跳过本次**（reason=1） |
+| `rows` 指针非法 | poison | 跳过（reason=2） |
+| `num` 超范围 | poison | 跳过（reason=3，并打印实际 num） |
+| 行值域异常 | poison | 跳过（reason=4，并打印该行 vbat） |
+| 行 vbat 非单调 | poison | 跳过（reason=5） |
+| 末档 flag bit0 未置 | poison | 跳过（reason=6，并打印 flag） |
+
+配套：`PUC_MAXROWS` 16→32；`puc_stat` 扩为 8 列 `calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason`；首次跳过时 `pr_info` 打印具体原因与数值（上次就是因为没打印，只能靠猜）。
+
+**健康检查心跳**：`ladder_health` 所在分支每分钟落一行 `HEALTH tick hook_on=… puc_stat=[…]`，用于确认检查是否真的在执行（此前 poison 持续 9 分钟却没有任何 `LADDER_HOOK_DEAD`，需要现场证据定位）。
 
 ### v1.6.1-anchor（versionCode=25）
 
