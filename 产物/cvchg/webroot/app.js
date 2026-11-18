@@ -959,7 +959,7 @@ function closeModal() {
     }
   }
 
-  function renderCsvSelectFromLines(lines) {
+  function renderCsvSelectFromLinesRaw(lines) {
     var csvLines = [];
     for (var i = 0; i < lines.length; i++) {
       if (lines[i].indexOf("CSV=") === 0) csvLines.push(lines[i]);
@@ -993,6 +993,106 @@ function closeModal() {
     state.csvDetail = null;
     $("csvSvg").innerHTML = "";
     return "";
+  }
+
+  // 把 CSV 列表同步到新的底部弹层；返回当前选中文件名
+  function syncCsvSheet(lines, current) {
+    var list = [], i;
+    for (i = 0; i < lines.length; i++) if (lines[i].indexOf("CSV=") === 0) list.push(lines[i].slice(4).split("|"));
+    var box = $("csvOptions");
+    if (box) {
+      box.textContent = "";
+      for (i = 0; i < list.length; i++) {
+        var nm = list[i][0], rows = list[i][1] || 0;
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mx-opt";
+        btn.setAttribute("role", "option");
+        btn.setAttribute("data-v", nm);
+        btn.setAttribute("aria-selected", nm === current ? "true" : "false");
+        btn.innerHTML = '<span class="mx-opt__check"><svg viewBox="0 0 26 26" aria-hidden="true">' +
+          '<path d="M5.061 13.464 L10.725 18.943 L20.429 7.429" fill="none" stroke="currentColor" ' +
+          'stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></svg></span>' +
+          '<span class="mx-opt__text"><span class="mx-opt__title"></span><span class="mx-opt__summary"></span></span>';
+        btn.querySelector(".mx-opt__title").textContent = nm;
+        btn.querySelector(".mx-opt__summary").textContent = rows + " 行";
+        btn.addEventListener("click", function () {
+          var v = this.getAttribute("data-v");
+          var sel = $("csvSelect");
+          if (sel) sel.value = v;
+          markCsvSelected();
+          closeCsvSheet();
+          loadCsvData(v);
+        });
+        box.appendChild(btn);
+      }
+    }
+    var lbl = $("csvSelectValue");
+    if (lbl) lbl.textContent = current || "—";
+    var sm = $("csvSelectSummary");
+    if (sm) {
+      var cur = null;
+      for (i = 0; i < list.length; i++) if (list[i][0] === current) cur = list[i];
+      sm.textContent = cur ? (cur[1] || 0) + " 行 · 共 " + list.length + " 份会话" : "选择要绘制的 CSV 记录";
+    }
+    return current || "";
+  }
+
+  function markCsvSelected() {
+    var sel = $("csvSelect");
+    var cur = sel ? sel.value : "";
+    var box = $("csvOptions");
+    if (!box) return;
+    var opts = box.children;
+    for (var i = 0; i < opts.length; i++) {
+      opts[i].setAttribute("aria-selected", opts[i].getAttribute("data-v") === cur ? "true" : "false");
+    }
+    if ($("csvSelectValue")) $("csvSelectValue").textContent = cur || "—";
+  }
+
+  var csvSheetBusy = false;
+  function openCsvSheet() {
+    if (csvSheetBusy) return;
+    var layer = $("csvSheet");
+    if (!layer || !$("csvOptions").children.length) { toast("暂无充电会话记录"); return; }
+    var sheet = layer.querySelector(".mx-sheet");
+    markCsvSelected();
+    layer.hidden = false;
+    $("csvSelectTrigger").setAttribute("aria-expanded", "true");
+    document.documentElement.classList.add("modal-open");
+    var started = false;
+    function startAnim() {
+      if (started) return;
+      started = true;
+      layer.classList.add("is-open");
+      sheet.classList.add("is-in");
+      var cur = $("csvOptions").querySelector('[aria-selected="true"]');
+      if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "center" });
+    }
+    requestAnimationFrame(function () { requestAnimationFrame(startAnim); });
+    setTimeout(startAnim, 32);   // 兜底：页面在后台时 rAF 不触发，避免弹层永远停在屏幕外
+  }
+  function closeCsvSheet() {
+    var layer = $("csvSheet");
+    if (!layer || layer.hidden || csvSheetBusy) return;
+    csvSheetBusy = true;
+    var sheet = layer.querySelector(".mx-sheet");
+    sheet.classList.remove("is-in");
+    sheet.classList.add("is-out");
+    layer.classList.remove("is-open");
+    setTimeout(function () {
+      layer.hidden = true;
+      sheet.classList.remove("is-out");
+      document.documentElement.classList.remove("modal-open");
+      if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "false");
+      csvSheetBusy = false;
+    }, 270);
+  }
+
+  function renderCsvSelectFromLines(lines) {
+    var v = renderCsvSelectFromLinesRaw(lines);
+    syncCsvSheet(lines, v);
+    return v;
   }
 
   async function loadDiag(includeCsvChart) {
@@ -2083,6 +2183,16 @@ function closeModal() {
 
     $("csvSelect").addEventListener("change", function () {
       loadCsvData(this.value);
+    });
+    $("csvSelectTrigger").addEventListener("click", openCsvSheet);
+    $("csvSelectTrigger").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openCsvSheet(); }
+    });
+    $("csvSheet").addEventListener("click", function (e) {
+      if (e.target.hasAttribute("data-close")) closeCsvSheet();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !$("csvSheet").hidden) closeCsvSheet();
     });
 
     $("openCsvDetailBtn").addEventListener("click", openCsvModal);

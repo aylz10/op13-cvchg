@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <link rel="stylesheet" href="style.css?v=10">
+  <link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -140,7 +140,19 @@
           </div>
         </div>
         <div class="csv-toolbar">
-          <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话"></select>
+          <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话" hidden></select>
+          <button type="button" class="mx-row" id="csvSelectTrigger" aria-haspopup="dialog" aria-expanded="false">
+            <span class="mx-row__center">
+              <span class="mx-row__title">当前会话</span>
+              <span class="mx-row__summary" id="csvSelectSummary">选择要绘制的 CSV 记录</span>
+            </span>
+            <span class="mx-row__end">
+              <span class="mx-row__value" id="csvSelectValue">—</span>
+              <svg class="mx-chevron" width="10" height="16" viewBox="0 0 10 16" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" clip-rule="evenodd" d="M1.65 1.469C1.929 1.19 2.381 1.19 2.66 1.469L8.721 7.53C9 7.809 9 8.261 8.721 8.54L2.66 14.601C2.381 14.88 1.929 14.88 1.65 14.601C1.371 14.322 1.371 13.87 1.65 13.591L7.205 8.035L1.65 2.479C1.371 2.2 1.371 1.748 1.65 1.469Z"/>
+              </svg>
+            </span>
+          </button>
         </div>
         <div class="csv-stats" id="csvStats">
           <span>点数 —</span>
@@ -573,6 +585,17 @@
   </nav>
 
   <!-- MIUIX CSV 会话曲线详细分析弹窗 -->
+  <div class="mx-sheet-layer" id="csvSheet" hidden>
+    <div class="mx-sheet-dim" data-close></div>
+    <div class="mx-sheet" role="dialog" aria-modal="true" aria-labelledby="csvSheetTitle">
+      <h2 class="mx-sheet__title" id="csvSheetTitle">选择充电会话</h2>
+      <div class="mx-sheet__options" id="csvOptions" role="listbox"></div>
+      <div class="mx-sheet__actions">
+        <button type="button" class="mx-btn" data-close>关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-backdrop csv-modal-backdrop" id="csvModalBackdrop" hidden>
     <div class="miuix-dialog csv-modal-sheet" role="dialog" aria-modal="true" aria-labelledby="csvModalTitle">
       <div class="csv-modal-head">
@@ -624,6 +647,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=21"></script>
+  <script src="app.js?v=22"></script>
 </body>
 </html>
