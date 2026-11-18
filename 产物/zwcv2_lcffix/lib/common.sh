@@ -510,7 +510,7 @@ conf_parse_file() {
     if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=10; fi
     # 0 = auto（关闭静态钳位，交由运行期塌陷闭环）；2000..5000 = 静态硬顶
     if [ "$FULL_HOOK_MV" -lt 4400 ] || [ "$FULL_HOOK_MV" -gt 4600 ]; then FULL_HOOK_MV=4560; fi
-    if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 450 ]; then FULL_HOOK_MAX_TEMP=420; fi
+    if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 500 ]; then FULL_HOOK_MAX_TEMP=420; fi
 
     # 跨键规则（必须在整份 conf 解析完之后执行，避免键序影响）
     #  a) FV_MAX(框架满充点) 必须 >= 模块恒压目标，否则框架会在 SETPOINT 之下先判满（基线 bug）
