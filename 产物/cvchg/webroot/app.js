@@ -1644,6 +1644,21 @@ function closeModal() {
     wrap.addEventListener("touchcancel", end, { passive: true });
   }
 
+  // 部分 Android WebView 对非 <a> 元素的 :active 不即时生效，补 is-pressed
+  (function bindNavPress() {
+    var items = document.querySelectorAll(".nav-item");
+    for (var i = 0; i < items.length; i++) {
+      (function (btn) {
+        function on() { btn.classList.add("is-pressed"); }
+        function off() { btn.classList.remove("is-pressed"); }
+        btn.addEventListener("pointerdown", on, { passive: true });
+        ["pointerup", "pointercancel", "pointerleave", "blur"].forEach(function (t) {
+          btn.addEventListener(t, off, { passive: true });
+        });
+      })(items[i]);
+    }
+  })();
+
   // 首次触摸时尝试进入全屏（隐藏状态栏/任务栏）；WebView 不支持则静默失败
   function tryFullscreen() {
     try {

@@ -1360,10 +1360,39 @@ body.modal-open::-webkit-scrollbar {
 .nav-item.active svg { transform: translate3d(0,-1px,0) scale(1.12); }
 @media (prefers-reduced-motion: reduce) { .tab-panel.active { animation: none; } .nav-item svg { transition: none; } }
 
-/* ===== 导航选中胶囊：覆盖整个按钮（与历史实现一致） ===== */
+/* ===== 底部导航 · MD3（数值照抄 Hybrid Mount MD3 皮肤） ===== */
 .nav-item {
-  border-radius: 999px;
-  transition: background .18s ease, color .18s ease;
+  position: relative;
+  border-radius: 16px;                 /* --radius-lg */
+  background: transparent;
+  -webkit-tap-highlight-color: transparent;
+  /* 按下收缩 / 松手 200ms 弹回 */
+  transition: transform .2s cubic-bezier(.4, 0, .2, 1), color .2s cubic-bezier(.4, 0, .2, 1);
 }
-.nav-item.active { background: var(--mx-primary-tint); color: var(--mx-primary-text); }
+.nav-item:active,
+.nav-item.is-pressed { transform: scale(.96); }
+
+/* 胶囊指示块：32x32 圆 -> 56x32 胶囊，宽度过渡 .2s */
+.nav-item::before {
+  content: "";
+  position: absolute;
+  inset: 3px 2px;                     /* 整块按钮 = 包住图标+文字的大胶囊 */
+  border-radius: 999px;
+  background: transparent;
+  opacity: 0;
+  transform: scale(.9);
+  transition: opacity .2s ease, transform .2s ease, background-color .2s ease;
+  z-index: 0;
+}
+.nav-item.active::before {
+  opacity: 1;
+  transform: scale(1);
+  background: var(--mx-primary-tint);
+}
+.nav-item > svg, .nav-item > span:not(.nav-item__ind) { position: relative; z-index: 1; }
+.nav-item.active { background: transparent; color: var(--mx-primary-text); }
 .nav-item__ind { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .nav-item { transition-duration: .01ms; }
+  .nav-item:active, .nav-item.is-pressed { transform: none; }
+}
