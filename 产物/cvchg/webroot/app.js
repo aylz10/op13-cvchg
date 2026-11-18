@@ -763,7 +763,6 @@ function closeModal() {
     $("ladderState").textContent = ladderStateText(d);
     var soh = String(d.BATT_SOH || "").split("|")[0];
     $("battSoh").textContent = soh && soh !== "0" ? soh + " %" : "—";
-    $("battCap").textContent = (d.BATT_RM || "—") + " / " + (d.BATT_FCC || "—") + " mAh";
     setSwitch("ladderSwitch", d.LADDER_HOOK === "1");
     setSwitch("fullHookSwitch", d.FULL_HOOK === "1");
     $("ladderSwitch").disabled = d.HOOK_LOADED !== "1";
@@ -1375,16 +1374,6 @@ function closeModal() {
       var ly = py > padT + 14 ? (py - 6) : (py + 12);
       html.push('<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="3" fill="' + metaObj.color + '" stroke="var(--mx-surface)" stroke-width="1.2"/>');
       html.push('<text x="' + lx.toFixed(1) + '" y="' + ly.toFixed(1) + '" text-anchor="middle" fill="' + metaObj.color + '" font-size="9.5" font-weight="700">' + valText + '</text>');
-    }
-    pushExtremumTag(leftDom.maxIdx, leftMeta, "峰 ");
-    if (leftDom.min < leftDom.max && Math.abs(plotPts[leftDom.maxIdx].x - plotPts[leftDom.minIdx].x) > 48) {
-      pushExtremumTag(leftDom.minIdx, leftMeta, "谷 ");
-    }
-    if (leftMeta.key !== "temp" && state.csvSeries.temp && domains.temp) {
-      var tIdx = domains.temp.maxIdx;
-      if (Math.abs(plotPts[tIdx].x - plotPts[leftDom.maxIdx].x) > 36) {
-        pushExtremumTag(tIdx, CSV_SERIES_META[2], "");
-      }
     }
 
     html.push('<g id="csvScrubGroup"></g>');

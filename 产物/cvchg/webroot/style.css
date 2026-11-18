@@ -698,7 +698,6 @@ html, body {
   display: none;
   position: sticky;
   bottom: calc(78px + var(--bottom-inset));
-  display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -991,6 +990,8 @@ body.modal-open::-webkit-scrollbar {
   overscroll-behavior: contain;
 }
 .csv-modal-sheet {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
   width: 100%;
   max-width: 520px;
   max-height: calc(100dvh - 24px);
@@ -1205,3 +1206,5 @@ body.modal-open::-webkit-scrollbar {
   color: var(--mx-text-muted);
   word-break: break-word;
 }
+
+.csv-modal-sheet::-webkit-scrollbar { width: 0; height: 0; display: none; }
