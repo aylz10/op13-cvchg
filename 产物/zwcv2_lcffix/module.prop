@@ -1,7 +1,0 @@
-id=zwcv2_lcffix
-name=恒压充电模块
-version=v1.7.0-nolcf
-versionCode=28
-author=枫落1911
-description=v1.7.0-nolcf：移除 LCF kretprobe（实测 full_hook 完全覆盖其作用：LCF 关闭 + full_hook 开启，原厂100W UFCS 3%→100% 32.7 分钟、尾段 vbus 9082-9143mV 零掉压、满充票拦截 92 次），内核模块从三钩子简化为两钩子（阶梯末档改写 + 满充票拦截）；FULL_HOOK_MAX_TEMP 默认 420→500 补上 LCF 删除后 42-50℃ 的空窗；WebUI 移除 LCF 卡片，改为两个钩子开关 + 阶梯钩子重置按钮，新增 FULL_HOOK_MAX_TEMP / RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 三个可调参数。
-updateJson=

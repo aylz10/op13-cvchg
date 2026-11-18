@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================================
-# build.sh —— 编译 lcffix.ko、同步至模块目录并可选打包模块 zip
+# build.sh —— 编译 cvchg.ko、同步至模块目录并可选打包模块 zip
 #
 #   用法：
-#     ./build.sh                       # 编译 lcffix.c 并同步到 产物/zwcv2_lcffix/bin/lcffix.ko
-#     ./build.sh --pack                # 编译并打包 产物/zwcv2_lcffix-<version>.zip
+#     ./build.sh                       # 编译 cvchg.c 并同步到 产物/cvchg/bin/cvchg.ko
+#     ./build.sh --pack                # 编译并打包 产物/cvchg-<version>.zip
 #     ./build.sh --pack-only           # 仅打包模块 zip（不重新编译内核模块）
-#     ./build.sh mymod.c [--pack]      # 编译同目录其它 .c（若非 lcffix.c 则仅输出 产物/<mod>.ko）
+#     ./build.sh mymod.c [--pack]      # 编译同目录其它 .c（若非 cvchg.c 则仅输出 产物/<mod>.ko）
 #
 #   环境变量：
-#     EXTRA_SYMVERS=./lcffix.symvers   # 默认自动匹配 <脚本目录>/<模块名>.symvers（若存在）
-#     ZIP_NAME=zwcv2_lcffix-v1.4.2-timer.zip  # 可选覆盖导出 zip 文件名
+#     EXTRA_SYMVERS=./cvchg.symvers   # 默认自动匹配 <脚本目录>/<模块名>.symvers（若存在）
+#     ZIP_NAME=cvchg-v1.4.2-timer.zip  # 可选覆盖导出 zip 文件名
 # ============================================================================
 set -eo pipefail
 
@@ -19,7 +19,7 @@ REPO_ROOT="$(cd "$HERE/.." && pwd)"
 : "${KB:=${KB:-/path/to/kernel_build}}"
 : "${KT:=$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13}"
 : "${OUT:=$REPO_ROOT/产物}"
-: "${MODPKG:=$OUT/zwcv2_lcffix}"
+: "${MODPKG:=$OUT/cvchg}"
 
 DO_BUILD=1
 DO_PACK=0
@@ -41,7 +41,7 @@ for arg in "$@"; do
     esac
 done
 
-[ -n "$SRC_FILE" ] || SRC_FILE=lcffix.c
+[ -n "$SRC_FILE" ] || SRC_FILE=cvchg.c
 MODNAME="$(basename "$SRC_FILE" .c)"
 BUILD="$HERE/_build_$MODNAME"
 
@@ -119,20 +119,20 @@ PY
     echo "   $OUT/$MODNAME.ko  ($(stat -c%s "$OUT/$MODNAME.ko") B)"
     md5sum "$OUT/$MODNAME.ko"
 
-    if [ "$MODNAME" = "lcffix" ] && [ -d "$MODPKG/bin" ]; then
-        cp -f "$OUT/$MODNAME.ko" "$MODPKG/bin/lcffix.ko"
-        chmod 0755 "$MODPKG/bin/lcffix.ko"
-        echo "   已同步 -> $MODPKG/bin/lcffix.ko"
-        cmp -s "$OUT/$MODNAME.ko" "$MODPKG/bin/lcffix.ko" || { echo "同步校验失败" >&2; exit 1; }
+    if [ "$MODNAME" = "cvchg" ] && [ -d "$MODPKG/bin" ]; then
+        cp -f "$OUT/$MODNAME.ko" "$MODPKG/bin/cvchg.ko"
+        chmod 0755 "$MODPKG/bin/cvchg.ko"
+        echo "   已同步 -> $MODPKG/bin/cvchg.ko"
+        cmp -s "$OUT/$MODNAME.ko" "$MODPKG/bin/cvchg.ko" || { echo "同步校验失败" >&2; exit 1; }
     fi
 fi
 
 if [ "$DO_PACK" = "1" ]; then
     [ -d "$MODPKG" ] || { echo "找不到模块目录: $MODPKG" >&2; exit 2; }
     [ -x /usr/bin/zip ] || { echo "找不到 /usr/bin/zip" >&2; exit 2; }
-    if [ -f "$HERE/zwcv2.sh" ] && [ -f "$MODPKG/bin/zwcv2.sh" ]; then
-        cmp -s "$HERE/zwcv2.sh" "$MODPKG/bin/zwcv2.sh" || {
-            echo "错误: 脚本/zwcv2.sh 与 产物/zwcv2_lcffix/bin/zwcv2.sh 不一致，拒绝打包" >&2
+    if [ -f "$HERE/cvchg.sh" ] && [ -f "$MODPKG/bin/cvchg.sh" ]; then
+        cmp -s "$HERE/cvchg.sh" "$MODPKG/bin/cvchg.sh" || {
+            echo "错误: 脚本/cvchg.sh 与 产物/cvchg/bin/cvchg.sh 不一致，拒绝打包" >&2
             exit 1
         }
     fi
@@ -143,7 +143,7 @@ if [ "$DO_PACK" = "1" ]; then
         "$MODPKG/uninstall.sh" \
         "$MODPKG/customize.sh" \
         "$MODPKG/bin/watchdog.sh" \
-        "$MODPKG/bin/zwcv2.sh" \
+        "$MODPKG/bin/cvchg.sh" \
         "$MODPKG/bin/webui.sh"; do
         [ -f "$shf" ] && sh -n "$shf"
     done
@@ -152,7 +152,7 @@ if [ "$DO_PACK" = "1" ]; then
     fi
     VER="$(awk -F= '$1=="version"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
     [ -n "$VER" ] || VER=v1.4.2-timer
-    [ -n "$ZIP_NAME" ] || ZIP_NAME="zwcv2_lcffix-${VER}.zip"
+    [ -n "$ZIP_NAME" ] || ZIP_NAME="cvchg-${VER}.zip"
     echo ""
     echo "== 打包模块 $ZIP_NAME =="
     cd "$MODPKG"

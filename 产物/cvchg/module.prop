@@ -1,0 +1,7 @@
+id=cvchg
+name=恒压充电控制
+version=v1.8.0-cvchg
+versionCode=29
+author=枫落1911
+description=v1.8.0-cvchg：模块更名为 cvchg（原名 zwcv2_lcffix，lcffix 机制已删除故改名）。架构：用户态 PID 恒压控流 + 温控折线 + 三层电压保护 + 高温交还原厂；内核两个 kprobe（阶梯末档 4500→4570 改写、满充票拦截）。实测原厂100W UFCS 3%→100% 32.7 分钟、尾段 vbus 9082-9143mV 零掉压、满充票拦截 92 次。新增起始粗调段（RAMP_COARSE_MA/RAMP_COARSE_BELOW_PCT）修复 v1.5.0 起的爬升慢回归。
+updateJson=

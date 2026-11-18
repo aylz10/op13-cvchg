@@ -82,7 +82,7 @@ static void puc_restore_all(void);
  * fail-safe：
  *   - 默认 full_hook=0，必须用户态显式写 1；
  *   - 若签名与预期不符（client 不是字符串），只累加 full_seen、不修改任何寄存器；
- *   - 真正的电压收口仍由用户态负责（zwcv2.sh 的 FULL_HOOK_MV / FAILSAFE），
+ *   - 真正的电压收口仍由用户态负责（cvchg.sh 的 FULL_HOOK_MV / FAILSAFE），
  *     warm（≥42℃）由用户态把 full_hook 置 0 交还内核。
  * ==========================================================================*/
 static bool full_hook;
@@ -128,7 +128,7 @@ static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 			regs->regs[2] = 0;			/* en = 0 */
 			atomic_inc(&full_blocked);
 			if (READ_ONCE(full_debug))
-				pr_info("lcffix: block CHG_FULL_VOTER (en->0)\n");
+				pr_info("cvchg: block CHG_FULL_VOTER (en->0)\n");
 		}
 		return 0;
 	}
@@ -138,7 +138,7 @@ static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 			regs->regs[3] = 0;			/* val = 0 */
 			atomic_inc(&full_blocked);
 			if (READ_ONCE(full_debug))
-				pr_info("lcffix: block CHG_FULL_COOL_VOTER (val->0)\n");
+				pr_info("cvchg: block CHG_FULL_COOL_VOTER (val->0)\n");
 		}
 	}
 	return 0;
@@ -172,7 +172,7 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
 
 /* ============================================================================
  * 阶梯表运行期改写参数（见下方 puc_kp：离线 RE 确定的注入点）
- *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 zwcv2.sh 在 ENGAGE 后开启）
+ *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 cvchg.sh 在 ENGAGE 后开启）
  *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；合法 4400..4600）
  *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
  * ==========================================================================*/
@@ -243,7 +243,7 @@ static int ladder_dup_delta;       /* 非 0 = 手工指定 delta（兜底/调试
 module_param(ladder_dup_delta, int, 0644);
 MODULE_PARM_DESC(ladder_dup_delta, "manual dup delta for puc_strategy_get_data (0 = auto anchor)");
 
-static u32 lcf_rd32(unsigned long a)
+static u32 cv_rd32(unsigned long a)
 {
 	u32 v = 0;
 
@@ -252,7 +252,7 @@ static u32 lcf_rd32(unsigned long a)
 }
 
 /* adrp Xd, imm ; add Xd, Xd, #imm12 -> 绝对地址 */
-static unsigned long lcf_adrp_add(unsigned long pc, u32 adrp, u32 add)
+static unsigned long cv_adrp_add(unsigned long pc, u32 adrp, u32 add)
 {
 	long immhi = (long)((adrp >> 5) & 0x7FFFFu);
 	long immlo = (long)((adrp >> 29) & 0x3u);
@@ -264,13 +264,13 @@ static unsigned long lcf_adrp_add(unsigned long pc, u32 adrp, u32 add)
 	return (pc & ~0xFFFUL) + (unsigned long)imm + (unsigned long)((add >> 10) & 0xFFFu);
 }
 
-static unsigned long lcf_anchor_desc(unsigned long fn)
+static unsigned long cv_anchor_desc(unsigned long fn)
 {
 	u32 w[8];
 	int i;
 
 	for (i = 0; i < 8; i++)
-		w[i] = lcf_rd32(fn + i * 4);
+		w[i] = cv_rd32(fn + i * 4);
 	for (i = 0; i + 1 < 8; i++) {
 		if ((w[i] & 0x9F000000u) != 0x90000000u)		/* adrp */
 			continue;
@@ -280,19 +280,19 @@ static unsigned long lcf_anchor_desc(unsigned long fn)
 			continue;
 		if ((w[i] & 0x1Fu) != ((w[i + 1] >> 5) & 0x1Fu))/* Rn == Rd */
 			continue;
-		return lcf_adrp_add(fn + i * 4, w[i], w[i + 1]);
+		return cv_adrp_add(fn + i * 4, w[i], w[i + 1]);
 	}
 	return 0;
 }
 
 /* 在 get_data 入口 64 条指令内找 ldr x,[x0,#imm] + ldr w,[xM,#imm+8] */
-static bool lcf_fingerprint(unsigned long fn, int *desc_off, int *level_off)
+static bool cv_fingerprint(unsigned long fn, int *desc_off, int *level_off)
 {
 	u32 w[64];
 	int i, j;
 
 	for (i = 0; i < 64; i++)
-		w[i] = lcf_rd32(fn + i * 4);
+		w[i] = cv_rd32(fn + i * 4);
 	for (i = 0; i < 64; i++) {
 		int o1;
 
@@ -318,13 +318,13 @@ static bool lcf_fingerprint(unsigned long fn, int *desc_off, int *level_off)
 }
 
 /* 行步长指纹：函数体内应出现 mov w?,#0x14 */
-static bool lcf_has_stride(unsigned long fn)
+static bool cv_has_stride(unsigned long fn)
 {
 	u32 w[64];
 	int i;
 
 	for (i = 0; i < 64; i++)
-		w[i] = lcf_rd32(fn + i * 4);
+		w[i] = cv_rd32(fn + i * 4);
 	for (i = 0; i < 64; i++)
 		if ((w[i] & 0xFF800000u) == 0x52800000u && ((w[i] >> 5) & 0xFFFFu) == 0x14u)
 			return true;
@@ -332,46 +332,46 @@ static bool lcf_has_stride(unsigned long fn)
 }
 
 /* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功 */
-static int lcf_resolve_puc(void)
+static int cv_resolve_puc(void)
 {
 	struct kprobe anchor = { .symbol_name = "puc2_strategy_register" };
 	unsigned long an, desc, gd;
 	int doff = 0, loff = 0;
 
 	if (register_kprobe(&anchor)) {
-		pr_err("lcffix: anchor puc2_strategy_register 不可解析\n");
+		pr_err("cvchg: anchor puc2_strategy_register 不可解析\n");
 		return -ENOENT;
 	}
 	an = (unsigned long)anchor.addr;
 	unregister_kprobe(&anchor);
 
-	desc = lcf_anchor_desc(an);
+	desc = cv_anchor_desc(an);
 	if (!desc) {
-		pr_err("lcffix: anchor desc 解码失败\n");
+		pr_err("cvchg: anchor desc 解码失败\n");
 		return -EINVAL;
 	}
 	gd = puc_rd_u64((const void *)(desc + 0x38));
 	if (gd < KADDR_MIN || (gd & 3)) {
-		pr_err("lcffix: anchor get_data 指针非法 %#lx\n", gd);
+		pr_err("cvchg: anchor get_data 指针非法 %#lx\n", gd);
 		return -EINVAL;
 	}
-	if (!puc_entry_ok(lcf_rd32(gd))) {
-		pr_err("lcffix: anchor get_data 入口指纹不符 %#lx\n", gd);
+	if (!puc_entry_ok(cv_rd32(gd))) {
+		pr_err("cvchg: anchor get_data 入口指纹不符 %#lx\n", gd);
 		return -EINVAL;
 	}
-	if (!lcf_fingerprint(gd, &doff, &loff)) {
-		pr_err("lcffix: 结构偏移指纹未匹配\n");
+	if (!cv_fingerprint(gd, &doff, &loff)) {
+		pr_err("cvchg: 结构偏移指纹未匹配\n");
 		return -EINVAL;
 	}
-	if (!lcf_has_stride(gd)) {
-		pr_err("lcffix: 行步长指纹未匹配\n");
+	if (!cv_has_stride(gd)) {
+		pr_err("cvchg: 行步长指纹未匹配\n");
 		return -EINVAL;
 	}
 	g_puc_addr = gd;
 	g_desc_off = doff;
 	g_level_off = loff;
 	g_ladder_src = 1;
-	pr_info("lcffix: anchor ok get_data=%px desc_off=%#x level_off=%#x\n",
+	pr_info("cvchg: anchor ok get_data=%px desc_off=%#x level_off=%#x\n",
 		(void *)gd, g_desc_off, g_level_off);
 	return 0;
 }
@@ -400,7 +400,7 @@ static bool puc_skip_logged;
 static void puc_poison(const char *why)
 {
 	if (atomic_xchg(&puc_poisoned, 1) == 0)
-		pr_err("lcffix: puc disabled (%s) -> 停写；调试可写 ladder_force=1\n", why);
+		pr_err("cvchg: puc disabled (%s) -> 停写；调试可写 ladder_force=1\n", why);
 }
 
 /* 运行期"这条曲线不符合预期" -> 跳过本次改写，不停写。首次打印具体原因与数值。*/
@@ -410,7 +410,7 @@ static int puc_skip(int reason, const char *why, u32 num, u32 extra)
 	atomic_set(&puc_skip_reason, reason);
 	if (!READ_ONCE(puc_skip_logged)) {
 		WRITE_ONCE(puc_skip_logged, true);
-		pr_info("lcffix: puc skip curve (%s) num=%u extra=%u -> 本次不改写\n",
+		pr_info("cvchg: puc skip curve (%s) num=%u extra=%u -> 本次不改写\n",
 			why, num, extra);
 	}
 	return 0;
@@ -424,7 +424,7 @@ static int ladder_reset_set(const char *val, const struct kernel_param *kp)
 		return ret;
 	if (v) {
 		atomic_set(&puc_poisoned, 0);
-		pr_info("lcffix: puc poison cleared by user\n");
+		pr_info("cvchg: puc poison cleared by user\n");
 	}
 	return 0;
 }
@@ -495,7 +495,7 @@ static void puc_restore_all(void)
 			continue;
 		/* N8：只有"当前值仍是我写进去的那个"才回写，避免写到已释放/被复用的内存 */
 		if (puc_rd_u32((const void *)puc_saved[i].addr) != puc_saved[i].patched) {
-			pr_warn("lcffix: restore skip %px (value changed)\n", (void *)puc_saved[i].addr);
+			pr_warn("cvchg: restore skip %px (value changed)\n", (void *)puc_saved[i].addr);
 			puc_saved[i].addr = 0;
 			continue;
 		}
@@ -505,7 +505,7 @@ static void puc_restore_all(void)
 	}
 	atomic_set(&puc_saved_n, 0);
 	if (done)
-		pr_info("lcffix: ladder table restored (%d rows)\n", done);
+		pr_info("cvchg: ladder table restored (%d rows)\n", done);
 }
 
 /* ladder_hook 参数：写 1 重新允许改写（并清 poison），写 0 恢复原表 */
@@ -579,7 +579,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	want = READ_ONCE(ladder_vbat);
 
 	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
-		pr_info("lcffix: puc num=%u last=[%u %u %u %u]\n", num,
+		pr_info("cvchg: puc num=%u last=[%u %u %u %u]\n", num,
 			buf[(num - 1) * 5], vbat, buf[(num - 1) * 5 + 2], flg);
 
 	/* (1) 末档：抬 target_vbat（解除 curve exit）*/
@@ -589,7 +589,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		puc_save_orig(a, vbat, (u32)want);
 		WRITE_ONCE(*(u32 *)a, (u32)want);
 		atomic_inc(&puc_patch);
-		pr_info("lcffix: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
+		pr_info("cvchg: puc last row vbat %u -> %d (num=%u)\n", vbat, want, num);
 	}
 
 	return 0;
@@ -660,7 +660,7 @@ static int puc_stat_val;
 module_param_cb(puc_stat, &puc_stat_ops, &puc_stat_val, 0444);
 MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
 
-static int __init lcffix_init(void)
+static int __init cvchg_init(void)
 {
 	int ret;
 
@@ -669,13 +669,13 @@ static int __init lcffix_init(void)
 		puc_kp.symbol_name = "puc_strategy_get_data";
 		puc_kp.offset = (unsigned int)ladder_dup_delta;
 		g_ladder_src = 2;
-		pr_warn("lcffix: 使用手工 delta %#x\n", ladder_dup_delta);
-	} else if (lcf_resolve_puc() == 0 && g_puc_addr) {
+		pr_warn("cvchg: 使用手工 delta %#x\n", ladder_dup_delta);
+	} else if (cv_resolve_puc() == 0 && g_puc_addr) {
 		puc_kp.symbol_name = NULL;
 		puc_kp.offset = 0;
 		puc_kp.addr = (kprobe_opcode_t *)g_puc_addr;
 	} else {
-		pr_err("lcffix: 跨版本锚点解析失败，puc 阶梯改写不启用（fail-closed）\n");
+		pr_err("cvchg: 跨版本锚点解析失败，puc 阶梯改写不启用（fail-closed）\n");
 		goto puc_skip;
 	}
 
@@ -684,10 +684,10 @@ static int __init lcffix_init(void)
 		puc_kp_ok = true;
 		if (!puc_entry_ok((u32)puc_kp.opcode))
 			puc_poison("entry prologue mismatch");
-		pr_info("lcffix: puc kprobe @ %px (src=%d desc_off=%#x, hook=%d vbat=%d)\n",
+		pr_info("cvchg: puc kprobe @ %px (src=%d desc_off=%#x, hook=%d vbat=%d)\n",
 			puc_kp.addr, g_ladder_src, g_desc_off, ladder_hook, ladder_vbat);
 	} else {
-		pr_warn("lcffix: register_kprobe(puc) -> %d\n", ret);
+		pr_warn("cvchg: register_kprobe(puc) -> %d\n", ret);
 	}
 puc_skip:;
 
@@ -695,23 +695,23 @@ puc_skip:;
 	ret = register_kprobe(&vote_kp);
 	if (!ret) {
 		vote_kp_ok = true;
-		pr_info("lcffix: vote kprobe @ %px (full_hook=%d)\n", vote_kp.addr, full_hook);
+		pr_info("cvchg: vote kprobe @ %px (full_hook=%d)\n", vote_kp.addr, full_hook);
 	} else {
-		pr_warn("lcffix: register_kprobe(vote) -> %d (full_hook 不可用)\n", ret);
+		pr_warn("cvchg: register_kprobe(vote) -> %d (full_hook 不可用)\n", ret);
 	}
 
 	/* 两个钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
 	if (!puc_kp_ok && !vote_kp_ok) {
-		pr_err("lcffix: 两个钩子都未注册成功，拒绝加载\n");
+		pr_err("cvchg: 两个钩子都未注册成功，拒绝加载\n");
 		return -ENOENT;
 	}
 
-	pr_info("lcffix: ready (puc=%d vote=%d) —— 写 ladder_hook/full_hook=1 才生效\n",
+	pr_info("cvchg: ready (puc=%d vote=%d) —— 写 ladder_hook/full_hook=1 才生效\n",
 		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0);
 	return 0;
 }
 
-static void __exit lcffix_exit(void)
+static void __exit cvchg_exit(void)
 {
 	WRITE_ONCE(full_hook, false);
 	WRITE_ONCE(ladder_hook, false);
@@ -725,12 +725,12 @@ static void __exit lcffix_exit(void)
 		unregister_kprobe(&vote_kp);
 		vote_kp_ok = false;
 	}
-	pr_info("lcffix: unloaded (full_seen=%d full_blocked=%d puc_calls=%d puc_patched=%d)\n",
+	pr_info("cvchg: unloaded (full_seen=%d full_blocked=%d puc_calls=%d puc_patched=%d)\n",
 		atomic_read(&full_seen), atomic_read(&full_blocked),
 		atomic_read(&puc_calls), atomic_read(&puc_patch));
 }
 
-module_init(lcffix_init);
-module_exit(lcffix_exit);
+module_init(cvchg_init);
+module_exit(cvchg_exit);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("OnePlus 13 CV charge helper: ladder endpoint rewrite + full-vote block");

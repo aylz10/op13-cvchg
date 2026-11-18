@@ -1,7 +1,7 @@
 # 恒压充电模块（KernelSU / Magisk）v1.6.3-ramp
 
 > 适用设备：一加 13（PJZ110 / ColorOS 16–17 / 内核 6.6.118 / KernelSU）
-> 用户态 votable 控制器 + `lcffix.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
+> 用户态 votable 控制器 + `cvchg.ko` 内核辅助，不刷分区、不改 dtbo、不注入目标进程代码。
 
 ---
 
@@ -25,15 +25,15 @@
    - `FAILSAFE=4575 mV` 对全协议保持一致（不会因 PPS 的 `4480 mV` 目标降低锁存门限）。连续 `FAILSAFE_HOLD_TICKS=3` 拍达标后置 `CHG_DISABLE=1` 锁存，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`，校验要求 `<= WARN_ZONE`）或物理拔线恢复；**锁存优先级高于高温退出**。
    - `CV_ONLY`：`SOC >= 85%` 或单芯 `>= 4560 mV`（PPS 按 `4480 mV`）起只降不升。
    - `TIMER_RESET`（仅 UFCS `15`，禁止对 PPS `8` 触发）：按 `TIMER_RESET_INTERVAL=180s` 触发 `mmi` 脉冲（默认 `2000ms`），复位后含重协商等待与 `renegotiate_until_ms` 宽限检测，避免重协商瞬间被误判为 `BUS_DROP`。
-   - **安全兜底与非阻塞提示**：`enforce_protocol_safety()` 仅禁止三协议同时关闭（自动兜底 `PPS_ENABLE=1`），不再阻止单独关闭 `UFCS_ENABLE`；`lcffix.ko` 仅提供 UFCS 满电防断充钩子，非高温态若 `UFCS_ENABLE=1` 且 `lcffix` 未启用时仅在 WebUI 提示 `LCF_WARN`。
+   - **安全兜底与非阻塞提示**：`enforce_protocol_safety()` 仅禁止三协议同时关闭（自动兜底 `PPS_ENABLE=1`），不再阻止单独关闭 `UFCS_ENABLE`；`cvchg.ko` 仅提供 UFCS 满电防断充钩子，非高温态若 `UFCS_ENABLE=1` 且 `cvchg` 未启用时仅在 WebUI 提示 `LCF_WARN`。
 
 4. **公共库与 MIUIX WebUI（全部 40 项参数）**
    - `lib/common.sh` 统一封装 `VOT_NODES`（9 个活动节点：`UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE`）/`STOCK_HANDOVER_NODES`（3 个仅做交接防御清理的遗留/原厂节点：`VOOC_CURR WIRED_FCC WIRED_ICL`）、`sync_protocol_disables`、`enforce_protocol_safety`、高温滞回状态接口（`ht_hold_set` / `ht_hold_clear` / `ht_hold_exists` / `ht_hold_is_active` / `read_batt_temp`）、sysfs 读值、`cap_from_power` / `proto_max_cap` / `cap_for_proto`、`derate_ceiling_calc`、`read_battery_log`、进程查找/清理（`find_module_pids` / `kill_module_procs`）与 40 项配置解析/校验/原子写回（`conf_set_defaults` / `conf_set_var` / `conf_parse_file` / `conf_validate_vars` / `conf_update_keys` / `conf_write_default`）。
-   - WebUI 支持总览（实时功率/协议/温度/动态温限、4 档预设 + SVG 50°C 截断预览、`UFCS / VOOC / PPS` 三协议开关与节点状态胶囊、`Timer Reset` 开关）、调参（全 40 项持久化，含 `inFsRecover.max` 随 `WARN_ZONE` 动态同步校验，原子 `awk` 就地更新 `zwcv1.conf`，不丢失注释、未知键与未修改项）及诊断（PID / `lcffix` 统计 / 9 个核心强控节点实时状态 / CSV 预览卡片及 MIUIX 详细交互分析弹窗 / 日志过滤与导出）。
+   - WebUI 支持总览（实时功率/协议/温度/动态温限、4 档预设 + SVG 50°C 截断预览、`UFCS / VOOC / PPS` 三协议开关与节点状态胶囊、`Timer Reset` 开关）、调参（全 40 项持久化，含 `inFsRecover.max` 随 `WARN_ZONE` 动态同步校验，原子 `awk` 就地更新 `cvchg.conf`，不丢失注释、未知键与未修改项）及诊断（PID / `cvchg` 统计 / 9 个核心强控节点实时状态 / CSV 预览卡片及 MIUIX 详细交互分析弹窗 / 日志过滤与导出）。
 
 ---
 
-### 1.1 内核三钩子（`lcffix.ko`，v1.5.0）
+### 1.1 内核三钩子（`cvchg.ko`，v1.5.0）
 
 | 钩子 | 注入点 | 作用 | 实测 |
 |---|---|---|---|
@@ -45,31 +45,31 @@
 
 **阶梯推进/退出语义（离线 RE 实证）**：`row = rows + cur_level*0x14`，`vbat > row.target_vbat` 时 `cur_level++`；`cur_level >= num` 即 `curve exit`。所以抬高末档 `target_vbat` 就等于抬高曲线天花板，不需要动 `num`/索引，也不会越界。
 
-**安全阀**：`LADDER_HOOK` / `FULL_HOOK` 默认由 `zwcv2.sh` 在 ENGAGE 后按协议开启，温度 ≥ `FULL_HOOK_MAX_TEMP`(42.0℃)、`vbat ≥ ladder_vbat`、协议变化、`release_all` / `cleanup` / 拔线 / `service.sh` / `watchdog.sh` / `uninstall.sh` 均会清零，避免无人值守过充。
+**安全阀**：`LADDER_HOOK` / `FULL_HOOK` 默认由 `cvchg.sh` 在 ENGAGE 后按协议开启，温度 ≥ `FULL_HOOK_MAX_TEMP`(42.0℃)、`vbat ≥ ladder_vbat`、协议变化、`release_all` / `cleanup` / 拔线 / `service.sh` / `watchdog.sh` / `uninstall.sh` 均会清零，避免无人值守过充。
 
 ## 模块结构
 
 ```text
-zwcv2_lcffix/
+cvchg/
 ├── module.prop         # 模块元信息 (v1.5.1-hookfix, versionCode=21)
-├── customize.sh        # 安装权限设置与已有 zwcv1.conf 保留
-├── service.sh          # 开机按高温状态初始化 lcf_enable 与三协议开关，并循环启动 charger_wait -> zwcv2.sh
+├── customize.sh        # 安装权限设置与已有 cvchg.conf 保留
+├── service.sh          # 开机按高温状态初始化 lcf_enable 与三协议开关，并循环启动 charger_wait -> cvchg.sh
 ├── post-fs-data.sh     # 启动早期清理残留强制节点、mmi=1 与 .ht_hold 标记
 ├── uninstall.sh        # 卸载前按 PID 停服、清理 .ht_hold 并释放全部强制节点
-├── zwcv1.conf          # 主配置文件（40 项，默认保留可选覆盖注释）
+├── cvchg.conf          # 主配置文件（40 项，默认保留可选覆盖注释）
 ├── lib/common.sh       # 公共函数库（9+3 votable / 协议 cap / 高温滞回 / 40 项配置校验写回 / 安全释放）
 ├── bin/
 │   ├── charger_wait    # Netlink uevent 零轮询阻塞等插电
-│   ├── lcffix.ko       # 内核 kretprobe 模块（仅 LCF hook，无 SVOOC 参数）
+│   ├── cvchg.ko       # 内核 kretprobe 模块（仅 LCF hook，无 SVOOC 参数）
 │   ├── watchdog.sh     # 守护监控（service 异常退出时清场 9+3 节点）
 │   ├── webui.sh        # KSU WebUI 后端 CLI
-│   └── zwcv2.sh        # 主充电控制器（仅控 UFCS/PPS，SVOOC 旁路交还原厂）
+│   └── cvchg.sh        # 主充电控制器（仅控 UFCS/PPS，SVOOC 旁路交还原厂）
 └── webroot/            # MIUIX WebUI 前端 (index.html, style.css, app.js)
 ```
 
 ---
 
-## 配置说明（`模块目录/zwcv1.conf`，共 42 项）
+## 配置说明（`模块目录/cvchg.conf`，共 42 项）
 
 
 > **v1.5.0 新增两项**：
@@ -77,7 +77,7 @@ zwcv2_lcffix/
 > - `LADDER_MV_MARGIN`（默认 `10`）：末档目标 = `SETPOINT + margin`（默认 4570 mV，钳在 4400–4590）。
 >
 > 另有两项修正：`FV_TARGET` 默认 `4560` 并**自动对齐到 ≥ `SETPOINT`**（基线里 `FV_TARGET=4500 < SETPOINT=4560` 会让框架在 4500 先判满，属自锁 bug）；`PPS_SETPOINT` 默认 `4480 → 4560`。
-通过 WebUI 保存或在 `zwcv1.conf` 手动修改即可生效（`UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE` 切换后需物理重新拔插充电器生效，三者不可全关，高温保持期间延迟生效；其余参数通常在 2~5s 内热重载生效）：
+通过 WebUI 保存或在 `cvchg.conf` 手动修改即可生效（`UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE` 切换后需物理重新拔插充电器生效，三者不可全关，高温保持期间延迟生效；其余参数通常在 2~5s 内热重载生效）：
 
 | 分组 | 键名 | 默认值 | 说明与校验范围 |
 |---|---|---:|---|
@@ -103,8 +103,8 @@ zwcv2_lcffix/
 
 ## 安装与日志
 
-1. 在 KernelSU / Magisk 管理器中刷入 `zwcv2_lcffix-v1.5.3-harden2.zip` 并重启（升级刷入自动保留已有 `zwcv1.conf`）。
-2. 主日志路径：`/data/adb/modules/zwcv2_lcffix/logs/zwcv2_lcffix.log`；每次会话采样保存于 `logs/zwcv2-run-<epoch>.csv`（保留最近 10 份）。
+1. 在 KernelSU / Magisk 管理器中刷入 `cvchg-v1.5.3-harden2.zip` 并重启（升级刷入自动保留已有 `cvchg.conf`）。
+2. 主日志路径：`/data/adb/modules/cvchg/logs/cvchg.log`；每次会话采样保存于 `logs/cvchg-run-<epoch>.csv`（保留最近 10 份）。
 3. 关键日志事件：`CAP`、`ENGAGE`、`RE-ENGAGE`、`CV_ONLY`、`HARD_RED`、`EMERG`、`FAILSAFE`、`HIGH_TEMP_RELEASE`、`HIGH_TEMP_HOLD`、`HIGH_TEMP_BOOT_HOLD`、`STARTUP_HIGH_TEMP_HOLD`、`HIGH_TEMP_HOLD_SERVICE`、`HIGH_TEMP_RESUME`、`HIGH_TEMP_RESUME_STARTUP`、`HIGH_TEMP_RESUME_SERVICE`、`PROTO_SWITCHES`、`ALL_PROTOCOLS_DISABLED`、`TIMER_RESET`、`BUS_DROP`、`TERMINATE`、`RELEASE_ALL`、`STOP_AND_CLEAR`、`CLEANUP`。
 4. 如需回滚或停用，可在 WebUI 点击「停用并释放节点」立即恢复原厂，或直接在 KSU 管理器禁用/卸载模块（卸载脚本会自动停止进程并清零强控节点）。
 
@@ -199,8 +199,8 @@ RAMP_COARSE_BELOW_PCT=85
 真机验证（C16.0.10.501）：
 
 ```
-lcffix: anchor ok get_data=ffffffe246fc2454 desc_off=0x378 level_off=0x380
-lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
+cvchg: anchor ok get_data=ffffffe246fc2454 desc_off=0x378 level_off=0x380
+cvchg: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
 # 与旧硬编码 symbol+0x2d1c 得到的地址完全一致
 ```
 错误 delta 的 fail-closed 也已验证：`ladder_dup_delta=0x3000` → `puc disabled (entry prologue mismatch)` → `puc_stat` 的 poisoned=1。
@@ -221,7 +221,7 @@ lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
 
 保留：**puc 阶梯末档改写**、**vote 满充票拦截**、**LCF kretprobe**、单实例锁、钩子健康自检（`puc_stat` 4 列 + `ladder_health`）、电压三层保护（EMERG/HARD_RED/FAILSAFE）、`CV_ONLY` 与 `CV_UNLATCH`。
 
-规模：`zwcv2.sh` 1043→931 行，`lcffix.c` 670→635 行，内核参数 14→12，`lcffix.ko` 38344→36336 B。
+规模：`cvchg.sh` 1043→931 行，`cvchg.c` 670→635 行，内核参数 14→12，`cvchg.ko` 38344→36336 B。
 
 ### v1.5.3-harden2（versionCode=23）
 
@@ -234,10 +234,10 @@ lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
 - **入口判据精确化**：`stp x29,x30,[sp,#-N]!` 用 `(insn&0xFFC07FFF)==0xA9807BFD`、`sub sp,sp,#N` 用 `(insn&0xFF8003FF)==0xD10003FF`（原掩码会接受任意 `sub Xd,Xn,#imm`，把中段当入口）；补 `bti j/jc`、`pacibsp`、`mov x29,sp`。
 - `PUC_MAXROWS` 8→**16**（官方 UFCS `normal_low` 实为 **10 行**，8 会让整表判毒）；`flag` 按**位域**处理（驱动用 bit0/bit1/bit2，原来 `>1` 就判毒）。
 - `__exit` 改为**先 `unregister_kprobe` 再 `puc_restore_all()`**，避免在途 `puc_pre` 在恢复后又写回。
-- `脚本/lcffix.symvers` 补 `memset`（CRC `0xdcb764ad`，取自真机 `oplus_chg_v2.ko` 的 `__versions`）。
+- `脚本/cvchg.symvers` 补 `memset`（CRC `0xdcb764ad`，取自真机 `oplus_chg_v2.ko` 的 `__versions`）。
 
 **用户态**
-- **修 LOCK_FAIL 死锁**：锁只认"pid 活着 且 `/proc/$pid/cmdline` 含 zwcv2"；死 pid / pid 复用 / 1.2s 内没写 pid 一律回收陈旧锁。原实现遇到"pid 文件存在但进程已死"会永久 `LOCK_FAIL`（`kill -9`、OOM、管理器强杀都会触发），充电全程失去模块控制。
+- **修 LOCK_FAIL 死锁**：锁只认"pid 活着 且 `/proc/$pid/cmdline` 含 cvchg"；死 pid / pid 复用 / 1.2s 内没写 pid 一律回收陈旧锁。原实现遇到"pid 文件存在但进程已死"会永久 `LOCK_FAIL`（`kill -9`、OOM、管理器强杀都会触发），充电全程失去模块控制。
 - `ladder_health`：每 60s 读 `puc_stat`，`poisoned=1` → 记 `LADDER_HOOK_DEAD` 并自动关钩子（不再出现"on 但没改写"的假成功）。
 - 钩子开启链补 `else` 日志；清钩子前判 `[ -w ]`（去掉每次开机的 can not create 报错）；学习表命中日志改为 `APDO_PIN`（明确是人工 pin）。
 
@@ -245,13 +245,13 @@ lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
 
 ### v1.5.2-harden（versionCode=22）
 
-内核钩子（lcffix.ko）加固，对应审查 P1/M1：
+内核钩子（cvchg.ko）加固，对应审查 P1/M1：
 
 1. **先校验后写**：`puc_pre` 现在先把整张阶梯表拷到本地缓冲（≤8 行），校验「每行 vbat 3800–4700 / ibus ≤20000 / vbus ≤12000 / flag∈{0,1}」「vbat 单调不减」「末档 flag==1」，**全部通过才写**；任一失败 → `puc_poison()` 记 `pr_err` 并**永久停写**（fail-closed），调试可用新参数 `ladder_force=1` 强制。
 2. **入口序言校验**：注册后用 `kp->opcode`（kprobes 保存的原指令）确认注入点确实是函数入口（`paciasp`/`bti c`/`stp x29,x30,[sp,#-N]!`/`sub sp,sp,#N`），防止 OTA 后 offset 落到函数中段。注意**不能读 `kp->addr`** —— 注册后该处首指令已被 BRK 替换（开发中实测踩到过）。
 3. **去掉 `0x290` 静默回退**：原实现在 `0x378` 取不到 desc 时会悄悄改用 `0x290`（copy1 的偏移）继续改写，并在钩错函数时仍让 `puc_patch` 自增，制造"看起来在工作"的假象；现已删除，直接 fail-closed。
 4. **`num` 收窄到 1..8**（实测为 4/8/10，超 8 视为异常）。
-5. **M1 原表恢复**：`ladder_hook` 改为 `module_param_cb`，写 `0` 时把此前改写的行**按保存的原值写回**（此前只是停止改写，内存里仍是 4570，要等 rmmod/重启才恢复）；`__exit` 同样恢复。日志会打 `lcffix: ladder table restored (N rows)`。
+5. **M1 原表恢复**：`ladder_hook` 改为 `module_param_cb`，写 `0` 时把此前改写的行**按保存的原值写回**（此前只是停止改写，内存里仍是 4570，要等 rmmod/重启才恢复）；`__exit` 同样恢复。日志会打 `cvchg: ladder table restored (N rows)`。
 6. **限制说明**：本机内核 `Module.symvers` 只有 9 个符号（手工 CRC 表），`copy_from_kernel_nofault`/`spinlock`/`scnprintf`/`memcpy` **均不可链接**，因此读取本身仍无法做到 fault-safe；风险靠「严格校验 + 失败永久停写 + 一次性入口校验」收敛。
 
 ### v1.5.1-hookfix（versionCode=21）
@@ -259,7 +259,7 @@ lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
 修复 v1.5.0 引入的健壮性问题（全部经代码审查复核）：
 
 1. **单实例锁**：原实现 `trap 'rm -rf $LOCKD' EXIT` 被后续 `trap cleanup EXIT` 覆盖，锁永不释放；且抢锁失败时会 `rm -rf` 掉对方刚 mkdir 还没写 pid 的锁，导致双实例并发。现改为：写 pid 后**回读校验**（不一致即 LOCK_LOST 退出）、抢锁失败先等 1.2s 再判陈旧、锁统一由 `cleanup()` 释放。
-2. **watchdog 死亡路径**：zwcv2 被 SIGKILL 时不再残留 `full_hook`/`ladder_hook`（否则会残留满充票抑制 + 4570 末档且无人监控）。
+2. **watchdog 死亡路径**：cvchg 被 SIGKILL 时不再残留 `full_hook`/`ladder_hook`（否则会残留满充票抑制 + 4570 末档且无人监控）。
 3. **post-fs-data 死代码**：写在 `exit 0` 之后的 3 行 fail-safe 永不执行，已删除（该阶段 ko 尚未 insmod，本就不可能生效）。
 4. **APDO 自适应默认关闭**（`APDO_AUTO=0`，方案待定）：
    - 删除 `resid < 60%x(17.5mΩ x I)` 比例判据 —— 实测 PPS 下等效只有 **4.5mΩ**（vbus 是 ADSP 跟随 `2xvbat` 的稳压余量，不是 IR 压降），满电流恒误判；且原判据要求 `vbus > 7000`，真塌陷时 vbus 掉到 5000 反而看不见。
@@ -273,7 +273,7 @@ lcffix: puc kprobe @ ffffffe246fc2454 (src=1 desc_off=0x378, hook=0 vbat=4570)
 2. **新增 `FULL_HOOK`（内核 `vote` kprobe）**：拦截 `CHG_FULL_VOTER` / `CHG_FULL_COOL_VOTER`，单次会话实测拦下 634 票。
 3. **修复 `FV_TARGET < SETPOINT` 自锁**：`FV_TARGET` 默认 4500 → 4560，并自动对齐到 `>= SETPOINT`。
 4. **`PPS_SETPOINT` 默认 4480 → 4560**；`LADDER_HOOK_ENABLE=0` 时自动降回 4480。
-5. **`lcffix.ko` 精简**：移除已验证无效的两支 kretprobe（`puc_strategy_get_data` 第一份拷贝、`oplus_chg_strategy_get_data` 转发器），保留 `puc` / `vote` / LCF 三支。
+5. **`cvchg.ko` 精简**：移除已验证无效的两支 kretprobe（`puc_strategy_get_data` 第一份拷贝、`oplus_chg_strategy_get_data` 转发器），保留 `puc` / `vote` / LCF 三支。
 6. **实测结果**：三方 PPS（vivo 120W 砖）`soc 83→100` 全程 8.9–9.15V，vbat 稳定 `4556–4563 mV`，`curve exit` 0 次，恒压段 11 min、电流 1868→925 mA 正常衰减；对照基线（4480 + 原阶梯）同区间需 45.1 min 且 vbat 仅到 4489。
 
 ### v1.4.2-timer（versionCode=19）

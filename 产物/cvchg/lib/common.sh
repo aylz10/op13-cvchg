@@ -2,7 +2,7 @@
 # 恒压充电模块公共库 (POSIX sh / mksh / ash, zero-fork optimized)
 # 用法: caller 先设置 MODDIR，再执行 `. "$MODDIR/lib/common.sh"`
 
-: "${MODDIR:=/data/adb/modules/zwcv2_lcffix}"
+: "${MODDIR:=/data/adb/modules/cvchg}"
 : "${VOT:=/proc/oplus-votable}"
 : "${BATTDIR:=/sys/devices/virtual/oplus_chg/battery}"
 : "${ADP:=/sys/devices/virtual/oplus_chg/common/adapter_power}"
@@ -10,7 +10,7 @@
 : "${MMI:=$BATTDIR/mmi_charging_enable}"
 : "${HEADFILE:=$BATTDIR/battery_log_head}"
 : "${CONTENTFILE:=$BATTDIR/battery_log_content}"
-: "${LCF_PARAM_DIR:=/sys/module/lcffix/parameters}"
+: "${CVCHG_PARAM_DIR:=/sys/module/cvchg/parameters}"
 : "${UFCS_CAP_MAX:=13700}"
 # Active module control votables (9 nodes; VOOC_DISABLE is controlled via VOOC_ENABLE while SVOOC runtime stays stock)
 : "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE}"
@@ -51,18 +51,18 @@ read_num_val() {
     is_num "$_rv" || _rv=0
 }
 
-lcffix_loaded() {
-    grep -q '^lcffix ' /proc/modules 2>/dev/null
+cvchg_loaded() {
+    grep -q '^cvchg ' /proc/modules 2>/dev/null
 }
 
-lcffix_armed() {
+cvchg_armed() {
     # LCF kretprobe 已于 v1.7.0 移除；现在"armed"= 模块已加载且钩子参数可写
-    lcffix_loaded || return 1
-    [ -w "$LCF_PARAM_DIR/full_hook" ] || [ -w "$LCF_PARAM_DIR/ladder_hook" ]
+    cvchg_loaded || return 1
+    [ -w "$CVCHG_PARAM_DIR/full_hook" ] || [ -w "$CVCHG_PARAM_DIR/ladder_hook" ]
 }
 
-lcf_set() {
-    local p="$LCF_PARAM_DIR/$1"
+cv_set() {
+    local p="$CVCHG_PARAM_DIR/$1"
     [ "$DRY_RUN" = "1" ] && return 0
     [ -w "$p" ] || return 1
     echo "$2" > "$p" 2>/dev/null
@@ -400,7 +400,7 @@ conf_set_defaults() {
     VOTABLE_DIV=${DEFAULT_VOTABLE_DIV:-1}
 }
 
-# Assign one of the 40 supported zwcv1.conf keys after type validation.
+# Assign one of the 40 supported cvchg.conf keys after type validation.
 # Sets _conf_is_curve=1 for curve overrides; on error sets _conf_err_code & _conf_err_detail.
 conf_set_var() {
     local k=$1 v=$2
@@ -661,12 +661,12 @@ conf_validate_vars() {
     return 0
 }
 
-# Atomic in-place updater for zwcv1.conf: preserves comments, blank lines,
+# Atomic in-place updater for cvchg.conf: preserves comments, blank lines,
 # formatting, unknown keys, and untouched keys.
 # Args: "KEY=VAL" sets active line; "!KEY=VAL" comments out line as "# KEY=VAL".
 conf_update_keys() {
     [ $# -gt 0 ] || return 0
-    local dst=${CONF:-$MODDIR/zwcv1.conf} src tmp arg payload=""
+    local dst=${CONF:-$MODDIR/cvchg.conf} src tmp arg payload=""
     src=$dst
     tmp="$dst.tmp.$$"
     [ -f "$src" ] || src="/dev/null"
@@ -789,12 +789,12 @@ END {
     return 0
 }
 
-# Write the canonical 40-key default zwcv1.conf atomically to [file].
+# Write the canonical 40-key default cvchg.conf atomically to [file].
 conf_write_default() {
-    local dst=${1:-${CONF:-$MODDIR/zwcv1.conf}} tmp
+    local dst=${1:-${CONF:-$MODDIR/cvchg.conf}} tmp
     tmp="$dst.tmp.$$"
     cat <<'EOF' > "$tmp" || { rm -f "$tmp"; return 1; }
-# zwcv2 v1.4.2-timer 配置（service.sh 会把它作为 CONF 传给 zwcv2.sh）
+# cvchg v1.4.2-timer 配置（service.sh 会把它作为 CONF 传给 cvchg.sh）
 # 说明：仅支持 UFCS(15) 与 PPS(8) 恒压/折线调流；SVOOC(14) 激活时仍旁路交还原厂固件控制。
 # 修改后通常 2~5s 热重载生效（通过 WebUI 保存也会自动通知或更新）；
 # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。
@@ -869,7 +869,7 @@ find_module_pids() {
     pvals=$(ps -A -o pid,args 2>/dev/null | awk -v md="$md" '
         BEGIN { s=0; z=0; w=0; c=0 }
         index($0, md "/service.sh")       && s==0 { s=$1 }
-        index($0, md "/bin/zwcv2.sh")     && z==0 { z=$1 }
+        index($0, md "/bin/cvchg.sh")     && z==0 { z=$1 }
         index($0, md "/bin/watchdog.sh")  && w==0 { w=$1 }
         index($0, md "/bin/charger_wait") && c==0 { c=$1 }
         END { printf "%s|%s|%s|%s\n", s, z, w, c }
@@ -890,7 +890,7 @@ kill_module_procs() {
     for sig in TERM KILL; do
         pids=$(ps -A -o pid,args 2>/dev/null | awk -v md="$md" -v sc="$scope" -v self="$$" '
             $1 == self { next }
-            index($0, md "/bin/zwcv2.sh") || index($0, md "/bin/charger_wait") { print $1; next }
+            index($0, md "/bin/cvchg.sh") || index($0, md "/bin/charger_wait") { print $1; next }
             sc == "all" && (index($0, md "/service.sh") || index($0, md "/bin/watchdog.sh")) { print $1 }
         ')
         [ -n "$pids" ] || return 0

@@ -1,9 +1,9 @@
 #!/system/bin/sh
 
 # fail-safe：看门狗起手先清掉满充钩子，避免服务异常退出后钩子残留
-P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-# zwcv2 runtime watchdog: if service dies (SIGKILL), kill controller/waiter
+P=/sys/module/cvchg/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/cvchg/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+# cvchg runtime watchdog: if service dies (SIGKILL), kill controller/waiter
 # and clear active/handover force nodes + mmi_charging_enable=1.
 # usage: watchdog.sh <service_pid> <moddir>
 SERVICE_PID=$1
@@ -41,7 +41,7 @@ else
     }
 fi
 
-: "${LOG:=/data/local/tmp/zwcv2-watchdog.log}"
+: "${LOG:=/data/local/tmp/cvchg-watchdog.log}"
 log() { echo "[$(log_ts)] $*" >> "$LOG"; }
 
 log "watchdog start service=$SERVICE_PID moddir=$MODDIR"
@@ -52,7 +52,7 @@ if command -v kill_module_procs >/dev/null 2>&1; then
     kill_module_procs children "$MODDIR"
 else
     pids=$(ps -A -o pid,args 2>/dev/null | awk -v md="$MODDIR" '
-        index($0, md "/bin/zwcv2.sh") ||
+        index($0, md "/bin/cvchg.sh") ||
         index($0, md "/bin/charger_wait") { print $1 }
     ')
     if [ -n "$pids" ]; then
@@ -63,8 +63,8 @@ else
 fi
 
 clear_all_forces
-# watchdog: clear lcffix hooks（主控被 SIGKILL 时钩子会残留）
-P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-rm -rf "$MODDIR/logs/.zwcv2.lock" 2>/dev/null
+# watchdog: clear cvchg hooks（主控被 SIGKILL 时钩子会残留）
+P=/sys/module/cvchg/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/cvchg/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+rm -rf "$MODDIR/logs/.cvchg.lock" 2>/dev/null
 log "watchdog cleanup done"

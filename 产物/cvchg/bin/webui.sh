@@ -8,13 +8,13 @@ case "$0" in
 esac
 MODDIR=$(cd "$_wdir/.." 2>/dev/null && pwd)
 if [ -z "$MODDIR" ] || [ ! -f "$MODDIR/module.prop" ]; then
-    [ -f /data/adb/modules/zwcv2_lcffix/module.prop ] && MODDIR=/data/adb/modules/zwcv2_lcffix
+    [ -f /data/adb/modules/cvchg/module.prop ] && MODDIR=/data/adb/modules/cvchg
 fi
-[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/zwcv2_lcffix
+[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/cvchg
 
-CONF="$MODDIR/zwcv1.conf"
+CONF="$MODDIR/cvchg.conf"
 LOGDIR="$MODDIR/logs"
-LOGFILE="$LOGDIR/zwcv2_lcffix.log"
+LOGFILE="$LOGDIR/cvchg.log"
 PROP="$MODDIR/module.prop"
 
 if [ ! -f "$MODDIR/lib/common.sh" ]; then
@@ -29,7 +29,7 @@ read_log_phase_flags() {
     [ -f "$LOGFILE" ] || return 0
     local flags
     flags=$(awk '
-        /start zwcv2|zwcv2 [^ ]* start|STARTUP_CLEANUP|STOP_AND_CLEAR|watchdog cleanup done/ { t=0; ht=0 }
+        /start cvchg|cvchg [^ ]* start|STARTUP_CLEANUP|STOP_AND_CLEAR|watchdog cleanup done/ { t=0; ht=0 }
         /HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD/ { ht=1 }
         /HIGH_TEMP_RESUME|ENGAGE / { ht=0 }
         /TERMINATE / { t=1 }
@@ -91,11 +91,11 @@ cmd_status() {
 
     find_module_pids "$MODDIR"
 
-    lcffix_loaded && hook_ld=1
-    read_val "$LCF_PARAM_DIR/full_hook"; hook_full=${_rv:-N}
-    read_val "$LCF_PARAM_DIR/ladder_hook"; hook_ladder=${_rv:-N}
-    read_val "$LCF_PARAM_DIR/puc_stat"; puc_stat=$_rv
-    read_val "$LCF_PARAM_DIR/full_stat"; full_stat=$_rv
+    cvchg_loaded && hook_ld=1
+    read_val "$CVCHG_PARAM_DIR/full_hook"; hook_full=${_rv:-N}
+    read_val "$CVCHG_PARAM_DIR/ladder_hook"; hook_ladder=${_rv:-N}
+    read_val "$CVCHG_PARAM_DIR/puc_stat"; puc_stat=$_rv
+    read_val "$CVCHG_PARAM_DIR/full_stat"; full_stat=$_rv
     if [ -n "$puc_stat" ]; then
         set -- $puc_stat
         is_num "$2" && puc_patched=$2
@@ -137,7 +137,7 @@ EOF
     read_val "$VOT/CHG_DISABLE/force_active"; chg_dis_act=${_rv:-0}
     read_val "$VOT/CHG_DISABLE/force_val"; chg_dis_val=${_rv:-0}
 
-    latest_csv=$(ls -1t "$LOGDIR"/zwcv2-run-*.csv 2>/dev/null | head -n 1)
+    latest_csv=$(ls -1t "$LOGDIR"/cvchg-run-*.csv 2>/dev/null | head -n 1)
     if [ -n "$latest_csv" ] && [ -f "$latest_csv" ]; then
         csv_info=$(awk -F, '
             BEGIN { t="0"; n=""; c=0 }
@@ -195,7 +195,7 @@ EOF
         ctl_phase="boot_delay"
     fi
 
-    if [ "$UFCS_ENABLE" = "1" ] && ! lcffix_armed && [ "$ctl_phase" != "high_temp" ] && [ "$ht_hold" != "1" ]; then
+    if [ "$UFCS_ENABLE" = "1" ] && ! cvchg_armed && [ "$ctl_phase" != "high_temp" ] && [ "$ht_hold" != "1" ]; then
         hook_warn=1
     fi
 
@@ -336,7 +336,7 @@ cmd_nodes() {
 
 emit_csv_list_body() {
     local files
-    files=$(ls -1t "$LOGDIR"/zwcv2-run-*.csv 2>/dev/null | head -n 10)
+    files=$(ls -1t "$LOGDIR"/cvchg-run-*.csv 2>/dev/null | head -n 10)
     [ -n "$files" ] || return 0
     awk '
         BEGIN { n=0 }
@@ -503,8 +503,8 @@ cmd_set_hook() {
             ;;
         *) printf 'RESULT=fail\nCODE=invalid_arg\n'; return 1 ;;
     esac
-    if ! lcffix_loaded; then
-        printf 'RESULT=fail\nCODE=lcffix_not_loaded\n'
+    if ! cvchg_loaded; then
+        printf 'RESULT=fail\nCODE=cvchg_not_loaded\n'
         return 1
     fi
     case "$param" in
@@ -512,7 +512,7 @@ cmd_set_hook() {
         ladder) node=ladder_hook ;;
         reset)  node=ladder_reset ;;
     esac
-    echo "$val" > "$LCF_PARAM_DIR/$node" 2>/dev/null || {
+    echo "$val" > "$CVCHG_PARAM_DIR/$node" 2>/dev/null || {
         printf 'RESULT=fail\nCODE=write_failed\n'
         return 1
     }
@@ -537,7 +537,7 @@ cmd_logs() {
 safe_csv_path() {
     local bn=$1
     case "$bn" in
-        zwcv2-run-[0-9]*.csv)
+        cvchg-run-[0-9]*.csv)
             case "$bn" in */*|*..*) return 1 ;; esac
             [ -f "$LOGDIR/$bn" ] && { printf '%s/%s' "$LOGDIR" "$bn"; return 0; }
             ;;
@@ -645,11 +645,11 @@ cmd_csv_read() {
 }
 
 cmd_export() {
-    local kind=$1 arg=$2 src dstdir="/sdcard/Download/zwcv2"
+    local kind=$1 arg=$2 src dstdir="/sdcard/Download/cvchg"
     mkdir -p "$dstdir" 2>/dev/null || { printf 'RESULT=fail\nCODE=mkdir_failed\n'; return 1; }
     if [ "$kind" = "log" ]; then
         [ -f "$LOGFILE" ] || { printf 'RESULT=fail\nCODE=not_found\n'; return 1; }
-        local out="$dstdir/zwcv2_lcffix-$(date +%Y%m%d-%H%M%S).log"
+        local out="$dstdir/cvchg-$(date +%Y%m%d-%H%M%S).log"
         cp -f "$LOGFILE" "$out" 2>/dev/null || { printf 'RESULT=fail\nCODE=copy_failed\n'; return 1; }
         printf 'RESULT=ok\nPATH=%s\n' "$out"
     elif [ "$kind" = "csv" ]; then

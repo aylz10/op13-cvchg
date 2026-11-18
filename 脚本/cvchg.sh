@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# zwcv2.sh v1.4.2-timer — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器（timer reset）
+# cvchg.sh v1.4.2-timer — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器（timer reset）
 #   UFCS(15) / PPS(8) 恒压控流；动态 cap；主动 CV_ONLY；FAILSAFE 地板锁存；SVOOC(14) 旁路交还原厂。
 #   控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
 #   清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
@@ -26,10 +26,10 @@ if [ -z "$MODDIR" ] || [ ! -f "$MODDIR/lib/common.sh" ]; then
     _zdir=$(cd "$_zdir" 2>/dev/null && pwd)
     if [ -f "$_zdir/../lib/common.sh" ]; then
         MODDIR=$(cd "$_zdir/.." 2>/dev/null && pwd)
-    elif [ -f "$_zdir/../产物/zwcv2_lcffix/lib/common.sh" ]; then
-        MODDIR=$(cd "$_zdir/../产物/zwcv2_lcffix" 2>/dev/null && pwd)
-    elif [ -f /data/adb/modules/zwcv2_lcffix/lib/common.sh ]; then
-        MODDIR=/data/adb/modules/zwcv2_lcffix
+    elif [ -f "$_zdir/../产物/cvchg/lib/common.sh" ]; then
+        MODDIR=$(cd "$_zdir/../产物/cvchg" 2>/dev/null && pwd)
+    elif [ -f /data/adb/modules/cvchg/lib/common.sh ]; then
+        MODDIR=/data/adb/modules/cvchg
     fi
 fi
 if [ -n "$MODDIR" ] && [ -f "$MODDIR/lib/common.sh" ]; then
@@ -39,18 +39,18 @@ else
     exit 1
 fi
 if [ -z "$CONF" ]; then
-    if [ -n "$MODDIR" ] && [ -f "$MODDIR/zwcv1.conf" ]; then
-        CONF="$MODDIR/zwcv1.conf"
+    if [ -n "$MODDIR" ] && [ -f "$MODDIR/cvchg.conf" ]; then
+        CONF="$MODDIR/cvchg.conf"
     else
-        CONF=/data/local/tmp/zwcv1.conf
+        CONF=/data/local/tmp/cvchg.conf
     fi
 fi
 LOG_DIR=$LOG_DIR
 [ -n "$LOG_DIR" ] || LOG_DIR=/data/local/tmp
 mkdir -p "$LOG_DIR" 2>/dev/null
-LOGCSV=$LOG_DIR/zwcv2-run-$(date +%s).csv
+LOGCSV=$LOG_DIR/cvchg-run-$(date +%s).csv
 INTEGRAL_CLAMP=200
-# 粗调段参数 RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 由 zwcv1.conf 提供（见 common.sh）
+# 粗调段参数 RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 由 cvchg.conf 提供（见 common.sh）
 MAX_STEP_EMERG_PCT=8
 pid_integral=0
 pid_last_error=0
@@ -106,7 +106,7 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 # 要点：① 抢锁失败时不得直接 rm 掉对方的锁（对方可能刚 mkdir 还没写 pid）
 #       ② 抢到后必须回读确认 pid == $，否则说明被另一个实例覆盖，主动退出
 #       ③ 锁的释放统一由 cleanup() 负责（trap 只注册一次）
-LOCKD="$MODDIR/logs/.zwcv2.lock"
+LOCKD="$MODDIR/logs/.cvchg.lock"
 if ! mkdir "$LOCKD" 2>/dev/null; then
     _lp=""
     for _li in 1 2 3 4; do
@@ -114,14 +114,14 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
         [ -n "$_lp" ] && break
         sleep 0.3
     done
-    # 只有"pid 活着 且 cmdline 确实是 zwcv2.sh"才算别人在跑；
+    # 只有"pid 活着 且 cmdline 确实是 cvchg.sh"才算别人在跑；
     # 否则一律视为陈旧锁（覆盖：进程已死 / pid 被复用 / 1.2s 内没写 pid）
     if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
-        if tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'zwcv2'; then
+        if tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'cvchg'; then
             log "ALREADY_RUNNING pid=$_lp, exit"
             exit 0
         fi
-        log "STALE_LOCK pid=$_lp alive but not zwcv2 (pid reused) -> reclaim"
+        log "STALE_LOCK pid=$_lp alive but not cvchg (pid reused) -> reclaim"
     elif [ -n "$_lp" ]; then
         log "STALE_LOCK pid=$_lp dead -> reclaim"
     fi
@@ -186,23 +186,23 @@ update_cap() {
 # 否则会出现"LADDER_HOOK on 但实际没改写"的假成功。
 ladder_health() {
     [ "$ladder_hook_on" = "1" ] || return 0
-    _ps=$(cat /sys/module/lcffix/parameters/puc_stat 2>/dev/null)
+    _ps=$(cat /sys/module/cvchg/parameters/puc_stat 2>/dev/null)
     [ -n "$_ps" ] || return 0
     _poison=$(echo "$_ps" | awk '{print $4}')
     _kp=$(echo "$_ps" | awk '{print $3}')
     # kprobe_ok=0 表示钩子根本没挂上（锚点解析失败 / register_kprobe 失败），
     # 此时 poison 仍是 0，只看 poison 会漏判成"健康"。
     if [ "$_kp" = "0" ]; then
-        log "LADDER_HOOK_DEAD kprobe_ok=0 puc_stat=[$_ps] -> off（锚点解析/注册失败，见 dmesg lcffix）"
+        log "LADDER_HOOK_DEAD kprobe_ok=0 puc_stat=[$_ps] -> off（锚点解析/注册失败，见 dmesg cvchg）"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_NOHOOK"
-        lcf_set ladder_hook 0 || true
+        cv_set ladder_hook 0 || true
         ladder_hook_on=0
         return 0
     fi
     if [ "$_poison" = "1" ]; then
-        log "LADDER_HOOK_DEAD poisoned=1 puc_stat=[$_ps] -> off; 需 echo 1 > /sys/module/lcffix/parameters/ladder_reset 后拔插"
+        log "LADDER_HOOK_DEAD poisoned=1 puc_stat=[$_ps] -> off; 需 echo 1 > /sys/module/cvchg/parameters/ladder_reset 后拔插"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_DEAD"
-        lcf_set ladder_hook 0 || true
+        cv_set ladder_hook 0 || true
         ladder_hook_on=0
     fi
 }
@@ -250,11 +250,11 @@ apply_forces() {
 }
 release_all() {
     if [ "$full_hook_on" = "1" ]; then
-        lcf_set full_hook 0 || true
+        cv_set full_hook 0 || true
         full_hook_on=0
     fi
     if [ "$ladder_hook_on" = "1" ]; then
-        lcf_set ladder_hook 0 || true
+        cv_set ladder_hook 0 || true
         ladder_hook_on=0
     fi
 
@@ -475,9 +475,9 @@ timer_reset() {
 }
 cleanup_done=0
 cleanup() {
-    lcf_set full_hook 0 || true
+    cv_set full_hook 0 || true
     full_hook_on=0
-    lcf_set ladder_hook 0 || true
+    cv_set ladder_hook 0 || true
     ladder_hook_on=0
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
@@ -512,7 +512,7 @@ if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "zwcv2 v1.5.0-ladder start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "cvchg v1.5.0-ladder start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""
@@ -595,7 +595,7 @@ while true; do
         if [ $(( _nowh - ${ladder_health_ms:-0} )) -ge 60000 ]; then
             ladder_health_ms=$_nowh
             # 心跳：确认健康检查确实在执行（每分钟一行，便于排查"钩子死了没人发现"）
-            log "HEALTH tick hook_on=$ladder_hook_on puc_stat=[$(cat /sys/module/lcffix/parameters/puc_stat 2>/dev/null)]"
+            log "HEALTH tick hook_on=$ladder_hook_on puc_stat=[$(cat /sys/module/cvchg/parameters/puc_stat 2>/dev/null)]"
             ladder_health
         fi
     fi
@@ -604,7 +604,7 @@ while true; do
         # 注意：这里**不再**用 vbat 触发。端压越限由 HARD_RED(冻升) / EMERG(降流) / FAILSAFE(锁存) 处理；
         # 一旦在此处关钩子，内核满充票立刻生效 -> PPS 直接退 5V（实测 4565mV 就掉），属于自伤。
         if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
-            lcf_set full_hook 0 || true
+            cv_set full_hook 0 || true
             full_hook_on=0
             log "FULL_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (kernel full-vote restored)"
         fi
@@ -612,7 +612,7 @@ while true; do
     # LADDER_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 把阶梯表末档还给内核
     if [ "$ladder_hook_on" = "1" ]; then
         if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
-            lcf_set ladder_hook 0 || true
+            cv_set ladder_hook 0 || true
             ladder_hook_on=0
             log "LADDER_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (ladder table restored)"
         fi
@@ -785,7 +785,7 @@ while true; do
             log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current sp=$eff_setpoint cv=$cv_only target=$target_current"
         fi
         if [ "$FULL_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } && [ "$full_hook_on" = "0" ]; then
-            if lcf_set full_hook 1; then
+            if cv_set full_hook 1; then
                 full_hook_on=1
                 log "FULL_HOOK on type=$g_chgtype target=$FULL_HOOK_MV max_temp=$FULL_HOOK_MAX_TEMP (kernel full-vote suppressed)"
             fi
@@ -794,7 +794,7 @@ while true; do
         # 阶梯末档改写：把三方 PPS/UFCS 曲线末档从 4500 抬到 SETPOINT+margin（默认 4570）
         if [ "$LADDER_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } \
            && [ "$eff_setpoint" -ge 4500 ] && [ "$ladder_hook_on" = "0" ]; then
-            if lcf_set ladder_vbat "$LADDER_MV" && lcf_set ladder_hook 1; then
+            if cv_set ladder_vbat "$LADDER_MV" && cv_set ladder_hook 1; then
                 ladder_hook_on=1
                 log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV setpoint=$eff_setpoint"
                 ladder_health

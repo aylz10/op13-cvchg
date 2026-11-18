@@ -6,7 +6,7 @@ case "$0" in
     *)   _pdir=. ;;
 esac
 MODDIR=$(cd "$_pdir" 2>/dev/null && pwd)
-[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/zwcv2_lcffix
+[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/cvchg
 
 if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"

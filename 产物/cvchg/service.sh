@@ -1,14 +1,14 @@
 #!/system/bin/sh
 # fail-safe：服务起手清满充钩子
-P=/sys/module/lcffix/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-P=/sys/module/lcffix/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/cvchg/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
+P=/sys/module/cvchg/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
 # 开机自启服务（UFCS/PPS 多协议恒压 + >=50°C 交还原厂 + watchdog）
 case "$0" in
     */*) _sdir=${0%/*} ;;
     *)   _sdir=. ;;
 esac
 MODDIR=$(cd "$_sdir" 2>/dev/null && pwd)
-[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/zwcv2_lcffix
+[ -n "$MODDIR" ] || MODDIR=/data/adb/modules/cvchg
 
 . "$MODDIR/lib/common.sh"
 
@@ -16,7 +16,7 @@ LOGDIR=$MODDIR/logs
 KEEP_CSV=10
 KEEP_LOG=2
 mkdir -p "$LOGDIR" 2>/dev/null
-LOG=$LOGDIR/zwcv2_lcffix.log
+LOG=$LOGDIR/cvchg.log
 
 if [ -f "$LOG" ]; then
     i=$KEEP_LOG
@@ -34,7 +34,7 @@ echo "[$(log_ts)] service start MODDIR=$MODDIR" >> "$LOG"
 LOG="$LOG" setsid sh "$MODDIR/bin/watchdog.sh" $$ "$MODDIR" >> "$LOG" 2>&1 &
 
 apply_protocol_modes() {
-    conf_parse_file "$MODDIR/zwcv1.conf"
+    conf_parse_file "$MODDIR/cvchg.conf"
     if ! enforce_protocol_safety; then
         echo "[$(log_ts)] ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1" >> "$LOG"
     fi
@@ -43,7 +43,7 @@ apply_protocol_modes() {
 
 service_sync_lifecycle() {
     local force_clear=${1:-0} _bt=""
-    conf_parse_file "$MODDIR/zwcv1.conf"
+    conf_parse_file "$MODDIR/cvchg.conf"
     read_batt_temp && _bt=$_batt_temp
     if ht_hold_is_active "$_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
         if is_num "$_bt" && [ "$_bt" -ge "$ENGAGE_MAX_TEMP" ]; then
@@ -72,14 +72,14 @@ while [ $i -lt 120 ]; do
 done
 sleep 25
 
-if lcffix_loaded; then
-    echo "[$(log_ts)] lcffix already loaded" >> "$LOG"
+if cvchg_loaded; then
+    echo "[$(log_ts)] cvchg already loaded" >> "$LOG"
 else
-    insmod "$MODDIR/bin/lcffix.ko" >> "$LOG" 2>&1
-    echo "[$(log_ts)] insmod lcffix rc=$?" >> "$LOG"
+    insmod "$MODDIR/bin/cvchg.ko" >> "$LOG" 2>&1
+    echo "[$(log_ts)] insmod cvchg rc=$?" >> "$LOG"
 fi
 
-conf_parse_file "$MODDIR/zwcv1.conf"
+conf_parse_file "$MODDIR/cvchg.conf"
 _boot_bt=""
 read_batt_temp && _boot_bt=$_batt_temp
 if ht_hold_is_active "$_boot_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
@@ -88,11 +88,11 @@ if ht_hold_is_active "$_boot_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
     echo "[$(log_ts)] HIGH_TEMP_BOOT_HOLD temp=${_boot_bt:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP" >> "$LOG"
 else
     ht_hold_clear
-    if [ -w "$LCF_PARAM_DIR/puc_stat" ]; then
-        read_val "$LCF_PARAM_DIR/puc_stat"; _ps=$_rv
+    if [ -w "$CVCHG_PARAM_DIR/puc_stat" ]; then
+        read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
         echo "[$(log_ts)] hooks: puc_stat=$_ps" >> "$LOG"
     else
-        echo "[$(log_ts)] ERROR: lcffix 参数目录不可写，钩子无法控制" >> "$LOG"
+        echo "[$(log_ts)] ERROR: cvchg 参数目录不可写，钩子无法控制" >> "$LOG"
     fi
     clear_all_forces
     apply_protocol_modes
@@ -101,7 +101,7 @@ fi
 
 export MODDIR
 export LOG_DIR="$LOGDIR"
-export CONF="$MODDIR/zwcv1.conf"
+export CONF="$MODDIR/cvchg.conf"
 while true; do
     service_sync_lifecycle 0 || true
     if [ -x "$MODDIR/bin/charger_wait" ]; then
@@ -126,12 +126,12 @@ while true; do
     else
         echo "[$(log_ts)] pre-start high-temp hold -> keep stock (forces released)" >> "$LOG"
     fi
-    echo "[$(log_ts)] charger online -> start zwcv2" >> "$LOG"
-    sh "$MODDIR/bin/zwcv2.sh" >> "$LOG" 2>&1
+    echo "[$(log_ts)] charger online -> start cvchg" >> "$LOG"
+    sh "$MODDIR/bin/cvchg.sh" >> "$LOG" 2>&1
     rc=$?
     service_sync_lifecycle 1 || true
-    echo "[$(log_ts)] zwcv2 exited rc=$rc" >> "$LOG"
-    ls -1t "$LOGDIR"/zwcv2-run-*.csv 2>/dev/null | tail -n +$((KEEP_CSV + 1)) | while IFS= read -r f; do rm -f "$f"; done
+    echo "[$(log_ts)] cvchg exited rc=$rc" >> "$LOG"
+    ls -1t "$LOGDIR"/cvchg-run-*.csv 2>/dev/null | tail -n +$((KEEP_CSV + 1)) | while IFS= read -r f; do rm -f "$f"; done
     read_val /sys/class/power_supply/usb/online
     [ "$_rv" = "1" ] && sleep 60
 done

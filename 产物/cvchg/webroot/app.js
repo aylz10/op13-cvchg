@@ -1,8 +1,8 @@
-/* zwcv2_lcffix MIUIX WebUI 前端控制逻辑 */
+/* cvchg MIUIX WebUI 前端控制逻辑 */
 (function () {
   "use strict";
 
-  var DEFAULT_MODULE_DIR = "/data/adb/modules/zwcv2_lcffix";
+  var DEFAULT_MODULE_DIR = "/data/adb/modules/cvchg";
   var POLL_MS = 2500;
   var OP_TIMEOUT_MS = 25000;
 
@@ -41,8 +41,8 @@
   };
 
   var ERR_MAP = {
-    lcffix_not_armed: "lcffix 内核模块未启用或未加载",
-    lcffix_not_loaded: "lcffix 内核模块未加载",
+    cvchg_not_armed: "cvchg 内核模块未启用或未加载",
+    cvchg_not_loaded: "cvchg 内核模块未加载",
     invalid_curve: "温控曲线无效：需满足 20°C ≤ TLO < TMID < THI ≤ 50°C 且 地板 ≤ I* ≤ 13700",
     invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 50°C",
     invalid_value: "参数超出安全校验范围，请检查输入",
@@ -130,7 +130,7 @@
         resolve({ code: -1, out: "", err: "no_ksu" });
         return;
       }
-      var name = "__zwcv2_cb_" + (++cbSeq) + "_" + Date.now();
+      var name = "__cvchg_cb_" + (++cbSeq) + "_" + Date.now();
       var done = false;
       var timer = setTimeout(function () { finish(-2, "", "timeout"); }, timeoutMs);
 
@@ -397,7 +397,7 @@ function closeModal() {
     if (isHt) {
       var mxT = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
       var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
-      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭 lcffix，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
+      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭 cvchg，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
     }
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
@@ -417,7 +417,7 @@ function closeModal() {
       }
     }
     if (d.CFG_PRESET_OVERRIDE === "1" && d.CFG_TEMP_PRESET !== "custom") {
-      addNotice("info", "检测到 zwcv1.conf 存在未注释的曲线覆盖项，当前温度拐点已被手动覆盖。");
+      addNotice("info", "检测到 cvchg.conf 存在未注释的曲线覆盖项，当前温度拐点已被手动覆盖。");
     }
   }
 
@@ -1376,7 +1376,7 @@ function closeModal() {
 
   function initTheme() {
     var saved = "";
-    try { saved = localStorage.getItem("zwcv2_theme") || ""; } catch (e) {}
+    try { saved = localStorage.getItem("cvchg_theme") || ""; } catch (e) {}
     if (saved === "light" || saved === "dark") {
       document.documentElement.setAttribute("data-theme", saved);
     }
@@ -1387,7 +1387,7 @@ function closeModal() {
       }
       var next = cur === "dark" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", next);
-      try { localStorage.setItem("zwcv2_theme", next); } catch (e) {}
+      try { localStorage.setItem("cvchg_theme", next); } catch (e) {}
       toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
     });
   }
@@ -1544,7 +1544,7 @@ function closeModal() {
     });
 
     $("resetConfBtn").addEventListener("click", function () {
-      openModal("恢复默认配置", "将把 zwcv1.conf 重置为默认参数（balanced + UFCS/VOOC/PPS 全开）。确认重置？", async function () {
+      openModal("恢复默认配置", "将把 cvchg.conf 重置为默认参数（balanced + UFCS/VOOC/PPS 全开）。确认重置？", async function () {
         setBusy(true);
         mutationGen++;
         try {
