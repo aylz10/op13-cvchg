@@ -299,9 +299,8 @@ html, body {
   width: calc(var(--mx-tab-count) * 100%);
   transform: translate3d(0,0,0);
   transition: transform .4s cubic-bezier(.2, 1, .2, 1);
-  will-change: transform;
 }
-.mx-swipe__track.is-dragging { transition: none; }
+.mx-swipe__track.is-dragging { transition: none; will-change: transform; }
 /* 隔离三个面板的重绘范围 */
 .tab-panel {
   display: block;
@@ -315,7 +314,7 @@ html, body {
   overscroll-behavior-y: auto;
   touch-action: pan-y;
   scrollbar-width: none;
-  padding: calc(12px + var(--top-inset)) 16px calc(150px + var(--bottom-inset));
+  padding: calc(4px + var(--top-inset)) 16px calc(96px + var(--bottom-inset));
 }
 .tab-panel::-webkit-scrollbar { width: 0; height: 0; display: none; }
 .tab-panel[aria-hidden="true"] { pointer-events: none; }
@@ -1359,31 +1358,31 @@ body.modal-open::-webkit-scrollbar {
 .nav-item.active svg { transform: translate3d(0,-1px,0) scale(1.12); }
 @media (prefers-reduced-motion: reduce) { .tab-panel.active { animation: none; } .nav-item svg { transition: none; } }
 
-/* ===== 导航选中指示块（MD3 数值照抄 Hybrid Mount） ===== */
+/* ===== 导航选中指示块：整块胶囊（包住图标+文字） ===== */
 .nav-item {
+  position: relative;
   gap: 2px;
   background: transparent;
-  border-radius: 16px;
   transition: color .2s ease;
 }
 .nav-item__ind {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 32px; height: 32px;              /* 未选中 32×32 = 圆 */
-  border-radius: 24px;                     /* 选中 56×32 时两端成胶囊 */
+  position: absolute;
+  inset: 5px 6px;
+  border-radius: 999px;
   background: transparent;
+  opacity: 0;
+  transform: scale(.72);
   pointer-events: none;
-  transition: width .2s ease, background-color .2s ease,
-              transform .25s var(--mx-spring-nav);   /* 弹簧是我们自己加的 */
+  z-index: 0;
+  transition: transform .2s ease, opacity .2s ease, background-color .2s ease;
 }
 .nav-item.active .nav-item__ind {
-  width: 56px;
-  background: var(--mx-primary-tint);      /* 原 #e8def8，改用主题色浅底 */
+  opacity: 1;
+  transform: scale(1);
+  background: var(--mx-primary-tint);
 }
-.nav-item.active .nav-item__ind svg { color: var(--mx-primary-text); }
-.nav-item__ind svg { width: 24px; height: 24px; display: block; }
-/* 按压回弹（包里没有，改写）：按下缩到 .9、选中常态 1.04 */
-.nav-item:active .nav-item__ind { transform: scale(.9); }
-.nav-item.active .nav-item__ind { transform: scale(1); }
+.nav-item > svg, .nav-item > span:not(.nav-item__ind) { position: relative; z-index: 1; }
+.nav-item:active .nav-item__ind { transform: scale(.94); }
 @media (prefers-reduced-motion: reduce) {
   .nav-item__ind { transition-duration: .01ms; }
 }
