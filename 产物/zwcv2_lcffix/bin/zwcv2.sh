@@ -50,6 +50,10 @@ LOG_DIR=$LOG_DIR
 mkdir -p "$LOG_DIR" 2>/dev/null
 LOGCSV=$LOG_DIR/zwcv2-run-$(date +%s).csv
 INTEGRAL_CLAMP=200
+# 粗调段（v1.6.3）：离上限还远时按绝对值爬升，避免"早接管 + 1%/拍"造成 2 分钟软启动
+# （实测原厂 UFCS 接管时 3.4A，1%/拍 ≈ 50mA/s，需 117s 才到 9.1A；原厂自己是 ~630mA/s）
+RAMP_COARSE_MA=500          # 每拍绝对增量 mA（0 = 关闭，退回纯 1%/拍）
+RAMP_COARSE_BELOW_PCT=85    # 目标低于 cap 的该百分比时才用粗调段
 MAX_STEP_EMERG_PCT=8
 pid_integral=0
 pid_last_error=0
@@ -394,7 +398,13 @@ pid_step() {
         _pid_write=1
         return 0
     elif [ "$adjust" != "0" ]; then
-        next_curr=$(( target_current * (100 + adjust) / 100 ))
+        if [ "$adjust" -gt 0 ] && [ "${RAMP_COARSE_MA:-0}" -gt 0 ] && [ "$cap_current" -gt 0 ] \
+           && [ "$target_current" -lt $(( cap_current * ${RAMP_COARSE_BELOW_PCT:-85} / 100 )) ] \
+           && [ "$g_vbat_mv" -lt $(( eff_setpoint - 120 )) ]; then
+            next_curr=$(( target_current + RAMP_COARSE_MA ))
+        else
+            next_curr=$(( target_current * (100 + adjust) / 100 ))
+        fi
         [ "$adjust" -gt 0 ] && [ "$next_curr" -le "$target_current" ] && next_curr=$((target_current + 1))
         [ "$adjust" -lt 0 ] && [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
         target_current=$next_curr
