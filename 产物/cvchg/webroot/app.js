@@ -76,6 +76,8 @@
     logFilter: "all",
     rawLogs: "",
     csvLoaded: false,
+    csvLoading: false,
+    csvPoints: [],
     csvDetail: null,
     csvSeries: { power: true, current: true, temp: true, soc: false, vbat: false },
     csvScrubIdx: null,
@@ -759,12 +761,22 @@ function closeModal() {
     $("pucPatched").textContent = d.PUC_PATCHED || "0";
     $("pucSkipped").textContent = d.PUC_SKIPPED || "0";
     $("ladderState").textContent = ladderStateText(d);
-    $("battInfo").textContent = (d.BATT_SOH || "—") + "% · " + (d.BATT_RM || "—") + "/" + (d.BATT_FCC || "—") + " mAh";
+    var soh = String(d.BATT_SOH || "").split("|")[0];
+    $("battSoh").textContent = soh && soh !== "0" ? soh + " %" : "—";
+    $("battCap").textContent = (d.BATT_RM || "—") + " / " + (d.BATT_FCC || "—") + " mAh";
     setSwitch("ladderSwitch", d.LADDER_HOOK === "1");
     setSwitch("fullHookSwitch", d.FULL_HOOK === "1");
     $("ladderSwitch").disabled = d.HOOK_LOADED !== "1";
     $("fullHookSwitch").disabled = d.HOOK_LOADED !== "1";
     if ($("ladderResetHint")) $("ladderResetHint").textContent = ladderStateText(d);
+
+    if (state.tab === "overview" && !state.csvLoaded && !state.csvLoading) {
+      state.csvLoading = true;
+      loadDiag(true).then(function () {
+        state.csvLoaded = true;
+        state.csvLoading = false;
+      }, function () { state.csvLoading = false; });
+    }
 
     if (!state.dirty) {
       fillTuningForm(d);
@@ -1247,6 +1259,13 @@ function closeModal() {
     grp.innerHTML = parts.join("");
   }
 
+  function abbrVal(v, meta) {
+    var unit = meta.unit || "";
+    if (unit === "mA" && Math.abs(v) >= 1000) return (v / 1000).toFixed(2) + "A";
+    if (Math.abs(v) >= 10000) return (v / 1000).toFixed(1) + "k" + unit;
+    return v.toFixed(meta.dec === 3 ? 2 : (meta.dec === 1 ? 1 : 0)) + unit;
+  }
+
   function renderCsvDetailChart() {
     var svg = $("csvDetailSvg");
     if (!svg) return;
@@ -1312,15 +1331,25 @@ function closeModal() {
     // Left axis labels (primary series)
     var leftMeta = active[0];
     var leftDom = domains[leftMeta.key];
-    html.push('<text x="' + (padL - 4) + '" y="' + (padT + 4) + '" text-anchor="end" fill="' + leftMeta.color + '" font-size="9.5" font-weight="600">' + leftDom.hi.toFixed(leftMeta.dec === 3 ? 2 : 0) + leftMeta.unit + '</text>');
-    html.push('<text x="' + (padL - 4) + '" y="' + (H - padB) + '" text-anchor="end" fill="' + leftMeta.color + '" font-size="9.5">' + leftDom.lo.toFixed(leftMeta.dec === 3 ? 2 : 0) + '</text>');
+    html.push('<text x="' + (padL - 4) + '" y="' + (padT + 4) + '" text-anchor="end" fill="' + leftMeta.color + '" font-size="9.5" font-weight="600">' + abbrVal(leftDom.hi, leftMeta) + '</text>');
+    html.push('<text x="' + (padL - 4) + '" y="' + (H - padB) + '" text-anchor="end" fill="' + leftMeta.color + '" font-size="9.5">' + abbrVal(leftDom.lo, leftMeta) + '</text>');
 
     // Right axis labels (secondary series if >=2 active)
     if (active.length > 1) {
       var rightMeta = active[1];
       var rightDom = domains[rightMeta.key];
-      html.push('<text x="' + (W - padR + 4) + '" y="' + (padT + 4) + '" text-anchor="start" fill="' + rightMeta.color + '" font-size="9.5" font-weight="600">' + rightDom.hi.toFixed(rightMeta.dec === 3 ? 2 : 0) + rightMeta.unit + '</text>');
-      html.push('<text x="' + (W - padR + 4) + '" y="' + (H - padB) + '" text-anchor="start" fill="' + rightMeta.color + '" font-size="9.5">' + rightDom.lo.toFixed(rightMeta.dec === 3 ? 2 : 0) + '</text>');
+      html.push('<text x="' + (W - 2) + '" y="' + (padT + 4) + '" text-anchor="end" fill="' + rightMeta.color + '" font-size="9.5" font-weight="600">' + abbrVal(rightDom.hi, rightMeta) + '</text>');
+      html.push('<text x="' + (W - 2) + '" y="' + (H - padB) + '" text-anchor="end" fill="' + rightMeta.color + '" font-size="9.5">' + abbrVal(rightDom.lo, rightMeta) + '</text>');
+    }
+
+    // 量程说明：各系列独立缩放，底部统一列出，避免轴标签被挤压
+    if ($("csvAxisNote")) {
+      var parts = [];
+      for (var ni = 0; ni < active.length; ni++) {
+        var nm = active[ni], nd = domains[nm.key];
+        parts.push(nm.label + " " + abbrVal(nd.lo, nm) + "–" + abbrVal(nd.hi, nm));
+      }
+      $("csvAxisNote").textContent = (active.length > 1 ? "各曲线按自身量程独立缩放：" : "") + parts.join("　·　");
     }
 
     // X-axis clock ticks
@@ -1447,6 +1476,7 @@ function closeModal() {
     var rows = String(kv._BODY || "").trim().split(/\r?\n/).filter(Boolean);
     var points = parseCsvPoints(rows);
     state.csvDetail = { file: filename, kv: kv, points: points };
+    state.csvPoints = points;
     renderCsvChart(points);
     var modal = $("csvModalBackdrop");
     if (modal && !modal.hidden) {
@@ -1500,6 +1530,9 @@ function closeModal() {
     var navs = document.querySelectorAll(".nav-item");
     for (var j = 0; j < navs.length; j++) {
       navs[j].classList.toggle("active", navs[j].getAttribute("data-tab") === tab);
+    }
+    if (tab === "overview" && state.csvLoaded) {
+      setTimeout(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} }, 30);
     }
     if (tab === "diag") {
       var needChart = !state.csvLoaded;

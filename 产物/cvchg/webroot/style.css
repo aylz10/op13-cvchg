@@ -695,6 +695,7 @@ html, body {
 }
 
 .save-bar {
+  display: none;
   position: sticky;
   bottom: calc(78px + var(--bottom-inset));
   display: flex;
@@ -714,6 +715,7 @@ html, body {
   font-weight: 500;
   color: var(--mx-text-sec);
 }
+.save-bar.dirty { display: flex; }
 .save-bar.dirty span { color: var(--mx-primary-text); font-weight: 600; }
 .save-bar-btns { display: flex; gap: 8px; }
 
@@ -1178,4 +1180,28 @@ body.modal-open::-webkit-scrollbar {
   .form-grid { grid-template-columns: 1fr; }
   .csv-stats { grid-template-columns: repeat(2, 1fr); }
   .hero-num { font-size: 38px; }
+}
+
+.close-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--mx-border);
+  background: var(--mx-surface-2);
+  color: var(--mx-text-sec);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+.close-pill svg { width: 13px; height: 13px; stroke-width: 2.4; }
+.close-pill:active { transform: scale(0.95); }
+.csv-axis-note {
+  margin: 2px 0 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--mx-text-muted);
+  word-break: break-word;
 }

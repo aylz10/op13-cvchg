@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -251,6 +251,25 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
+            <h2>高温退回原厂 (滞回保护)</h2>
+            <p>达到上限即清零节点并关闭 cvchg，完全交还原厂接管</p>
+          </div>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>退回阈值 MAX_TEMP (°C, ≤50)</span>
+            <input id="inEngageMaxTemp" type="number" step="0.5" min="35" max="50">
+          </label>
+          <label class="field">
+            <span>恢复阈值 RESUME_TEMP (°C, 30–49.5)</span>
+            <input id="inEngageResumeTemp" type="number" step="0.5" min="30" max="49.5">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
             <h2>内核钩子开关</h2>
             <p>两个 kprobe 拦截的总开关；计数器在「诊断」页</p>
           </div>
@@ -280,24 +299,7 @@
 
 
 
-      <section class="miuix-card">
-        <div class="card-head">
-          <div>
-            <h2>高温退回原厂 (滞回保护)</h2>
-            <p>达到上限即清零节点并关闭 cvchg，完全交还原厂接管</p>
-          </div>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>退回阈值 MAX_TEMP (°C, ≤50)</span>
-            <input id="inEngageMaxTemp" type="number" step="0.5" min="35" max="50">
-          </label>
-          <label class="field">
-            <span>恢复阈值 RESUME_TEMP (°C, 30–49.5)</span>
-            <input id="inEngageResumeTemp" type="number" step="0.5" min="30" max="49.5">
-          </label>
-        </div>
-      </section>
+      
 
       <section class="miuix-card">
         <div class="card-head">
@@ -499,7 +501,8 @@
           <div class="kv-cell"><span>末档改写次数</span><b id="pucPatched">—</b></div>
           <div class="kv-cell"><span>跳过曲线次数</span><b id="pucSkipped">—</b></div>
           <div class="kv-cell"><span>阶梯钩子状态</span><b id="ladderState">—</b></div>
-          <div class="kv-cell"><span>电池健康 / 容量</span><b id="battInfo">—</b></div>
+          <div class="kv-cell"><span>电池健康 SOH</span><b id="battSoh">—</b></div>
+          <div class="kv-cell"><span>剩余 / 设计容量</span><b id="battCap">—</b></div>
         </div>
 
       </section>
@@ -579,11 +582,12 @@
           <h3 id="csvModalTitle">充电曲线详情</h3>
           <p class="csv-modal-sub" id="csvModalSub">—</p>
         </div>
-        <button class="icon-btn csv-modal-close" id="csvModalClose" type="button" aria-label="关闭弹窗">
+        <button class="close-pill" id="csvModalClose" type="button" aria-label="关闭">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
             <line x1="6" y1="6" x2="18" y2="18"></line>
             <line x1="18" y1="6" x2="6" y2="18"></line>
           </svg>
+          <span>关闭</span>
         </button>
       </div>
 
@@ -599,6 +603,7 @@
         <svg id="csvDetailSvg" viewBox="0 0 360 198" preserveAspectRatio="none" aria-label="多维充电交互曲线"></svg>
       </div>
 
+      <div class="csv-axis-note" id="csvAxisNote">各曲线按自身量程独立缩放</div>
       <div class="csv-detail-readout" id="csvDetailReadout">触摸图表查看详细数据</div>
 
       <div class="kv-grid csv-kpi-grid" id="csvDetailGrid"></div>
@@ -620,6 +625,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=11"></script>
+  <script src="app.js?v=12"></script>
 </body>
 </html>
