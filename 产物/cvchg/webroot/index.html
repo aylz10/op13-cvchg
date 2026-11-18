@@ -18,12 +18,11 @@
     html[data-theme="dark"] { background: #000; }
     @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) { background: #000; } }
     body { margin: 0; height: 100%; overflow: hidden; }
-    /* 首帧门控：只 gate 视觉，不 gate 布局 */
-    html.mx-boot .app, html.mx-boot .floating-nav { opacity: 0; }
-    .app, .floating-nav { transition: opacity .18s cubic-bezier(.215,.61,.355,1); }
+    /* 视觉门控已移除：任何"先隐藏再显示"的策略一旦出错就是整页不可见，
+       这里改为永不隐藏。首屏防抖只靠延迟数据渲染，不靠隐藏 UI。 */
   </style>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=16">
+  <link rel="stylesheet" href="style.css?v=17">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -568,10 +567,11 @@
 
   <!-- MIUIX 悬浮底部胶囊导航栏 -->
   <div class="save-bar" id="saveBar">
-  <span id="dirtyText">参数已同步</span>
-  <div class="save-bar-btns">
-  <button class="miuix-btn neutral small" id="discardBtn" type="button" disabled>撤销</button>
-  <button class="miuix-btn primary small" id="saveConfBtn" type="button" disabled>应用参数</button>
+    <span id="dirtyText">参数已同步</span>
+    <div class="save-bar-btns">
+      <button class="miuix-btn neutral small" id="discardBtn" type="button" disabled>撤销</button>
+      <button class="miuix-btn primary small" id="saveConfBtn" type="button" disabled>应用参数</button>
+    </div>
   </div>
 
   <nav class="floating-nav" aria-label="主导航">
