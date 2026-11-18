@@ -114,9 +114,61 @@ static bool kname_eq(const char *p, const char *lit, int len)
 	return true;
 }
 
+/* 前置声明：安全读（定义在文件后半部） */
+static int puc_rd(void *dst, const void *src, size_t n);
+static unsigned long puc_rd_u64(const void *src);
+static u32 puc_rd_u32(const void *src);
+
+/* ============================================================================
+ * C 阶段只读探针：确认 UFCS 电流上限的三处落点关系
+ *   chip+0xf1c  = votable MIN 聚合结果（oplus_ufcs_curr_vote_callback 写入）
+ *   chip+0xbd4  = MAX_VOTER 的初值来源（本机 9100，来自 DT）
+ *   chip+0x101c = ufcs_pr_set_pdo 二次夹断后的实际 PDO 电流
+ * 只读、不改任何值。写 ufcs_probe=1 生效，值变化时才打印（上限 400 条）。
+ * ==========================================================================*/
+static bool ufcs_probe;
+module_param(ufcs_probe, bool, 0644);
+MODULE_PARM_DESC(ufcs_probe, "1 = dump UFCS_CURR vote + chip{f1c,bd4,pdo} (read-only)");
+
+static atomic_t ufcs_dumps = ATOMIC_INIT(0);
+static u32 ufcs_lf1c, ufcs_lbd4, ufcs_lpdo;
+
+static void ufcs_probe_vote(unsigned long votable, const char *client, u32 en, u32 val)
+{
+	unsigned long chip;
+	char nb[8];
+	u32 f1c, bd4, pdo;
+
+	if (!votable || votable < KADDR_MIN || (votable & 7))
+		return;
+	/* votable->name 在 +0x0（见 votable_name(): ldr x0,[x0]）*/
+	puc_rd(nb, (const void *)puc_rd_u64((const void *)votable), sizeof(nb));
+	if (nb[0] != 'U' || nb[1] != 'F' || nb[2] != 'C' || nb[3] != 'S')
+		return;
+	chip = (unsigned long)puc_rd_u64((const void *)(votable + 0x168));
+	if (chip < KADDR_MIN || (chip & 7))
+		return;
+	f1c = puc_rd_u32((const void *)(chip + 0xf1c));
+	bd4 = puc_rd_u32((const void *)(chip + 0xbd4));
+	pdo = puc_rd_u32((const void *)(chip + 0x101c));
+	if (f1c == ufcs_lf1c && bd4 == ufcs_lbd4 && pdo == ufcs_lpdo)
+		return;
+	ufcs_lf1c = f1c;
+	ufcs_lbd4 = bd4;
+	ufcs_lpdo = pdo;
+	if (atomic_inc_return(&ufcs_dumps) > 400)
+		return;
+	pr_info("cvchg: UFCS vote cli=%s en=%u val=%u | f1c=%u bd4=%u pdo=%u\n",
+		client ? client : "?", en, val, f1c, bd4, pdo);
+}
+
 static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	const char *client = (const char *)regs->regs[1];	/* x1 = client name */
+	unsigned long votable = (unsigned long)regs->regs[0];	/* x0 = votable */
+
+	if (READ_ONCE(ufcs_probe))
+		ufcs_probe_vote(votable, client, (u32)regs->regs[2], (u32)regs->regs[3]);
 
 	if (!READ_ONCE(full_hook))
 		return 0;

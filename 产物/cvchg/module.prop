@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.8.0-cvchg
-versionCode=29
+version=v1.8.1-probe
+versionCode=30
 author=枫落1911
-description=v1.8.0-cvchg：模块更名为 cvchg（原名 zwcv2_lcffix，lcffix 机制已删除故改名）。架构：用户态 PID 恒压控流 + 温控折线 + 三层电压保护 + 高温交还原厂；内核两个 kprobe（阶梯末档 4500→4570 改写、满充票拦截）。实测原厂100W UFCS 3%→100% 32.7 分钟、尾段 vbus 9082-9143mV 零掉压、满充票拦截 92 次。新增起始粗调段（RAMP_COARSE_MA/RAMP_COARSE_BELOW_PCT）修复 v1.5.0 起的爬升慢回归。
+description=v1.8.1-probe：新增只读探针 ufcs_probe（C 阶段）——在 vote() 钩子里 dump UFCS_CURR 的 chip 三字段 (0xf1c=votable MIN 聚合结果 / 0xbd4=MAX_VOTER 初值来源 / 0x101c=ufcs_pr_set_pdo 二次夹断后的实际 PDO 电流)，值变化才打印、上限 400 条，只读不改任何值。用于在只有 100W 头的情况下验证"抬 votable 是否会被 0xbd4 二次夹断"。
 updateJson=
