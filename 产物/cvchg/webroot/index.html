@@ -8,9 +8,6 @@
   <!-- 首帧定主题：早于任何样式表，避免深色模式白闪 -->
   <script>
     (function () {
-      var t = "";
-      try { t = localStorage.getItem("cvchg_theme") || ""; } catch (e) {}
-      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
       document.documentElement.classList.add("mx-boot");
       // 硬兜底：即使 app.js 没跑起来也不能永久白屏
       setTimeout(function () { document.documentElement.classList.remove("mx-boot"); }, 1500);
@@ -26,7 +23,7 @@
     .app, .floating-nav { transition: opacity .18s cubic-bezier(.215,.61,.355,1); }
   </style>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=15">
+  <link rel="stylesheet" href="style.css?v=16">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -508,12 +505,6 @@
         </div>
       </section>
 
-      <div class="save-bar" id="saveBar">
-        <span id="dirtyText">参数已同步</span>
-        <div class="save-bar-btns">
-          <button class="miuix-btn neutral small" id="discardBtn" type="button" disabled>撤销</button>
-          <button class="miuix-btn primary small" id="saveConfBtn" type="button" disabled>应用参数</button>
-        </div>
       </div>
     </main>
 
@@ -576,6 +567,13 @@
   </div>
 
   <!-- MIUIX 悬浮底部胶囊导航栏 -->
+  <div class="save-bar" id="saveBar">
+  <span id="dirtyText">参数已同步</span>
+  <div class="save-bar-btns">
+  <button class="miuix-btn neutral small" id="discardBtn" type="button" disabled>撤销</button>
+  <button class="miuix-btn primary small" id="saveConfBtn" type="button" disabled>应用参数</button>
+  </div>
+
   <nav class="floating-nav" aria-label="主导航">
     <button type="button" class="nav-item active" data-tab="overview">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -668,6 +666,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=23"></script>
+  <script src="app.js?v=24"></script>
 </body>
 </html>

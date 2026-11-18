@@ -701,9 +701,16 @@ html, body {
 }
 
 .save-bar {
-  display: none;
-  position: sticky;
-  bottom: calc(78px + var(--bottom-inset));
+  position: fixed;
+  left: 50%;
+  bottom: calc(92px + var(--bottom-inset));
+  width: calc(100% - 32px);
+  max-width: 488px;
+  z-index: 60;
+  transform: translate(-50%, 140%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform .26s cubic-bezier(.2,1,.2,1), opacity .18s linear;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -720,7 +727,8 @@ html, body {
   font-weight: 500;
   color: var(--mx-text-sec);
 }
-.save-bar.dirty { display: flex; }
+.save-bar.dirty { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
+.topbar h1, .brand-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .save-bar.dirty span { color: var(--mx-primary-text); font-weight: 600; }
 .save-bar-btns { display: flex; gap: 8px; }
 

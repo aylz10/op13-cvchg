@@ -1902,22 +1902,17 @@ function closeModal() {
   }
 
   function initTheme() {
-    var saved = "";
-    try { saved = localStorage.getItem("cvchg_theme") || ""; } catch (e) {}
-    if (saved === "light" || saved === "dark") {
-      document.documentElement.setAttribute("data-theme", saved);
-    }
+    // 与「一加13解容」一致：默认完全跟随系统（不持久化），只有本次会话手动切过才覆盖
+    // 这样系统切换深色时页面会自动跟随，不会因为上次点过按钮而"卡"在某个主题
     // 三态循环：跟随系统 -> 浅色 -> 深色 -> 跟随系统
     $("themeBtn").addEventListener("click", function () {
       var cur = document.documentElement.getAttribute("data-theme") || "auto";
       var next = cur === "auto" ? "light" : (cur === "light" ? "dark" : "auto");
       if (next === "auto") {
         document.documentElement.removeAttribute("data-theme");
-        try { localStorage.removeItem("cvchg_theme"); } catch (e) {}
         toast("已跟随系统外观");
       } else {
         document.documentElement.setAttribute("data-theme", next);
-        try { localStorage.setItem("cvchg_theme", next); } catch (e) {}
         toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
       }
     });
