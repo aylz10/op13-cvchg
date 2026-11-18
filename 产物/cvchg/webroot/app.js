@@ -225,6 +225,11 @@
       return null;
     }
     var n = Number(raw);
+    // 前端先按 min/max 拦截：后端是整包校验，一个越界键会让其余 34 个改动全部作废
+    var mn = el.min !== "" ? Number(el.min) : NaN;
+    var mx = el.max !== "" ? Number(el.max) : NaN;
+    if (isFinite(mn) && n < mn) { toast(label + " 不能小于 " + el.min); try { el.focus(); } catch (e) {} return null; }
+    if (isFinite(mx) && n > mx) { toast(label + " 不能大于 " + el.max); try { el.focus(); } catch (e) {} return null; }
     if (!isFinite(n)) {
       toast("数值格式无效: " + label);
       return null;
@@ -1798,20 +1803,19 @@ function closeModal() {
       });
     });
 
-    onEl("clearNodesBtn", "click", async function () {
-      setBusy(true);
-      mutationGen++;
-      try {
-        var res = await execAsync(sh("clear_forces"));
-        var kv = parseKV(res.out);
-        if (kv.RESULT !== "ok") {
-          toast(formatCmdError(res, kv, "清理节点失败"));
-          return;
+    onEl("clearNodesBtn", "click", function () {
+      openModal("仅清强控节点 / MMI", "会清空 FV_MAX/CHG_DISABLE 等强制写入节点并释放控制（不停止服务），确定继续？", async function () {
+        setBusy(true);
+        mutationGen++;
+        try {
+          var res = await execAsync(sh("clear_forces"));
+          var kv = parseKV(res.out);
+          toast(kv.RESULT === "ok" ? "已清空强控节点" : formatCmdError(res, kv, "清理失败"));
+        } finally {
+          setBusy(false);
+          await loadStatus(true);
         }
-        toast("已清理全部强控节点并恢复 mmi=1");
-        await loadStatus(true);
-        if (state.tab === "diag") loadNodes();
-      } finally { setBusy(false); }
+      });
     });
 
     onEl("resetConfBtn", "click", function () {
@@ -1948,6 +1952,12 @@ function closeModal() {
         try {
           var res = await execAsync(sh("set_hook " + node + " " + next));
           var kv = parseKV(res.out);
+          if (kv.RESULT === "ok") {
+            // 同步写入 conf：service.sh 启动时会清零内核节点，
+            // 只有 conf 里的 *_ENABLE=1 才能让控制器重新打开，否则重启后静默失效
+            var confKey = node === "ladder" ? "LADDER_HOOK_ENABLE" : "FULL_HOOK_ENABLE";
+            await execAsync(sh("set_conf " + confKey + "=" + next));
+          }
           if (kv.RESULT !== "ok") {
             toast(formatCmdError(res, kv, (on ? "关闭" : "开启") + label + " 失败"));
             await loadStatus(true);
@@ -1995,7 +2005,6 @@ function closeModal() {
       if (e.key === "Escape" && !$("csvSheet").hidden) closeCsvSheet();
     });
 
-    onEl("openCsvDetailBtn", "click", openCsvModal);
     onEl("csvChartTrigger", "click", openCsvModal);
     onEl("csvChartTrigger", "keydown", function (e) {
       if (e.key === "Enter" || e.key === " ") {
