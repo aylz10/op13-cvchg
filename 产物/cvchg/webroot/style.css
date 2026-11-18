@@ -742,7 +742,7 @@ html, body {
 .save-bar {
   position: fixed;
   left: 50%;
-  bottom: calc(84px + var(--bottom-inset));
+  bottom: calc(96px + var(--bottom-inset));
   width: auto;
   max-width: calc(100% - 32px);
   z-index: 60;
