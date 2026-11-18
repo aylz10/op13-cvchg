@@ -141,6 +141,15 @@ if [ "$(cat "$LOCKD/pid" 2>/dev/null)" != "$$" ]; then
     exit 0
 fi
 csv() { echo "$*" >> "$LOGCSV"; }
+
+# 关段自动压缩：把已关闭的历史会话压成 .gz（约省 84% 空间）；绝不压当前正在写的文件
+if command -v gzip >/dev/null 2>&1; then
+    for _old in "$LOG_DIR"/cvchg-run-*.csv; do
+        [ -f "$_old" ] || continue
+        [ "$_old" = "$LOGCSV" ] && continue
+        gzip -9 "$_old" 2>/dev/null || true
+    done
+fi
 fetch() {
     local _b_bsoc _b_stemp _b_rest
     read_battery_log || return 1

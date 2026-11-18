@@ -339,26 +339,12 @@ cmd_nodes() {
 }
 
 emit_csv_list_body() {
-    local files
-    files=$(ls -1t "$LOGDIR"/cvchg-run-*.csv 2>/dev/null | head -n 10)
-    [ -n "$files" ] || return 0
-    awk '
-        BEGIN { n=0 }
-        FNR==1 {
-            if (cur != "") {
-                sub(/.*\//, "", cur)
-                printf "CSV=%s|%d\n", cur, rows
-            }
-            cur=FILENAME; rows=0
-        }
-        { rows++ }
-        END {
-            if (cur != "") {
-                sub(/.*\//, "", cur)
-                printf "CSV=%s|%d\n", cur, rows
-            }
-        }
-    ' $files 2>/dev/null
+    local f rows
+    for f in $(ls -1t "$LOGDIR"/cvchg-run-*.csv "$LOGDIR"/cvchg-run-*.csv.gz 2>/dev/null | head -n 10); do
+        [ -f "$f" ] || continue
+        rows=$(csv_stream "$f" | awk 'END { print (NR > 0 ? NR - 1 : 0) }' 2>/dev/null)
+        printf 'CSV=%s|%s\n' "${f##*/}" "${rows:-0}"
+    done
 }
 
 cmd_diag() {
@@ -521,7 +507,7 @@ cmd_logs() {
 safe_csv_path() {
     local bn=$1
     case "$bn" in
-        cvchg-run-[0-9]*.csv)
+        cvchg-run-[0-9]*.csv|cvchg-run-[0-9]*.csv.gz)
             case "$bn" in */*|*..*) return 1 ;; esac
             [ -f "$LOGDIR/$bn" ] && { printf '%s/%s' "$LOGDIR" "$bn"; return 0; }
             ;;
@@ -529,22 +515,37 @@ safe_csv_path() {
     return 1
 }
 
+# 透明读取明文或 gzip 压缩的历史会话
+csv_stream() {
+    case "$1" in
+        *.gz) gzip -dc "$1" 2>/dev/null ;;
+        *) cat "$1" 2>/dev/null ;;
+    esac
+}
+
 cmd_csv_read() {
     local bn=$1 f
     f=$(safe_csv_path "$bn") || { printf 'RESULT=fail\nCODE=not_found\n'; return 1; }
     printf 'RESULT=ok\n'
     printf 'FILE=%s\n' "$bn"
-    awk -F, '
+    csv_stream "$f" | awk -F, '
         BEGIN {
             n=0; maxp=0; minp=0; maxi=0; mini=0; maxt=0; mint=0;
             minv=0; maxv=0; maxvbus=0; tr=0; prot=0; proto="";
             cv_soc=-1; ah=0; wh=0;
             start_ts_s="0"; end_ts_s="0"; start_ts=0; end_ts=0;
             start_soc=0; end_soc=0; prev_ts=0; prev_i=0; prev_pw=0;
-            idx_maxp=0; idx_minp=0; idx_maxt=0; idx_mint=0;
+            idx_maxp=0; idx_minp=0; idx_maxt=0; idx_mint=0; bad=0; prev_raw=0; started=0;
         }
         { sub(/\r$/, "") }
-        NR>1 && $1 != "init" && $2 != "init" && $2 != "" && $3 != "" {
+        NR==1 { next }
+        $1 == "init" || $2 == "init" || $1 == "" || $2 == "" { next }
+        {
+            # 读侧校验（抄 BatteryRecorder 的 RecordFileParser 三条规则）：
+            # 列数必须 >=9、时间戳/电量必须为数字、电压必须 >0、时间戳必须严格递增
+            if (NF < 9 || $1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+$/ || ($3 + 0) <= 0) { bad++; next }
+            if (started && ($1 + 0) <= prev_raw) { bad++; next }
+            prev_raw = $1 + 0; started = 1
             n++
             row[n]=$0
             ts_s=$1; gsub(/^[[:space:]]+|[[:space:]]+$/, "", ts_s)
@@ -592,7 +593,7 @@ cmd_csv_read() {
             printf "PEAK_W=%.1f\nMIN_W=%.1f\nPEAK_MA=%d\nMIN_MA=%d\nPEAK_T=%.1f\nMIN_T=%.1f\n", maxp, minp, int(maxi+0.5), int(mini+0.5), maxt/10.0, mint/10.0
             printf "MIN_VBAT_MV=%d\nMAX_VBAT_MV=%d\nPEAK_VBUS_MV=%d\n", int(minv+0.5), int(maxv+0.5), int(maxvbus+0.5)
             printf "CHARGE_AH=%.3f\nCHARGE_WH=%.2f\nEST_FCC_AH=%s\nPROTECT_HITS=%d\nCV_ONLY_SOC=%s\n", ah, wh, fcc, prot, cv_s
-            printf "TIMER_DONE=%d\nPROTO=%s\n---BEGIN---\n", tr, proto
+            printf "TIMER_DONE=%d\nPROTO=%s\nBAD_ROWS=%d\n---BEGIN---\n", tr, proto, bad
             if (n == 0) exit
             if (n <= 160) {
                 for (k=1; k<=n; k++) print row[k]
@@ -625,7 +626,7 @@ cmd_csv_read() {
                 if (k in keep) print row[k]
             }
         }
-    ' "$f" 2>/dev/null
+    ' 2>/dev/null
 }
 
 cmd_export() {
