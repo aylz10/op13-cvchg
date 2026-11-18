@@ -1289,6 +1289,20 @@ function closeModal() {
     vbat: { lo: 3.0, hi: 4.5 }
   };
 
+  // 归一化曲线的显示域：优先跟随本次会话数据（留 8% 余量），并保证最小跨度
+  function normDomain(points, key, minSpan) {
+    var lo = Infinity, hi = -Infinity;
+    for (var i = 0; i < points.length; i++) {
+      var v = getSeriesVal(points[i], key);
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+    if (!isFinite(lo) || !isFinite(hi)) return { lo: 0, hi: 1 };
+    if (hi - lo < minSpan) { var mid = (hi + lo) / 2; lo = mid - minSpan / 2; hi = mid + minSpan / 2; }
+    var pad = (hi - lo) * 0.08;
+    return { lo: lo - pad, hi: hi + pad };
+  }
+
   function renderCsvDetailChart() {
     var svg = $("csvDetailSvg");
     if (!svg) return;
@@ -1307,47 +1321,35 @@ function closeModal() {
     }
     if (!active.length) active.push(CSV_SERIES_META[0]);
 
-    var W = 360, H = 198, padL = 44, padR = 48, padT = 26, padB = 20;
+    var W = 360, H = 198, padL = 21, padR = 10, padT = 18, padB = 20;
     var plotW = W - padL - padR;
     var plotH = H - padT - padB;
-    var normH = plotH * 0.9;
 
-    // 轴量程（吸附到 nice 档位）
-    var maxP = 0, maxI = 0;
-    for (var k = 0; k < points.length; k++) {
-      if (points[k].power > maxP) maxP = points[k].power;
-      if (points[k].ibat > maxI) maxI = points[k].ibat;
-    }
+    // 左轴（唯一轴）：功率(包)
+    var maxP = 0;
+    for (var k = 0; k < points.length; k++) if (points[k].power > maxP) maxP = points[k].power;
     maxP = Math.max(maxP, num(kv.PEAK_W, 0));
-    maxI = Math.max(maxI, num(kv.PEAK_MA, 0));
     var axP = niceCeil(maxP * 1.06, [15, 30, 45, 60, 80, 100, 120, 150, 200]);
-    var axI = niceCeil(maxI * 1.06, [500, 1000, 2000, 3000, 5000, 8000, 10000, 13700]);
+
+    // 其余系列各自归一化（跟随数据、留余量）
+    var domains = { temp: normDomain(points, "temp", 2), soc: { lo: 0, hi: 100 }, vbat: normDomain(points, "vbat", 0.05), current: normDomain(points, "current", 500) };
 
     var t0 = points[0].ts, t1 = points[points.length - 1].ts;
     var useTs = points.length > 1 && t1 > t0 && t0 > 0;
-    var plotPts = [];
-    var poly = {};
+    var plotPts = [], poly = {};
     for (var pi = 0; pi < active.length; pi++) poly[active[pi].key] = [];
 
     for (var p2 = 0; p2 < points.length; p2++) {
       var pt = points[p2];
       var rx = points.length === 1 ? 0.5 : (useTs ? ((pt.ts - t0) / (t1 - t0)) : (p2 / (points.length - 1)));
       rx = Math.max(0, Math.min(1, rx));
-      var x = padL + rx * plotW;
-      var ys = {};
+      var x = padL + rx * plotW, ys = {};
       for (var aj = 0; aj < active.length; aj++) {
         var meta = active[aj], val, ry;
         if (meta.key === "power") { val = pt.power; ry = val / axP; }
-        else if (meta.key === "current") { val = pt.ibat; ry = val / axI; }
-        else {
-          var dom = CSV_FIXED_DOMAIN[meta.key] || { lo: 0, hi: 1 };
-          val = getSeriesVal(pt, meta.key);
-          ry = (val - dom.lo) / (dom.hi - dom.lo || 1);
-        }
+        else { var d = domains[meta.key] || { lo: 0, hi: 1 }; val = getSeriesVal(pt, meta.key); ry = (val - d.lo) / (d.hi - d.lo || 1); }
         ry = Math.max(0, Math.min(1, ry));
-        var y = meta.key === "power" || meta.key === "current"
-          ? H - padB - ry * plotH
-          : padT + (1 - ry) * normH;
+        var y = H - padB - ry * plotH;
         ys[meta.key] = y;
         poly[meta.key].push(x.toFixed(1) + "," + y.toFixed(1));
       }
@@ -1356,37 +1358,52 @@ function closeModal() {
     csvDetailPlot = { W: W, H: H, padL: padL, padR: padR, padT: padT, padB: padB, active: active, pts: plotPts };
 
     var html = [];
-    // 横向网格（跟随左轴 4 档）
     for (var g = 0; g <= 4; g++) {
       var gy = padT + (g / 4) * plotH;
       html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-border)" stroke-width="1"/>');
     }
-    // 左轴：功率 W（仅在该系列开启时显示）
     if (state.csvSeries.power) {
       for (var gl = 0; gl <= 4; gl++) {
         var lv = axP * (4 - gl) / 4;
-        html.push('<text x="' + (padL - 5) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9">' + Math.round(lv) + '</text>');
+        html.push('<text x="' + (padL - 4) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9">' + Math.round(lv) + '</text>');
       }
-      html.push('<text x="' + (padL - 5) + '" y="' + (padT - 12) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="8.5" font-weight="600">功率 W</text>');
-    }
-    // 右轴：电流 mA（语义永久固定，仅在该系列开启时显示）
-    if (state.csvSeries.current) {
-      for (var gr = 0; gr <= 4; gr++) {
-        var rv = axI * (4 - gr) / 4;
-        var rt = axI >= 1000 ? (rv / 1000).toFixed(rv % 1000 === 0 && rv !== 0 ? 0 : 1) + 'A' : Math.round(rv) + '';
-        html.push('<text x="' + (W - padR + 5) + '" y="' + (padT + (gr / 4) * plotH + 3).toFixed(1) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9">' + rt + '</text>');
-      }
-      html.push('<text x="' + (W - padR + 5) + '" y="' + (padT - 12) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="8.5" font-weight="600">电流 mA</text>');
+      html.push('<text x="2" y="10" text-anchor="start" fill="var(--mx-text-muted)" font-size="9" font-weight="600">功率 W</text>');
     }
 
-    // 曲线
     for (var ci = 0; ci < active.length; ci++) {
       var m2 = active[ci];
-      var strokeW = m2.key === "power" ? 1.6 : (m2.key === "current" ? 1.25 : 1.0);
-      html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + strokeW + '" stroke-linejoin="round" stroke-linecap="round" points="' + poly[m2.key].join(" ") + '"/>');
+      var sw = m2.key === "power" ? 1.6 : 1.1;
+      html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + sw + '" stroke-linejoin="round" stroke-linecap="round" points="' + poly[m2.key].join(" ") + '"/>');
     }
 
-    // X 轴时间
+    // 各系列最高/最低点标注（含数值）
+    function tag(idx, meta2, prefix, isMax) {
+      var p = plotPts[idx]; if (!p || p.ys[meta2.key] === undefined) return;
+      var yy = p.ys[meta2.key];
+      var v = getSeriesVal(points[idx], meta2.key);
+      var txt = (prefix || "") + (meta2.key === "power" ? v.toFixed(1) + "W"
+        : meta2.key === "current" ? Math.round(v) + "mA"
+        : meta2.key === "temp" ? v.toFixed(1) + "℃"
+        : meta2.key === "soc" ? Math.round(v) + "%"
+        : (v).toFixed(3) + "V");
+      html.push('<circle cx="' + p.x.toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + meta2.color + '"/>');
+      var ty = isMax ? yy - 5 : yy + 10;
+      ty = Math.max(9, Math.min(H - padB + 6, ty));
+      var tx = Math.max(padL + 14, Math.min(W - padR - 14, p.x));
+      html.push('<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" fill="' + meta2.color + '" font-size="8" font-weight="700">' + txt + '</text>');
+    }
+    for (var ti = 0; ti < active.length; ti++) {
+      var mm = active[ti];
+      var hiIdx = -1, loIdx = -1, hiV = -Infinity, loV = Infinity;
+      for (var qi = 0; qi < points.length; qi++) {
+        var qv = getSeriesVal(points[qi], mm.key);
+        if (qv > hiV) { hiV = qv; hiIdx = qi; }
+        if (qv < loV) { loV = qv; loIdx = qi; }
+      }
+      if (hiIdx >= 0) tag(hiIdx, mm, "", true);
+      if (loIdx >= 0 && loIdx !== hiIdx) tag(loIdx, mm, "", false);
+    }
+
     var xShort = (t1 - t0) < 120;
     var fmtX = function (ts) { var s = fmtClock(ts, false); return xShort ? s : s.slice(0, 5); };
     html.push('<text x="' + padL + '" y="' + (H - 5) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t0) + '</text>');
@@ -1396,16 +1413,14 @@ function closeModal() {
     }
     html.push('<text x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t1) + '</text>');
 
-    // 归一化曲线的量程说明
     if ($("csvAxisNote")) {
-      var norm = [];
-      if (state.csvSeries.temp) norm.push("温度 " + CSV_FIXED_DOMAIN.temp.lo + "–" + CSV_FIXED_DOMAIN.temp.hi + "°C");
-      if (state.csvSeries.soc) norm.push("SOC 0–100%");
-      if (state.csvSeries.vbat) norm.push("电压 3.0–4.5V(单芯)");
-      var axisTxt = [];
-      if (state.csvSeries.power) axisTxt.push("左轴 功率(包)");
-      if (state.csvSeries.current) axisTxt.push("右轴 电流(包)");
-      $("csvAxisNote").textContent = axisTxt.join(" · ") + (norm.length ? " · 归一化：" + norm.join(" / ") : "");
+      var parts = [];
+      if (state.csvSeries.power) parts.push("左轴 功率(包) 0–" + axP + "W");
+      if (state.csvSeries.current) parts.push("电流 " + Math.round(domains.current.lo) + "–" + Math.round(domains.current.hi) + "mA");
+      if (state.csvSeries.temp) parts.push("温度 " + domains.temp.lo.toFixed(1) + "–" + domains.temp.hi.toFixed(1) + "℃");
+      if (state.csvSeries.soc) parts.push("SOC 0–100%");
+      if (state.csvSeries.vbat) parts.push("电压 " + domains.vbat.lo.toFixed(2) + "–" + domains.vbat.hi.toFixed(2) + "V(单芯)");
+      $("csvAxisNote").textContent = "各曲线按自身量程缩放：" + parts.join("　·　");
     }
 
     html.push('<g id="csvScrubGroup"></g>');
