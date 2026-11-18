@@ -398,7 +398,7 @@ conf_set_defaults() {
     UFCS_ENABLE=1
     VOOC_ENABLE=1
     PPS_ENABLE=1
-    CAP_MAX=12500
+    CAP_MAX=13700
     PPS_CAP_MAX=5000
     UFCS_CAP_100W=9100
     SOC_CV_ONLY=85
@@ -524,7 +524,7 @@ conf_parse_file() {
         ENGAGE_RESUME_TEMP=$((ENGAGE_MAX_TEMP - 20))
     fi
 
-    if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 13700 ]; then CAP_MAX=12500; fi
+    if [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 13700 ]; then CAP_MAX=13700; fi
     if [ "$PPS_CAP_MAX" -lt 500 ] || [ "$PPS_CAP_MAX" -gt 5000 ]; then PPS_CAP_MAX=5000; fi
     if [ "$UFCS_CAP_100W" -lt 5000 ] || [ "$UFCS_CAP_100W" -gt 13700 ]; then UFCS_CAP_100W=9100; fi
     if [ "$SOC_CV_ONLY" -gt 100 ]; then SOC_CV_ONLY=85; fi
@@ -860,7 +860,7 @@ FAILSAFE_HOLD_TICKS=3
 # ---- 协议电流上限 & 重接管（CAP_MAX 全局 500..13700；PPS<=PPS_CAP_MAX）----
 # UFCS 在原厂 100W DTBO（实测功率 <=100W）下自动限制 <=9100 mA；
 # 若已刷入 150W DTBO 或解锁驱动使实测功率 >100W，可按功率升至 min(CAP_MAX, 13700)（150W 约 13636 mA ≈ 电池端 124W）。
-# CAP_MAX=12500
+# CAP_MAX=13700
 # PPS_CAP_MAX=5000
 # MAX_REENGAGE=3
 

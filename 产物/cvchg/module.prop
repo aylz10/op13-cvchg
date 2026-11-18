@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.8.2-adaptive
-versionCode=31
+version=v1.8.3-cap13700
+versionCode=32
 author=枫落1911
-description=v1.8.2-adaptive：UFCS 电流上限改为自适应——cap = min(功率查表, ADAPTER_IMAX_VOTER, 13700)，插 100W 头自动 9100、插 150W 头自动跟随其 PDO，永不因超请求而掉协议（实测 100W 头设 9150 会在 2 秒内 type 变 0）。同时修复"协议掉线被误判为拔线"：改以 usb/online 判定真拔线，协议掉线但电缆仍插着时记 PROTO_LOST 并等待重新握手，不再退出（原逻辑要等 service 60 秒才重启）。新增 conf 键 UFCS_CAP_100W。
+description=v1.8.3-cap13700：CAP_MAX 默认 12500→13700（150W 头可到 13636mA ≈124W）；UFCS cap 自适应 ADAPTER_IMAX_VOTER 并保留 13700 绝对硬上限；新增 conf/WebUI 参数 UFCS_CAP_100W；协议掉线改用 usb/online 判定，不再误判为拔线。实测 100W 头 cap=9100 稳定不掉协议、60 秒零 PROTO_LOST。
 updateJson=

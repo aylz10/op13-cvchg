@@ -670,6 +670,7 @@ function closeModal() {
     $("inEngageResumeTemp").value = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
 
     $("inCapMax").value = valOr(d.CFG_CAP_MAX, 12500);
+    $("inUfcsCap").value = valOr(d.CFG_UFCS_CAP_100W, 9100);
     $("inPpsCapMax").value = valOr(d.CFG_PPS_CAP_MAX, 5000);
     $("inSocCv").value = valOr(d.CFG_SOC_CV_ONLY, 85);
     $("inVbatCv").value = valOr(d.CFG_VBAT_CV_ONLY, 4560);
@@ -1592,6 +1593,7 @@ function closeModal() {
         ["ENGAGE_MAX_TEMP", "inEngageMaxTemp", "退回阈值 MAX_TEMP", 10],
         ["ENGAGE_RESUME_TEMP", "inEngageResumeTemp", "恢复阈值 RESUME_TEMP", 10],
         ["CAP_MAX", "inCapMax", "CAP_MAX", 1],
+        ["UFCS_CAP_100W", "inUfcsCap", "UFCS_CAP_100W", 1],
         ["PPS_CAP_MAX", "inPpsCapMax", "PPS_CAP_MAX", 1],
         ["SOC_CV_ONLY", "inSocCv", "SOC_CV_ONLY", 1],
         ["VBAT_CV_ONLY", "inVbatCv", "VBAT_CV_ONLY", 1],
