@@ -1430,7 +1430,7 @@ function closeModal() {
     }
     if (!active.length) active.push(CSV_SERIES_META[0]);
 
-    var W = 360, H = 198, padL = 21, padR = 10, padT = 18, padB = 20;
+    var W = 360, H = 198, padL = 21, padR = 10, padT = 27, padB = 20;
     var plotW = W - padL - padR, plotH = H - padT - padB;
 
     var maxP = 0;
@@ -1469,7 +1469,7 @@ function closeModal() {
         var lv = axP * (4 - gl) / 4;
         html.push('<text x="' + (padL - 4) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9">' + Math.round(lv) + '</text>');
       }
-      html.push('<text x="2" y="10" text-anchor="start" fill="var(--mx-text-muted)" font-size="9" font-weight="600">功率 W</text>');
+      html.push('<text x="2" y="9" text-anchor="start" fill="var(--mx-text-muted)" font-size="9" font-weight="600">功率 W</text>');
     }
 
     // 降采样后绘制（保尖峰），但命中/读数仍用全量真实点
@@ -1501,12 +1501,12 @@ function closeModal() {
           : mm2.key === "soc" ? Math.round(v) + "%"
           : v.toFixed(3) + "V";
         html.push('<circle cx="' + px[idx2].toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + mm2.color + '"/>');
-        var topL = 10, botL = H - padB - 2;
+        var topL = padT + 4, botL = H - padB - 2;
         var ty = isMax ? (yy - 5 - slotMax * 9) : (yy + 10 + slotMin * 9);
         if (ty > botL) ty = yy - 5 - slotMin * 9;          // 底部放不下 -> 翻到点上方
         if (ty < topL) ty = yy + 10 + slotMax * 9;         // 顶部放不下 -> 翻到点下方
         ty = Math.max(topL, Math.min(botL, ty));
-        var tx = Math.max(padL + 14, Math.min(W - padR - 14, px[idx2]));
+        var tx = Math.max(padL + 20, Math.min(W - padR - 18, px[idx2]));
         html.push('<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" fill="' + mm2.color + '" font-size="8" font-weight="700">' + txt + '</text>');
       };
       tagAt(hiIdx, true); slotMax++;
