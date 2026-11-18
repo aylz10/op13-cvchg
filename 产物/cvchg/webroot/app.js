@@ -1637,7 +1637,6 @@ function closeModal() {
     var track = $("mxTrack"), wrapEl = $("mxSwipe");
     if (track) {
       baseX = -(i * (wrapEl ? wrapEl.clientWidth : 0));
-      dx = 0;
       track.style.transform = "translate3d(" + baseX + "px,0,0)";
     }
     var panels = document.querySelectorAll(".tab-panel");

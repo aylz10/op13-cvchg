@@ -969,7 +969,7 @@ html, body {
 }
 .nav-item svg { width: 19px; height: 19px; }
 .nav-item.active {
-  background: var(--mx-primary-tint);
+  background: transparent;
   color: var(--mx-primary-text);
 }
 
@@ -1358,3 +1358,32 @@ body.modal-open::-webkit-scrollbar {
 .nav-item svg { transition: transform .251s var(--mx-spring-nav); transform: translate3d(0,0,0) scale(1); }
 .nav-item.active svg { transform: translate3d(0,-1px,0) scale(1.12); }
 @media (prefers-reduced-motion: reduce) { .tab-panel.active { animation: none; } .nav-item svg { transition: none; } }
+
+/* ===== 导航选中指示块（MD3 数值照抄 Hybrid Mount） ===== */
+.nav-item {
+  gap: 2px;
+  background: transparent;
+  border-radius: 16px;
+  transition: color .2s ease;
+}
+.nav-item__ind {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px;              /* 未选中 32×32 = 圆 */
+  border-radius: 24px;                     /* 选中 56×32 时两端成胶囊 */
+  background: transparent;
+  pointer-events: none;
+  transition: width .2s ease, background-color .2s ease,
+              transform .25s var(--mx-spring-nav);   /* 弹簧是我们自己加的 */
+}
+.nav-item.active .nav-item__ind {
+  width: 56px;
+  background: var(--mx-primary-tint);      /* 原 #e8def8，改用主题色浅底 */
+}
+.nav-item.active .nav-item__ind svg { color: var(--mx-primary-text); }
+.nav-item__ind svg { width: 24px; height: 24px; display: block; }
+/* 按压回弹（包里没有，改写）：按下缩到 .9、选中常态 1.04 */
+.nav-item:active .nav-item__ind { transform: scale(.9); }
+.nav-item.active .nav-item__ind { transform: scale(1); }
+@media (prefers-reduced-motion: reduce) {
+  .nav-item__ind { transition-duration: .01ms; }
+}
