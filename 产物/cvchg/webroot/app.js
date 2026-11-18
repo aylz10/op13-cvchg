@@ -1488,7 +1488,7 @@ function closeModal() {
     var metrics = document.createElement("div");
     metrics.className = "readout-metrics";
     var vals = {};
-    var spec = [["power", "功率(包)", "W"], ["ibat", "电流", "mA"], ["vbat", "单芯电压", "V"], ["temp", "温度", "°C"], ["vbus", "VBUS", "V"], ["target", "目标", "mA"]];
+    var spec = [["power", "功率(包)", "W"], ["ibat", "电流", "mA"], ["vbat", "单芯电压", "V"], ["temp", "温度", "°C"], ["vbus", "VBUS", "V"], ["target", "目标电流", "mA"]];
     for (var i = 0; i < spec.length; i++) {
       var wrap = document.createElement("span");
       var em = document.createElement("span");
@@ -1893,20 +1893,32 @@ function closeModal() {
     if (saved === "light" || saved === "dark") {
       document.documentElement.setAttribute("data-theme", saved);
     }
+    // 三态循环：跟随系统 -> 浅色 -> 深色 -> 跟随系统
     $("themeBtn").addEventListener("click", function () {
-      var cur = document.documentElement.getAttribute("data-theme");
-      if (!cur) {
-        cur = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      var cur = document.documentElement.getAttribute("data-theme") || "auto";
+      var next = cur === "auto" ? "light" : (cur === "light" ? "dark" : "auto");
+      if (next === "auto") {
+        document.documentElement.removeAttribute("data-theme");
+        try { localStorage.removeItem("cvchg_theme"); } catch (e) {}
+        toast("已跟随系统外观");
+      } else {
+        document.documentElement.setAttribute("data-theme", next);
+        try { localStorage.setItem("cvchg_theme", next); } catch (e) {}
+        toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
       }
-      var next = cur === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      try { localStorage.setItem("cvchg_theme", next); } catch (e) {}
-      toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
     });
   }
 
   function bindEvents() {
-    // Bottom nav
+    // 面板级事件委托：任何输入变动都标记 dirty（避免个别输入没绑上监听时保存栏不出现）
+  (function bindDirtyDelegation() {
+    var panel = $("tab-tuning");
+    if (!panel) return;
+    panel.addEventListener("input", function () { if (!state.dirty) setDirty(true); }, true);
+    panel.addEventListener("change", function () { if (!state.dirty) setDirty(true); }, true);
+  })();
+
+  // Bottom nav
     var navs = document.querySelectorAll(".nav-item");
     for (var i = 0; i < navs.length; i++) {
       navs[i].addEventListener("click", function () {

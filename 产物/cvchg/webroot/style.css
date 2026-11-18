@@ -146,7 +146,7 @@ html, body {
   height: 100%;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;   /* 恢复触顶/触底回弹 */
   scrollbar-width: none;
   padding: calc(12px + var(--top-inset)) 16px calc(104px + var(--bottom-inset));
 }
