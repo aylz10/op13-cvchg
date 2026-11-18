@@ -571,166 +571,6 @@ function closeModal() {
     if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
     if ($("thermalCeil")) $("thermalCeil").textContent = (d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0) ? d.DYN_CEILING : "—";
     if ($("thermalPred")) $("thermalPred").textContent = (d.THERMAL_PRED && num(d.THERMAL_PRED, 0) > 0) ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
-    if (protoConflict) {
-      var curProtoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
-      if (isHt) {
-        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
-      } else {
-        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
-      }
-    }
-  
-  }
-
-  function renderCurveSvg(tlo, tmid, thi, istar, floor, capMax, currTemp01, engageMax, engageResume) {
-    var svg = $("curveSvg");
-    if (!svg) return;
-    engageMax = num(engageMax, 500);
-    engageResume = num(engageResume, 480);
-    var cKey = [tlo, tmid, thi, istar, floor, capMax, currTemp01, engageMax, engageResume].join("|");
-    if (cKey === lastCurveKey) return;
-    lastCurveKey = cKey;
-    var W = 320, H = 116, padL = 28, padR = 12, padT = 12, padB = 20;
-    var minT = 300, maxT = Math.max(520, engageMax + 20);
-    var maxI = Math.max(capMax || 12500, istar || 5000, 3000);
-
-    function tx(t) { return padL + ((t - minT) / (maxT - minT)) * (W - padL - padR); }
-    function ty(i) { return H - padB - (Math.max(0, Math.min(i, maxI)) / maxI) * (H - padT - padB); }
-
-    var x0 = tx(minT), x1 = tx(tlo), x2 = tx(tmid), x3 = tx(thi);
-    var cutT = Math.max(minT, Math.min(maxT, engageMax));
-    var xCut = tx(cutT), xMax = tx(maxT);
-    var yTop = ty(maxI), yMid = ty(Math.min(istar, maxI)), yBot = ty(floor);
-
-    var ptsArr = [
-      x0.toFixed(1) + "," + yTop.toFixed(1),
-      x1.toFixed(1) + "," + yTop.toFixed(1),
-      x2.toFixed(1) + "," + yMid.toFixed(1)
-    ];
-    var areaEndX = x3;
-    if (thi <= cutT) {
-      ptsArr.push(x3.toFixed(1) + "," + yBot.toFixed(1));
-      if (cutT > thi) ptsArr.push(xCut.toFixed(1) + "," + yBot.toFixed(1));
-      areaEndX = xCut;
-    } else {
-      var cutI = tmid >= thi ? floor : (istar + (floor - istar) * (cutT - tmid) / (thi - tmid));
-      ptsArr.push(xCut.toFixed(1) + "," + ty(cutI).toFixed(1));
-      areaEndX = xCut;
-    }
-    var pts = ptsArr.join(" ");
-    var areaPts = pts + " " + areaEndX.toFixed(1) + "," + (H - padB) + " " + x0.toFixed(1) + "," + (H - padB);
-
-    var html =
-      '<defs><linearGradient id="mxCurveGrad" x1="0" y1="0" x2="0" y2="1">' +
-      '<stop offset="0%" stop-color="var(--mx-primary)" stop-opacity="0.28"/>' +
-      '<stop offset="100%" stop-color="var(--mx-primary)" stop-opacity="0.02"/>' +
-      '</linearGradient></defs>';
-
-    if (xCut < xMax) {
-      html += '<rect x="' + xCut.toFixed(1) + '" y="' + padT + '" width="' + (xMax - xCut).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="var(--mx-red-tint)" rx="2"/>';
-    }
-    html += '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) + '" stroke="var(--mx-divider)" stroke-width="1"/>';
-    html += '<text x="2" y="' + (yTop + 4) + '" fill="var(--mx-text-muted)" font-size="9">' + (maxI / 1000).toFixed(1) + 'A</text>';
-    html += '<text x="2" y="' + (yBot + 3) + '" fill="var(--mx-text-muted)" font-size="9">' + (floor / 1000).toFixed(1) + 'A</text>';
-    html += '<text x="' + x0 + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">30°</text>';
-    html += '<text x="' + (x1 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (tlo / 10).toFixed(0) + '°</text>';
-    html += '<text x="' + (x2 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (tmid / 10).toFixed(0) + '°</text>';
-    html += '<text x="' + (x3 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (thi / 10).toFixed(0) + '°</text>';
-    html += '<text x="' + (xMax - 15) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (maxT / 10).toFixed(0) + '°</text>';
-
-    html += '<polygon points="' + areaPts + '" fill="url(#mxCurveGrad)"/>';
-    html += '<polyline points="' + pts + '" fill="none" stroke="var(--mx-primary)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>';
-    html += '<circle cx="' + x1 + '" cy="' + yTop + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
-    html += '<circle cx="' + x2 + '" cy="' + yMid + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
-    if (thi <= cutT) {
-      html += '<circle cx="' + x3 + '" cy="' + yBot + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
-    }
-
-    if (engageResume >= minT && engageResume < cutT) {
-      var xRes = tx(engageResume);
-      html += '<line x1="' + xRes.toFixed(1) + '" y1="' + (padT + 14) + '" x2="' + xRes.toFixed(1) + '" y2="' + (H - padB) + '" stroke="var(--mx-text-muted)" stroke-width="1" stroke-dasharray="2 3" stroke-opacity="0.5"/>';
-    }
-    html += '<line x1="' + xCut.toFixed(1) + '" y1="' + padT + '" x2="' + xCut.toFixed(1) + '" y2="' + (H - padB) + '" stroke="var(--mx-red)" stroke-width="1.4" stroke-dasharray="3 2"/>';
-    html += '<text x="' + (xCut - 3).toFixed(1) + '" y="' + (padT + 9) + '" text-anchor="end" fill="var(--mx-red)" font-size="8.5" font-weight="600">交还原厂 ' + (engageMax / 10).toFixed(0) + '°</text>';
-
-    if (currTemp01 > 0) {
-      var clampedT = Math.max(minT, Math.min(maxT, currTemp01));
-      var cx = tx(clampedT);
-      html += '<line x1="' + cx + '" y1="' + padT + '" x2="' + cx + '" y2="' + (H - padB) + '" stroke="var(--mx-amber)" stroke-width="1.6" stroke-dasharray="3 3"/>';
-    }
-    svg.innerHTML = html;
-
-    var ptsBar = $("curvePoints");
-    if (ptsBar) {
-      ptsBar.textContent = "";
-      var items = [
-        "TLO " + (tlo / 10).toFixed(1) + "°C",
-        "TMID " + (tmid / 10).toFixed(1) + "°C (" + istar + "mA)",
-        "THI " + (thi / 10).toFixed(1) + "°C",
-        "地板 " + floor + "mA · 退回 " + (engageMax / 10).toFixed(1) + "°C"
-      ];
-      for (var pIdx = 0; pIdx < items.length; pIdx++) {
-        var sp = document.createElement("span");
-        sp.textContent = items[pIdx];
-        ptsBar.appendChild(sp);
-      }
-    }
-  }
-
-  function valOr(v, fallback) {
-    return (v !== undefined && v !== null && v !== "") ? v : fallback;
-  }
-
-  function renderStatus(d) {
-    d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
-    d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
-    d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
-    var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
-
-    state.status = d;
-    $("verText").textContent = d.MOD_VERSION || "—";
-
-    var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
-    var pill = $("phasePill");
-    pill.className = "status-pill " + (ph.cls || "");
-    $("phaseText").textContent = ph.text;
-
-    renderNotices(d);
-
-    var pwrW = (num(d.PACK_MW, 0) / 1000).toFixed(1);
-    $("heroPower").textContent = pwrW;
-    $("heroKicker").textContent = d.WIRED_ONLINE === "1" ? "2S 实时包功率" : "未接入电源 · 电池待机";
-
-    var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
-    $("protoChip").textContent = "协议 " + protoName;
-    $("socChip").textContent = "真实SOC " + (d.BATT_SOC || "—") + "%";
-    $("hookChip").textContent = d.FULL_HOOK === "1" ? ("满充票拦截 " + (fullBlocked(d) || 0)) : (isHt ? "钩子 高温退回" : "钩子 未生效");
-
-    var uiSoc = Math.max(0, Math.min(100, num(d.UI_SOC, 0)));
-    $("socRing").style.setProperty("--soc", String(uiSoc));
-    $("socRingVal").textContent = d.UI_SOC || "—";
-
-    $("vbatVal").textContent = d.VBAT_MV || "—";
-    $("ibatVal").textContent = d.IBAT_MA || "—";
-    var bt = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
-    var st = (num(d.SHELL_TEMP, 0) / 10).toFixed(1);
-    $("tempVal").textContent = bt + " / " + st;
-    var adpW = (num(d.ADAPTER_POWER, 0) / 1000).toFixed(1);
-    $("vbusVal").textContent = d.VBUS_MV || "—";
-    $("vbusUnit").textContent = "mV · " + adpW + "W";
-
-    var effCeil = (num(d.DYN_CAP, 0) > 0 && d.DYN_CEILING) ? d.DYN_CEILING : (d.CURVE_CEILING || "—");
-    $("capVal").textContent = (d.DYN_CAP || "0") + " / " + effCeil;
-    var trText = (d.TIMER_COUNT || "0") + "/" + valOr(d.CFG_TIMER_RESET_MAX, 8);
-    $("targetVal").textContent = d.LAST_TARGET_MA || "0";
-    $("targetUnit").textContent = "mA · TR " + trText;
-
-    // 智能温控（闭环）状态
-    $("curveCeilBadge").textContent = "当前温限 " + effCeil + " mA";
-    if ($("thermalTemp")) $("thermalTemp").textContent = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
-    if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
-    if ($("thermalCeil")) $("thermalCeil").textContent = (d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0) ? d.DYN_CEILING : "—";
-    if ($("thermalPred")) $("thermalPred").textContent = (d.THERMAL_PRED && num(d.THERMAL_PRED, 0) > 0) ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
 
     // Overview Switches & Protocol Disable Node States
     var ufcsOn = d.CFG_UFCS_ENABLE === "1";
@@ -1051,11 +891,16 @@ function closeModal() {
   }
 
   var csvSheetBusy = false;
+  var csvSheetTimer = null;
   function openCsvSheet() {
     if (csvSheetBusy) return;
     var layer = $("csvSheet");
     if (!layer || !$("csvOptions").children.length) { toast("暂无充电会话记录"); return; }
     var sheet = layer.querySelector(".mx-sheet");
+    if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }
+    // 复位上一次残留的动画态：快速"开→关"后，32ms 兜底仍可能把 is-open/is-in 补回来
+    layer.classList.remove("is-open");
+    sheet.classList.remove("is-in", "is-out");
     markCsvSelected();
     layer.hidden = false;
     $("csvSelectTrigger").setAttribute("aria-expanded", "true");
@@ -1070,12 +915,13 @@ function closeModal() {
       if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "center" });
     }
     requestAnimationFrame(function () { requestAnimationFrame(startAnim); });
-    setTimeout(startAnim, 32);   // 兜底：页面在后台时 rAF 不触发，避免弹层永远停在屏幕外
+    csvSheetTimer = setTimeout(startAnim, 32);   // 兜底：页面在后台时 rAF 不触发，避免弹层永远停在屏幕外
   }
   function closeCsvSheet() {
     var layer = $("csvSheet");
     if (!layer || layer.hidden || csvSheetBusy) return;
     csvSheetBusy = true;
+    if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }   // 防止待触发的 startAnim 把 is-open/is-in 又加回去
     var sheet = layer.querySelector(".mx-sheet");
     sheet.classList.remove("is-in");
     sheet.classList.add("is-out");
@@ -1300,78 +1146,6 @@ function closeModal() {
     grid.appendChild(createKvCell("温区与电压区间", valOr(kv.MIN_T, "0.0") + "~" + valOr(kv.PEAK_T, "0.0") + " °C", minV + "~" + maxV + "V · VBUS≤" + peakVbus + "V"));
     var badRows = num(kv.BAD_ROWS, 0);
     grid.appendChild(createKvCell("等效容量与事件", fccVal, "保护 " + valOr(kv.PROTECT_HITS, 0) + " · TR " + valOr(kv.TIMER_DONE, 0) + " · CV " + cvText + (badRows > 0 ? " · 坏行 " + badRows + " 已跳过" : "")));
-  }
-
-  function renderCsvDetailReadout() {
-    var box = $("csvDetailReadout");
-    if (!box) return;
-    var detail = state.csvDetail;
-    box.textContent = "";
-    if (!detail || !detail.points.length || state.csvScrubIdx === null || state.csvScrubIdx < 0 || state.csvScrubIdx >= detail.points.length) {
-      box.classList.remove("active");
-      box.textContent = "触摸图表查看详细数据";
-      return;
-    }
-    var pt = detail.points[state.csvScrubIdx];
-    box.classList.add("active");
-    var top = document.createElement("div");
-    top.className = "readout-top";
-    var timeEl = document.createElement("span");
-    timeEl.textContent = fmtClock(pt.ts, false) + " · SOC " + pt.soc + "% · " + (PROTO_MAP[pt.chgtype] || (pt.chgtype || "—"));
-    top.appendChild(timeEl);
-    if (pt.note) {
-      var friendly = "";
-      var mAdj = /adj=(-?\d+)/.exec(pt.note);
-      var mErr = /err=(-?\d+)/.exec(pt.note);
-      if (mAdj) friendly += "每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%";
-      if (mErr) friendly += (friendly ? " · " : "") + "电压误差 " + mErr[1] + " mV";
-      if (friendly) {
-        var noteEl = document.createElement("span");
-        noteEl.className = "readout-note";
-        noteEl.textContent = friendly;
-        top.appendChild(noteEl);
-      }
-    }
-    var metrics = document.createElement("div");
-    metrics.className = "readout-metrics";
-    var pairs = [
-      ["功率(包)", pt.power.toFixed(1) + "W"],
-      ["电流", pt.ibat + "mA"],
-      ["单芯电压", (pt.vbat / 1000).toFixed(3) + "V"],
-      ["温度", pt.temp.toFixed(1) + "°C"],
-      ["VBUS", (pt.vbus / 1000).toFixed(2) + "V"],
-      ["目标", pt.target + "mA"]
-    ];
-    for (var i = 0; i < pairs.length; i++) {
-      var wrap = document.createElement("span");
-      wrap.appendChild(document.createTextNode(pairs[i][0] + " "));
-      var b = document.createElement("b");
-      b.textContent = pairs[i][1];
-      wrap.appendChild(b);
-      metrics.appendChild(wrap);
-    }
-    box.appendChild(top);
-    box.appendChild(metrics);
-  }
-
-  function updateCsvScrubVisual() {
-    renderCsvDetailReadout();
-    var grp = $("csvScrubGroup");
-    if (!grp) return;
-    if (!csvDetailPlot || state.csvScrubIdx === null || state.csvScrubIdx < 0 || state.csvScrubIdx >= csvDetailPlot.pts.length) {
-      grp.innerHTML = "";
-      return;
-    }
-    var entry = csvDetailPlot.pts[state.csvScrubIdx];
-    var parts = [
-      '<line x1="' + entry.x.toFixed(1) + '" y1="' + csvDetailPlot.padT + '" x2="' + entry.x.toFixed(1) + '" y2="' + (csvDetailPlot.H - csvDetailPlot.padB) + '" stroke="var(--mx-text-muted)" stroke-width="1.2" stroke-dasharray="3 2"/>'
-    ];
-    for (var i = 0; i < csvDetailPlot.active.length; i++) {
-      var s = csvDetailPlot.active[i];
-      var cy = entry.ys[s.key];
-      parts.push('<circle cx="' + entry.x.toFixed(1) + '" cy="' + cy.toFixed(1) + '" r="3.8" fill="' + s.color + '" stroke="var(--mx-surface)" stroke-width="1.6"/>');
-    }
-    grp.innerHTML = parts.join("");
   }
 
   function abbrVal(v, meta) {
@@ -2350,7 +2124,7 @@ function closeModal() {
     app.addEventListener("touchstart", function (e) {
       if (e.touches.length !== 1 || (!atTop() && !atBottom())) { dragging = false; return; }
       startY = e.touches[0].clientY; dragging = true; off = 0;
-      app.style.transition = "none"; app.style.willChange = "transform";
+      app.style.transition = "none";
     }, { passive: true });
     app.addEventListener("touchmove", function (e) {
       if (!dragging || e.touches.length !== 1) return;
@@ -2365,7 +2139,7 @@ function closeModal() {
       dragging = false;
       app.style.transition = "transform .394s var(--mx-spring-bounce)";
       off = 0; sched(0);
-      setTimeout(function () { app.style.transition = ""; app.style.willChange = ""; }, 420);
+      setTimeout(function () { app.style.transition = ""; }, 420);
     }
     app.addEventListener("touchend", end, { passive: true });
     app.addEventListener("touchcancel", end, { passive: true });

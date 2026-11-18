@@ -709,6 +709,7 @@ html, body {
   z-index: 60;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   padding: 7px 8px 7px 16px;
   border-radius: 999px;
@@ -716,27 +717,18 @@ html, body {
   background: var(--mx-surface);
   box-shadow: 0 8px 28px rgba(0,0,0,.16);
   white-space: nowrap;
-  transform: translate(-50%, 160%);
+  margin-top: 0;
+  transform: translate3d(-50%, 160%, 0);
   opacity: 0;
   pointer-events: none;
   transition: transform .26s cubic-bezier(.2,1,.2,1), opacity .18s linear;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 11px 14px;
-  border-radius: 18px;
-  background: var(--mx-nav-bg);
-  border: 1px solid var(--mx-nav-border);
-  box-shadow: var(--mx-shadow-float);
-  margin-top: 6px;
-  transform: translateZ(0);
 }
 .save-bar span {
   font-size: 13px;
   font-weight: 600;
   color: var(--mx-primary-text);
 }
-.save-bar.dirty { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
+.save-bar.dirty { transform: translate3d(-50%, 0, 0); opacity: 1; pointer-events: auto; }
 .topbar h1, .brand-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .save-bar.dirty span { color: var(--mx-primary-text); font-weight: 600; }
 .save-bar-btns { display: flex; gap: 8px; }
