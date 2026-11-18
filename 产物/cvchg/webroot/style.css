@@ -297,13 +297,16 @@ html, body {
   display: flex;
   height: 100%;
   width: calc(var(--mx-tab-count) * 100%);
-  transform: translateX(calc(var(--mx-base, 0%) + var(--mx-drag, 0px)));
+  transform: translate3d(0,0,0);
   transition: transform .4s cubic-bezier(.2, 1, .2, 1);
   will-change: transform;
 }
 .mx-swipe__track.is-dragging { transition: none; }
+/* 隔离三个面板的重绘范围 */
 .tab-panel {
   display: block;
+  contain: layout style paint;
+  backface-visibility: hidden;
   width: calc(100% / var(--mx-tab-count));
   flex: 0 0 auto;
   height: 100%;

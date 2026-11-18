@@ -1628,16 +1628,17 @@ function closeModal() {
 
   var TAB_NAMES = ["overview", "tuning", "diag"];
   var TAB_ORDER = { overview: 0, tuning: 1, diag: 2 };
-  var curIdx = 0;
+  var curIdx = 0, baseX = 0;
 
   function applyTab(i) {
     i = Math.max(0, Math.min(TAB_NAMES.length - 1, i));
     curIdx = i;
     var tab = TAB_NAMES[i];
-    var track = $("mxTrack");
+    var track = $("mxTrack"), wrapEl = $("mxSwipe");
     if (track) {
-      track.style.setProperty("--mx-base", (i * -(100 / TAB_NAMES.length)) + "%");
-      track.style.setProperty("--mx-drag", "0px");
+      baseX = -(i * (wrapEl ? wrapEl.clientWidth : 0));
+      dx = 0;
+      track.style.transform = "translate3d(" + baseX + "px,0,0)";
     }
     var panels = document.querySelectorAll(".tab-panel");
     for (var k = 0; k < panels.length; k++) {
@@ -1667,18 +1668,30 @@ function closeModal() {
   }
 
   // 跟手滑轨画布
+  function recalcBase() {
+    var track = $("mxTrack"), wrapEl = $("mxSwipe");
+    if (!track || !wrapEl) return;
+    baseX = -(curIdx * wrapEl.clientWidth);
+    track.style.transform = "translate3d(" + baseX + "px,0,0)";
+  }
+  window.addEventListener("resize", recalcBase);
+
   function bindSwipe() {
     var wrap = $("mxSwipe"), track = $("mxTrack");
     if (!wrap || !track) return;
     var N = TAB_NAMES.length, sx = 0, sy = 0, dx = 0, axis = null, dragging = false, raf2 = 0;
-    function paint() { raf2 = 0; track.style.setProperty("--mx-drag", dx + "px"); }
+    // 直接写 transform（不要经 CSS 变量：变量变化会 invalidate 整棵子树，
+    // 等于每次拖动都让三个面板全部样式重算 —— 这就是卡顿感来源）
+    function paint() { raf2 = 0; track.style.transform = "translate3d(" + (baseX + dx) + "px,0,0)"; }
     function sched() { if (!raf2) raf2 = requestAnimationFrame(paint); }
     wrap.addEventListener("touchstart", function (e) {
       if (e.touches.length !== 1) return;
       sx = e.touches[0].clientX; sy = e.touches[0].clientY;
       dx = 0; axis = null; dragging = true;
       track.classList.add("is-dragging");
-      track.style.setProperty("--mx-drag", "0px");
+      baseX = -(curIdx * (wrap.clientWidth || 0));
+      if (raf2) { cancelAnimationFrame(raf2); raf2 = 0; }
+      track.style.transform = "translate3d(" + baseX + "px,0,0)";
     }, { passive: true });
     wrap.addEventListener("touchmove", function (e) {
       if (!dragging || e.touches.length !== 1) return;
@@ -1703,7 +1716,7 @@ function closeModal() {
       if (dx < -th && curIdx < N - 1) next = curIdx + 1;
       else if (dx > th && curIdx > 0) next = curIdx - 1;
       dx = 0;
-      track.style.setProperty("--mx-drag", "0px");
+      track.style.transform = "translate3d(" + baseX + "px,0,0)";
       applyTab(next);
     }
     wrap.addEventListener("touchend", end, { passive: true });
