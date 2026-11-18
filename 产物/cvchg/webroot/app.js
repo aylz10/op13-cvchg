@@ -1,5 +1,13 @@
 /* cvchg MIUIX WebUI 前端控制逻辑 */
 (function () {
+  // 安全的 addEventListener：元素缺失只告警不抛错，
+  // 避免某个 id 改名后整个 bindEvents 后续绑定全部失效（UI 静默半死）
+  function onEl(id, ev, fn, opts) {
+    var el = typeof id === "string" ? $(id) : id;
+    if (!el) { console.warn("[bind] 缺少元素 #" + id + " ,已跳过 " + ev); return null; }
+    el.addEventListener(ev, fn, opts);
+    return el;
+  }
   "use strict";
 
   var DEFAULT_MODULE_DIR = "/data/adb/modules/cvchg";
@@ -418,101 +426,6 @@ function closeModal() {
         addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
       } else {
         addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
-      }
-    }
-  }
-
-  function renderCurveSvg(tlo, tmid, thi, istar, floor, capMax, currTemp01, engageMax, engageResume) {
-    var svg = $("curveSvg");
-    if (!svg) return;
-    engageMax = num(engageMax, 500);
-    engageResume = num(engageResume, 480);
-    var cKey = [tlo, tmid, thi, istar, floor, capMax, currTemp01, engageMax, engageResume].join("|");
-    if (cKey === lastCurveKey) return;
-    lastCurveKey = cKey;
-    var W = 320, H = 116, padL = 28, padR = 12, padT = 12, padB = 20;
-    var minT = 300, maxT = Math.max(520, engageMax + 20);
-    var maxI = Math.max(capMax || 12500, istar || 5000, 3000);
-
-    function tx(t) { return padL + ((t - minT) / (maxT - minT)) * (W - padL - padR); }
-    function ty(i) { return H - padB - (Math.max(0, Math.min(i, maxI)) / maxI) * (H - padT - padB); }
-
-    var x0 = tx(minT), x1 = tx(tlo), x2 = tx(tmid), x3 = tx(thi);
-    var cutT = Math.max(minT, Math.min(maxT, engageMax));
-    var xCut = tx(cutT), xMax = tx(maxT);
-    var yTop = ty(maxI), yMid = ty(Math.min(istar, maxI)), yBot = ty(floor);
-
-    var ptsArr = [
-      x0.toFixed(1) + "," + yTop.toFixed(1),
-      x1.toFixed(1) + "," + yTop.toFixed(1),
-      x2.toFixed(1) + "," + yMid.toFixed(1)
-    ];
-    var areaEndX = x3;
-    if (thi <= cutT) {
-      ptsArr.push(x3.toFixed(1) + "," + yBot.toFixed(1));
-      if (cutT > thi) ptsArr.push(xCut.toFixed(1) + "," + yBot.toFixed(1));
-      areaEndX = xCut;
-    } else {
-      var cutI = tmid >= thi ? floor : (istar + (floor - istar) * (cutT - tmid) / (thi - tmid));
-      ptsArr.push(xCut.toFixed(1) + "," + ty(cutI).toFixed(1));
-      areaEndX = xCut;
-    }
-    var pts = ptsArr.join(" ");
-    var areaPts = pts + " " + areaEndX.toFixed(1) + "," + (H - padB) + " " + x0.toFixed(1) + "," + (H - padB);
-
-    var html =
-      '<defs><linearGradient id="mxCurveGrad" x1="0" y1="0" x2="0" y2="1">' +
-      '<stop offset="0%" stop-color="var(--mx-primary)" stop-opacity="0.28"/>' +
-      '<stop offset="100%" stop-color="var(--mx-primary)" stop-opacity="0.02"/>' +
-      '</linearGradient></defs>';
-
-    if (xCut < xMax) {
-      html += '<rect x="' + xCut.toFixed(1) + '" y="' + padT + '" width="' + (xMax - xCut).toFixed(1) + '" height="' + (H - padB - padT) + '" fill="var(--mx-red-tint)" rx="2"/>';
-    }
-    html += '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) + '" stroke="var(--mx-divider)" stroke-width="1"/>';
-    html += '<text x="2" y="' + (yTop + 4) + '" fill="var(--mx-text-muted)" font-size="9">' + (maxI / 1000).toFixed(1) + 'A</text>';
-    html += '<text x="2" y="' + (yBot + 3) + '" fill="var(--mx-text-muted)" font-size="9">' + (floor / 1000).toFixed(1) + 'A</text>';
-    html += '<text x="' + x0 + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">30°</text>';
-    html += '<text x="' + (x1 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (tlo / 10).toFixed(0) + '°</text>';
-    html += '<text x="' + (x2 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (tmid / 10).toFixed(0) + '°</text>';
-    html += '<text x="' + (x3 - 7) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (thi / 10).toFixed(0) + '°</text>';
-    html += '<text x="' + (xMax - 15) + '" y="' + (H - 5) + '" fill="var(--mx-text-muted)" font-size="9">' + (maxT / 10).toFixed(0) + '°</text>';
-
-    html += '<polygon points="' + areaPts + '" fill="url(#mxCurveGrad)"/>';
-    html += '<polyline points="' + pts + '" fill="none" stroke="var(--mx-primary)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>';
-    html += '<circle cx="' + x1 + '" cy="' + yTop + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
-    html += '<circle cx="' + x2 + '" cy="' + yMid + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
-    if (thi <= cutT) {
-      html += '<circle cx="' + x3 + '" cy="' + yBot + '" r="3.2" fill="var(--mx-surface)" stroke="var(--mx-primary)" stroke-width="2"/>';
-    }
-
-    if (engageResume >= minT && engageResume < cutT) {
-      var xRes = tx(engageResume);
-      html += '<line x1="' + xRes.toFixed(1) + '" y1="' + (padT + 14) + '" x2="' + xRes.toFixed(1) + '" y2="' + (H - padB) + '" stroke="var(--mx-text-muted)" stroke-width="1" stroke-dasharray="2 3" stroke-opacity="0.5"/>';
-    }
-    html += '<line x1="' + xCut.toFixed(1) + '" y1="' + padT + '" x2="' + xCut.toFixed(1) + '" y2="' + (H - padB) + '" stroke="var(--mx-red)" stroke-width="1.4" stroke-dasharray="3 2"/>';
-    html += '<text x="' + (xCut - 3).toFixed(1) + '" y="' + (padT + 9) + '" text-anchor="end" fill="var(--mx-red)" font-size="8.5" font-weight="600">交还原厂 ' + (engageMax / 10).toFixed(0) + '°</text>';
-
-    if (currTemp01 > 0) {
-      var clampedT = Math.max(minT, Math.min(maxT, currTemp01));
-      var cx = tx(clampedT);
-      html += '<line x1="' + cx + '" y1="' + padT + '" x2="' + cx + '" y2="' + (H - padB) + '" stroke="var(--mx-amber)" stroke-width="1.6" stroke-dasharray="3 3"/>';
-    }
-    svg.innerHTML = html;
-
-    var ptsBar = $("curvePoints");
-    if (ptsBar) {
-      ptsBar.textContent = "";
-      var items = [
-        "TLO " + (tlo / 10).toFixed(1) + "°C",
-        "TMID " + (tmid / 10).toFixed(1) + "°C (" + istar + "mA)",
-        "THI " + (thi / 10).toFixed(1) + "°C",
-        "地板 " + floor + "mA · 退回 " + (engageMax / 10).toFixed(1) + "°C"
-      ];
-      for (var pIdx = 0; pIdx < items.length; pIdx++) {
-        var sp = document.createElement("span");
-        sp.textContent = items[pIdx];
-        ptsBar.appendChild(sp);
       }
     }
   }
@@ -1746,7 +1659,7 @@ function closeModal() {
     // 与「一加13解容」一致：默认完全跟随系统（不持久化），只有本次会话手动切过才覆盖
     // 这样系统切换深色时页面会自动跟随，不会因为上次点过按钮而"卡"在某个主题
     // 三态循环：跟随系统 -> 浅色 -> 深色 -> 跟随系统
-    $("themeBtn").addEventListener("click", function () {
+    onEl("themeBtn", "click", function () {
       var cur = document.documentElement.getAttribute("data-theme") || "auto";
       var next = cur === "auto" ? "light" : (cur === "light" ? "dark" : "auto");
       if (next === "auto") {
@@ -1782,7 +1695,7 @@ function closeModal() {
       });
     }
 
-    $("refreshBtn").addEventListener("click", function () {
+    onEl("refreshBtn", "click", function () {
       loadStatus(true);
       if (state.tab === "diag") { loadDiag(true); }
       toast("已刷新");
@@ -1813,19 +1726,19 @@ function closeModal() {
     }
 
     // Overview Switches (optimistic UI, isolated from Tab 2 dirty state)
-    $("ufcsSwitch").addEventListener("click", function () {
+    onEl("ufcsSwitch", "click", function () {
       handleProtoSwitchClick("CFG_UFCS_ENABLE", "ufcsSwitch");
     });
 
-    $("voocSwitch").addEventListener("click", function () {
+    onEl("voocSwitch", "click", function () {
       handleProtoSwitchClick("CFG_VOOC_ENABLE", "voocSwitch");
     });
 
-    $("ppsSwitch").addEventListener("click", function () {
+    onEl("ppsSwitch", "click", function () {
       handleProtoSwitchClick("CFG_PPS_ENABLE", "ppsSwitch");
     });
 
-    $("timerResetSwitch").addEventListener("click", function () {
+    onEl("timerResetSwitch", "click", function () {
       if (!state.status) return;
       var next = state.status.CFG_TIMER_RESET_ENABLE === "1" ? "0" : "1";
       setSwitch("timerResetSwitch", next === "1");
@@ -1834,7 +1747,7 @@ function closeModal() {
     });
 
     // Service actions
-    $("restartSvcBtn").addEventListener("click", function () {
+    onEl("restartSvcBtn", "click", function () {
       openModal("重启控制服务", "将停止当前控制器并清理全部强控节点后拉起 service.sh（开机缓冲约 25 秒）。是否继续？", async function () {
         setBusy(true);
         mutationGen++;
@@ -1851,7 +1764,7 @@ function closeModal() {
       });
     });
 
-    $("stopClearBtn").addEventListener("click", function () {
+    onEl("stopClearBtn", "click", function () {
       openModal("停用控充并释放节点", "将停止所有后台服务、清零全部强控 votable 节点并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", async function () {
         setBusy(true);
         mutationGen++;
@@ -1869,7 +1782,7 @@ function closeModal() {
       });
     });
 
-    $("clearNodesBtn").addEventListener("click", async function () {
+    onEl("clearNodesBtn", "click", async function () {
       setBusy(true);
       mutationGen++;
       try {
@@ -1885,7 +1798,7 @@ function closeModal() {
       } finally { setBusy(false); }
     });
 
-    $("resetConfBtn").addEventListener("click", function () {
+    onEl("resetConfBtn", "click", function () {
       openModal("恢复默认配置", "将把 cvchg.conf 重置为默认参数（balanced + UFCS/VOOC/PPS 全开）。确认重置？", async function () {
         setBusy(true);
         mutationGen++;
@@ -1915,19 +1828,19 @@ function closeModal() {
     for (var k = 0; k < inputs.length; k++) {
       inputs[k].addEventListener("input", function () { setDirty(true); });
     }
-    $("inWarnZone").addEventListener("input", function () {
+    onEl("inWarnZone", "input", function () {
       var w = Number(String(this.value || "").trim());
       if (isFinite(w) && w >= 4200 && w <= 4580) {
         syncFsRecoverMax(Math.round(w));
       }
     });
 
-    $("discardBtn").addEventListener("click", function () {
+    onEl("discardBtn", "click", function () {
       if (state.status) fillTuningForm(state.status);
       toast("已撤销未保存修改");
     });
 
-    $("saveConfBtn").addEventListener("click", function () {
+    onEl("saveConfBtn", "click", function () {
       if (!state.status) return;
       var d = state.status;
       var spec = [
@@ -1988,7 +1901,7 @@ function closeModal() {
     });
 
     // High-voltage unlock switch
-    $("unlockHvSwitch").addEventListener("click", function () {
+    onEl("unlockHvSwitch", "click", function () {
       if (state.hvUnlocked) {
         state.hvUnlocked = false;
         setSwitch("unlockHvSwitch", false);
@@ -2029,7 +1942,7 @@ function closeModal() {
     hookToggle("ladderSwitch", "LADDER_HOOK", "ladder", "阶梯末档改写");
     hookToggle("fullHookSwitch", "FULL_HOOK", "full", "满充票拦截");
 
-    $("ladderResetBtn").addEventListener("click", async function () {
+    onEl("ladderResetBtn", "click", async function () {
       setBusy(true);
       mutationGen++;
       try {
@@ -2045,34 +1958,34 @@ function closeModal() {
       } finally { setBusy(false); }
     });
 
-    $("reloadNodesBtn").addEventListener("click", async function () {
+    onEl("reloadNodesBtn", "click", async function () {
       if (await loadNodes()) toast("节点已刷新");
     });
 
-    $("csvSelect").addEventListener("change", function () {
+    onEl("csvSelect", "change", function () {
       loadCsvData(this.value);
     });
-    $("csvSelectTrigger").addEventListener("click", openCsvSheet);
-    $("csvSelectTrigger").addEventListener("keydown", function (e) {
+    onEl("csvSelectTrigger", "click", openCsvSheet);
+    onEl("csvSelectTrigger", "keydown", function (e) {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openCsvSheet(); }
     });
-    $("csvSheet").addEventListener("click", function (e) {
+    onEl("csvSheet", "click", function (e) {
       if (e.target.hasAttribute("data-close")) closeCsvSheet();
     });
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape" && !$("csvSheet").hidden) closeCsvSheet();
     });
 
-    $("openCsvDetailBtn").addEventListener("click", openCsvModal);
-    $("csvChartTrigger").addEventListener("click", openCsvModal);
-    $("csvChartTrigger").addEventListener("keydown", function (e) {
+    onEl("openCsvDetailBtn", "click", openCsvModal);
+    onEl("csvChartTrigger", "click", openCsvModal);
+    onEl("csvChartTrigger", "keydown", function (e) {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         openCsvModal();
       }
     });
-    $("csvModalClose").addEventListener("click", closeCsvModal);
-    $("csvModalBackdrop").addEventListener("click", function (e) {
+    onEl("csvModalClose", "click", closeCsvModal);
+    onEl("csvModalBackdrop", "click", function (e) {
       if (e.target === $("csvModalBackdrop")) closeCsvModal();
     });
 
@@ -2120,7 +2033,7 @@ function closeModal() {
       if (scrubPending) flushScrub();
     });
     dSvg.addEventListener("pointercancel", function () { csvScrubbing = false; scrubPending = false; });
-    $("csvDetailReadout").addEventListener("click", function () {
+    onEl("csvDetailReadout", "click", function () {
       if (state.csvScrubIdx !== null) {
         state.csvScrubIdx = null;
         updateCsvScrubVisual();
@@ -2134,7 +2047,7 @@ function closeModal() {
       }
     });
 
-    $("exportCsvBtn").addEventListener("click", async function () {
+    onEl("exportCsvBtn", "click", async function () {
       var bn = $("csvSelect").value;
       if (!bn) { toast("暂无可导出的 CSV"); return; }
       var res = await execAsync(sh("export csv " + bn));
@@ -2142,11 +2055,11 @@ function closeModal() {
       toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
     });
 
-    $("reloadLogBtn").addEventListener("click", async function () {
+    onEl("reloadLogBtn", "click", async function () {
       if (await loadLogs()) toast("日志已刷新");
     });
 
-    $("exportLogBtn").addEventListener("click", async function () {
+    onEl("exportLogBtn", "click", async function () {
       var res = await execAsync(sh("export log"));
       var kv = parseKV(res.out);
       toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
@@ -2163,11 +2076,11 @@ function closeModal() {
     }
 
     // Modal
-    $("modalCancel").addEventListener("click", closeModal);
-    $("modalBackdrop").addEventListener("click", function (e) {
+    onEl("modalCancel", "click", closeModal);
+    onEl("modalBackdrop", "click", function (e) {
       if (e.target === $("modalBackdrop")) closeModal();
     });
-    $("modalConfirm").addEventListener("click", function () {
+    onEl("modalConfirm", "click", function () {
       var cb = modalCallback;
       closeModal();
       if (cb) cb();

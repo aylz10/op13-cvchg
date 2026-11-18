@@ -159,7 +159,7 @@ EOF
     read_num_val "$ADP"; g_adapter_power=$_rv
     read_num_val "$CPA"; g_cpa_power=$_rv
     g_ibat_ma=${g_ibat_ma#-}
-    # 滚动峰值：每拍衰减 100mA，用于"塌陷后瞬时值已掉"的场景
+    # 取电流绝对值（放电为负）
     is_num "$g_vbat_mv" || return 1
     is_num "$g_ibat_ma" || return 1
     is_num "$g_soc" || return 1
@@ -221,9 +221,7 @@ ladder_health() {
         ladder_hook_on=0
     fi
 }
-# 初始化 APDO 动态上限（PPS 会话开始时调用）
-# 塌陷闭环：残差 vbus-2*vbat 与 17.5mOhm*I 比较；连续异常 -> 退档并锁存
-# 跳闸学习：协议从 PPS 掉出且当时电流较高 -> 本会话退档并持久化
+# 计算本拍生效的阈值（纯计算，无状态、无学习、无持久化）
 compute_eff_thresholds() {
     if [ "$g_chgtype" = "8" ]; then
         eff_setpoint=$PPS_SETPOINT
@@ -741,7 +739,7 @@ while true; do
                 vset $VOT/UFCS_CURR/force_val 0
                 ;;
         esac
-        # 若从 PPS 掉出且当时电流较高，视为适配器跳闸 -> 本会话退档并学习
+        # 记录协议切换（仅记录，不退档、不学习）
         log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
         last_chgtype=$g_chgtype
         if [ "$engaged" = "1" ]; then
@@ -875,7 +873,7 @@ _th_ceil=0
                 log "FULL_HOOK on type=$g_chgtype target=$FULL_HOOK_MV max_temp=$FULL_HOOK_MAX_TEMP (kernel full-vote suppressed)"
             fi
         fi
-        # APDO 动态上限初始化（含学习值）
+        # 阶梯表钩子开关
         # 阶梯末档改写：把三方 PPS/UFCS 曲线末档从 4500 抬到 SETPOINT+margin（默认 4570）
         if [ "$LADDER_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } \
            && [ "$eff_setpoint" -ge 4500 ] && [ "$ladder_hook_on" = "0" ]; then
@@ -931,7 +929,7 @@ _th_ceil=0
     fi
     thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
     ceiling=$_th_ceil
-    # APDO 塌陷闭环（在端压降流之前判断，避免把"电压顶到"误判成塌陷）
+    # HARD_RED 硬红线降流（端压到顶 -> 定点降 8%）
     if [ "$g_vbat_mv" -ge "$eff_hard_red" ]; then
         next_curr=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
         [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))

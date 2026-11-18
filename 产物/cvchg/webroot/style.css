@@ -316,7 +316,7 @@ html, body {
   overscroll-behavior-y: auto;
   touch-action: pan-y;
   scrollbar-width: none;
-  padding: 0 16px calc(96px + var(--bottom-inset));
+  padding: 10px 16px calc(96px + var(--bottom-inset));
 }
 .tab-panel::-webkit-scrollbar { width: 0; height: 0; display: none; }
 .tab-panel[aria-hidden="true"] { pointer-events: none; }
