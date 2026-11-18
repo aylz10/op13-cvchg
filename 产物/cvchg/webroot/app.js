@@ -2192,7 +2192,7 @@ function closeModal() {
 
   initTheme();
   bindEvents();
-  bindElasticBounce();
+  // bindElasticBounce();  // 已停用：自绘触顶/触底回弹手感不对，等 agent-16 给出官方做法
   bindTabSwipe();
   Promise.all([
     whenInsets(120),
