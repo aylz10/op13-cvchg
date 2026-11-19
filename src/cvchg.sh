@@ -73,6 +73,8 @@ done_full=0
 fetch_fail=0
 drop_count=0
 drop_limit_logged=0
+last_drop_ms=0
+drop_soc_ref=0
 last_timer_reset_ms=0
 timer_reset_count=0
 renegotiate_until_ms=0
@@ -990,6 +992,24 @@ t_prev=0
         log "unfreeze raise, vbat=$g_vbat_mv"
     fi
     now=$(now_ms)
+    # ---- drop_count 恢复（C+A）：避免"一次抖动 -> 终身熔断" ----
+    # C: 工况变了就清零（温度回落到 目标-5℃ 以下，或 SOC 前进 >=10 点）
+    # A: 连续 5 分钟没有新 drop 则递减一格，缓慢恢复接管权
+    if [ "$drop_count" -gt 0 ]; then
+        if [ "$g_temp" -lt $(( THERMAL_TARGET - 50 )) ] || [ $(( g_soc - drop_soc_ref )) -ge 10 ]; then
+            log "DROP_RESET drop_count=$drop_count -> 0 (temp=$g_temp soc=$g_soc)"
+            drop_count=0
+            drop_limit_logged=0
+            drop_soc_ref=$g_soc
+            last_drop_ms=$now
+        elif [ $(( now - last_drop_ms )) -ge 300000 ]; then
+            drop_count=$(( drop_count - 1 ))
+            last_drop_ms=$now
+            log "DROP_DECAY drop_count=$drop_count (no drop for 5min)"
+        fi
+    else
+        drop_soc_ref=$g_soc
+    fi
     drop_now=0
     # 防抖：UFCS/PPS 重协商都会短暂经过 5V 基态（实测单采样、1-2s 自愈），
     # 单拍判定会误判成"退出"，曾导致 3 次误判后永久放弃接管。
@@ -1018,6 +1038,7 @@ t_prev=0
         drop_hits=0
         dropped_to_5v=1
         drop_count=$((drop_count + 1))
+        last_drop_ms=$now
         log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc vbus=$g_vbus_mv -> RELEASE_ALL"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,BUS_DROP"
         release_all
