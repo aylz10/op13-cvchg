@@ -634,6 +634,15 @@ else
     apply_protocol_switches
     log "PROTO_SWITCHES ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE (replug required after change)"
 fi
+# now_ms 正向性自检：本机 $(( )) 是 32 位，epoch 毫秒会溢出成负数，
+# 而"与 0 比较"的绝对时间门（如 renegotiate_until_ms）会因此恒假 ->
+# BUS_DROP / 定时器整段静默不执行（v1.4.2~v1.22.0 实际发生过 5 天）。
+_nowchk=$(now_ms)
+if [ -z "$_nowchk" ] || [ "$_nowchk" -lt 60000 ]; then
+    log "NOW_MS_SANITY_FAIL now=$_nowchk -> 时间门可能失效，请检查 now_ms 实现"
+fi
+log "NOW_MS ok now=$_nowchk (开机毫秒)"
+
 while true; do
     _tick=$(( ${_tick:-0} + 1 ))
     _tlog=0; { [ "$_tick" -le 5 ] || [ $(( _tick % 10 )) -eq 0 ]; } && _tlog=1
@@ -997,6 +1006,11 @@ t_prev=0
         fi
     else
         drop_hits=0
+        # 可观测性：门控关闭时每 60s 打一行，避免"功能静默不执行"再次查 5 天
+        if [ $(( now / 60000 )) -ne $(( ${_gate_log_ms:-0} / 60000 )) ]; then
+            _gate_log_ms=$now
+            log "DROP_GATE closed now=$now until=$renegotiate_until_ms vbus=$g_vbus_mv"
+        fi
     fi
     if [ "$drop_now" = "1" ] && [ "$dropped_to_5v" = "0" ]; then
         drop_hits=0
