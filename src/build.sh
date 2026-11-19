@@ -130,7 +130,8 @@ fi
 if [ "$DO_PACK" = "1" ]; then
     [ -d "$MODPKG" ] || { echo "找不到模块目录: $MODPKG" >&2; exit 2; }
     [ -x /usr/bin/zip ] || { echo "找不到 /usr/bin/zip" >&2; exit 2; }
-    if [ -f "$HERE/cvchg.sh" ] && [ -f "$MODPKG/bin/cvchg.sh" ]; then
+    [ -f "$HERE/cvchg.sh" ] || { echo "门禁缺失: src/cvchg.sh 不存在，拒绝打包" >&2; exit 1; }
+    if [ -f "$MODPKG/bin/cvchg.sh" ]; then
         cmp -s "$HERE/cvchg.sh" "$MODPKG/bin/cvchg.sh" || {
             echo "错误: 脚本/cvchg.sh 与 产物/cvchg/bin/cvchg.sh 不一致，拒绝打包" >&2
             exit 1
