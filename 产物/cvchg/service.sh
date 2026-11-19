@@ -115,7 +115,12 @@ export LOG_DIR="$LOGDIR"
 export CONF="$MODDIR/cvchg.conf"
 while true; do
     service_sync_lifecycle 0 || true
-    if [ -x "$MODDIR/bin/charger_wait" ]; then
+    read_val /sys/class/power_supply/usb/online
+    if [ "$_rv" = "1" ]; then
+        # 已经插着电（比如重启服务时）：直接进入控制，不要再等插入边沿，
+        # 否则必须拔插一次才会拉起控制器
+        echo "[$(log_ts)] usb 已在线，跳过 charger_wait" >> "$LOG"
+    elif [ -x "$MODDIR/bin/charger_wait" ]; then
         "$MODDIR/bin/charger_wait"
         rc=$?
         if [ $rc -ne 0 ]; then

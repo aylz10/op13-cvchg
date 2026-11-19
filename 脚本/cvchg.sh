@@ -102,10 +102,20 @@ eff_stop=4530
 eff_volt_max=4565
 eff_hard_red=4570
 eff_vbat_cv_only=4560
+# 重要：本机 sh 的 $(( )) 是 32 位算术（实测 epoch 毫秒 1795049020137 -> -247309591），
+# 直接把 epoch 毫秒拿去做差值会溢出成负数，导致"永远不到 60s"——
+# 这就是健康检查/定时器复位从来不触发的真因。
+# 改用开机毫秒数（/proc/uptime），只有几十亿分之几，32 位足够（开机 24 天内安全）。
 now_ms() {
-    local s
-    s=$(date +%s%3N 2>/dev/null)
-    case "$s" in *N*|"") echo $(( $(date +%s) * 1000 )) ;; *) echo "$s" ;; esac
+    local up frac
+    up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+    frac=$(cut -d. -f2 /proc/uptime 2>/dev/null | cut -c1-3)
+    if [ -z "$up" ]; then
+        up=$(date +%s)
+        frac=000
+    fi
+    while [ "${#frac}" -lt 3 ]; do frac="${frac}0"; done
+    echo $(( up * 1000 + 10#$frac ))
 }
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 # ---- 单实例锁：原子 mkdir + 写 pid 后回读校验 ----
@@ -619,7 +629,10 @@ else
     log "PROTO_SWITCHES ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE (replug required after change)"
 fi
 while true; do
+    _tick=$(( ${_tick:-0} + 1 ))
+    log "TICK $_tick phase=loop_enter online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)"
     load_conf
+    log "TICK $_tick phase=conf_loaded engaged=${engaged:-0} target=${target_current:-0}"
     if [ "$UFCS_ENABLE" != "$ufcs_last" ] || [ "$VOOC_ENABLE" != "$vooc_last" ] || [ "$PPS_ENABLE" != "$pps_last" ]; then
         ufcs_last=$UFCS_ENABLE
         vooc_last=$VOOC_ENABLE
@@ -659,15 +672,19 @@ while true; do
         continue
     fi
     fetch_fail=0
+    log "TICK $_tick phase=fetched type=${g_chgtype:-?} temp=${g_temp:-?} soc=${g_soc:-?} ibat=${g_ibat_ma:-?} vbat=${g_vbat_mv:-?}"
     update_cap
     compute_eff_thresholds
-    # 钩子健康检查（每 60s 一次）
-    if [ "$ladder_hook_on" = "1" ]; then
-        _nowh=$(now_ms)
-        if [ $(( _nowh - ${ladder_health_ms:-0} )) -ge 60000 ]; then
-            ladder_health_ms=$_nowh
-            # 心跳：确认健康检查确实在执行（每分钟一行，便于排查"钩子死了没人发现"）
-            log "HEALTH tick hook_on=$ladder_hook_on puc_stat=[$(cat /sys/module/cvchg/parameters/puc_stat 2>/dev/null)]"
+    log "TICK $_tick phase=computed target=${target_current:-?} ceiling=${ceiling_ma:-?} engaged=${engaged:-0}"
+    # 心跳 + 钩子健康检查（每 60s 一次）
+    # 心跳改成【无条件】：之前它被 if ladder_hook_on=1 包着，
+    # 一旦钩子没开就完全看不到任何输出，无法判断"是健康检查没跑"还是"钩子没开"。
+    _nowh=$(now_ms)
+    if [ $(( _nowh - ${ladder_health_ms:-0} )) -ge 60000 ]; then
+        ladder_health_ms=$_nowh
+        _ps=$(cat /sys/module/cvchg/parameters/puc_stat 2>/dev/null)
+        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps]"
+        if [ "$ladder_hook_on" = "1" ]; then
             ladder_health
         fi
     fi
