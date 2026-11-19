@@ -405,10 +405,20 @@ thermal_step() {
     fi
     # 温升速率 EMA（单位 0.001 * 0.1C/s；约 32 拍窗口 ≈ 半分钟，抗 0.1C 量化噪声）
     d=$(( (t - t_prev) * 1000 ))
-    dt_ema=$(( dt_ema + (d - dt_ema) / 32 ))
+    # EMA 分档：升温用 /32 平滑（抗 0.1C 量化噪声）；
+    # 平台/回落用 /8 快速收敛。否则电流已经砍下去、温度因热惯性还没反应时，
+    # 预测值会长期虚高 -> 每拍都在降流 -> 26 秒内从 9100 砍到 4360（实测事故）。
+    if [ "$d" -le 0 ]; then
+        dt_ema=$(( dt_ema + (d - dt_ema) / 8 ))
+    else
+        dt_ema=$(( dt_ema + (d - dt_ema) / 32 ))
+    fi
     t_prev=$t
     # 预测温度(0.1C)：当前温度 + 平均温升速率 * 预测时域
     pred=$(( t + dt_ema * pred_s / 1000 ))
+    # 防跑飞：60s 内预测升温最多 +1.5C。实测满流温升约 0.8C/min，
+    # 上限给到 1.5C 既保留提前收油门的能力，又不让陈旧速率把预测吹到 +2.3C。
+    [ "$pred" -gt $(( t + 15 )) ] && pred=$(( t + 15 ))
     _th_pred=$pred
     margin=$(( target - pred ))
     if [ "$margin" -gt "$dead" ]; then
