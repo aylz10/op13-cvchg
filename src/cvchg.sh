@@ -430,8 +430,14 @@ set_initial_target() {
     thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
     ceiling=$_th_ceil
     printf '%s %s %s %s\n' "$g_temp" "${_th_pred:-0}" "$ith_cur" "$ceiling" > "$MODDIR/logs/.thermal" 2>/dev/null
-    target_current=$g_ibat_ma
-    [ "$cv_only" = "0" ] && [ "$target_current" -lt 1200 ] && target_current=1200
+    # 5V 握手期 ibat 只有几百 mA，直接拿来当目标会得到 1200 这种荒谬值。
+    if [ "$saw_high_v" = "1" ] && [ "$g_vbus_mv" -ge 6500 ]; then
+        target_current=$g_ibat_ma
+    else
+        target_current=${target_current:-0}
+        [ "$target_current" -lt 2000 ] && target_current=2000
+    fi
+    [ "$cv_only" = "0" ] && [ "$target_current" -lt 2000 ] && target_current=2000
     [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
     [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
     [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
@@ -883,11 +889,8 @@ while true; do
         last_timer_reset_ms=$pid_last_ms
         if [ "$dropped_to_5v" = "1" ]; then
             dropped_to_5v=0
-thermal_init=0
-ith_cur=0
+# 温控积分不再清零：清零会让重接管后立刻回满功率 → 再降流 → 再掉压（正反馈）
 t_prev=0
-dt_ema=0
-_th_ceil=0
             log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv target=$target_current"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
         else
@@ -977,14 +980,26 @@ _th_ceil=0
     fi
     now=$(now_ms)
     drop_now=0
+    # 防抖：UFCS/PPS 重协商都会短暂经过 5V 基态（实测单采样、1-2s 自愈），
+    # 单拍判定会误判成"退出"，曾导致 3 次误判后永久放弃接管。
     if [ "$now" -ge "$renegotiate_until_ms" ]; then
+        _drop_lo=0
         if [ "$g_chgtype" = "8" ]; then
-            [ "$g_vbus_mv" -lt 5500 ] && drop_now=1
+            [ "$g_vbus_mv" -lt 5500 ] && _drop_lo=1
         else
-            [ "$g_vbus_mv" -lt 6000 ] && [ "$saw_high_v" = "1" ] && drop_now=1
+            [ "$g_vbus_mv" -lt 6000 ] && [ "$saw_high_v" = "1" ] && _drop_lo=1
         fi
+        if [ "$_drop_lo" = "1" ]; then
+            drop_hits=$(( ${drop_hits:-0} + 1 ))
+            [ "$drop_hits" -ge 3 ] && drop_now=1
+        else
+            drop_hits=0
+        fi
+    else
+        drop_hits=0
     fi
     if [ "$drop_now" = "1" ] && [ "$dropped_to_5v" = "0" ]; then
+        drop_hits=0
         dropped_to_5v=1
         drop_count=$((drop_count + 1))
         log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc vbus=$g_vbus_mv -> RELEASE_ALL"
