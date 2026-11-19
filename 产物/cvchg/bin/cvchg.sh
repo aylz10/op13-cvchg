@@ -630,9 +630,10 @@ else
 fi
 while true; do
     _tick=$(( ${_tick:-0} + 1 ))
-    log "TICK $_tick phase=loop_enter online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)"
+    _tlog=0; { [ "$_tick" -le 5 ] || [ $(( _tick % 10 )) -eq 0 ]; } && _tlog=1
+    [ "$_tlog" = "1" ] && log "TICK $_tick phase=loop_enter online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)"
     load_conf
-    log "TICK $_tick phase=conf_loaded engaged=${engaged:-0} target=${target_current:-0}"
+    [ "$_tlog" = "1" ] && log "TICK $_tick phase=conf_loaded engaged=${engaged:-0} target=${target_current:-0}"
     if [ "$UFCS_ENABLE" != "$ufcs_last" ] || [ "$VOOC_ENABLE" != "$vooc_last" ] || [ "$PPS_ENABLE" != "$pps_last" ]; then
         ufcs_last=$UFCS_ENABLE
         vooc_last=$VOOC_ENABLE
@@ -672,10 +673,10 @@ while true; do
         continue
     fi
     fetch_fail=0
-    log "TICK $_tick phase=fetched type=${g_chgtype:-?} temp=${g_temp:-?} soc=${g_soc:-?} ibat=${g_ibat_ma:-?} vbat=${g_vbat_mv:-?}"
+    [ "$_tlog" = "1" ] && log "TICK $_tick phase=fetched type=${g_chgtype:-?} temp=${g_temp:-?} soc=${g_soc:-?} ibat=${g_ibat_ma:-?} vbat=${g_vbat_mv:-?}"
     update_cap
     compute_eff_thresholds
-    log "TICK $_tick phase=computed target=${target_current:-?} ceiling=${ceiling_ma:-?} engaged=${engaged:-0}"
+    [ "$_tlog" = "1" ] && log "TICK $_tick phase=computed target=${target_current:-?} ceiling=${ceiling_ma:-?} engaged=${engaged:-0}"
     # 心跳 + 钩子健康检查（每 60s 一次）
     # 心跳改成【无条件】：之前它被 if ladder_hook_on=1 包着，
     # 一旦钩子没开就完全看不到任何输出，无法判断"是健康检查没跑"还是"钩子没开"。
