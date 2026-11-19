@@ -443,6 +443,20 @@ static atomic_t puc_patch = ATOMIC_INIT(0);
 struct puc_save { unsigned long addr; u32 orig; u32 patched; };
 static struct puc_save puc_saved[PUC_MAXSAVE];
 static atomic_t puc_saved_n = ATOMIC_INIT(0);
+/* P2：puc_save_orig 在 kprobe 上下文跑，puc_restore_all 在参数写入路径跑，
+ * 二者并发会"恢复时正在写" -> 丢原值 / 把已恢复的行又改回去。
+ * 注意：本内核只导出极少符号，_raw_spin_lock_irqsave 未导出（modpost 会失败），
+ * 故用 atomic_cmpxchg 自旋锁（纯 inline 代码，不产生外部符号）。临界区只有几条 store。 */
+static atomic_t puc_lockv = ATOMIC_INIT(0);
+static inline void puc_lock(void)
+{
+	while (atomic_cmpxchg(&puc_lockv, 0, 1) != 0)
+		cpu_relax();
+}
+static inline void puc_unlock(void)
+{
+	atomic_set(&puc_lockv, 0);
+}
 static atomic_t puc_poisoned = ATOMIC_INIT(0);   /* 1 = 地址级校验失败，永久停写（fail-closed）*/
 /* v1.6.2：曲线"内容不合预期"时只跳过本次改写，不打死整个钩子 */
 static atomic_t puc_skipped = ATOMIC_INIT(0);
@@ -516,13 +530,18 @@ static u32 puc_rd_u32(const void *src)
 /* 写前保存原值（按地址去重）；恢复时写回 —— M1 */
 static void puc_save_orig(unsigned long addr, u32 orig, u32 patched)
 {
-	int i, n = atomic_read(&puc_saved_n);
+	int i, n;
 
+	puc_lock();
+	n = atomic_read(&puc_saved_n);
 	for (i = 0; i < n && i < PUC_MAXSAVE; i++)
-		if (puc_saved[i].addr == addr)
+		if (puc_saved[i].addr == addr) {
+			puc_unlock();
 			return;
+		}
 	/* N6：满了必须停写，不能"继续改但记不下原值"（否则永远无法恢复）*/
 	if (n >= PUC_MAXSAVE) {
+		puc_unlock();
 		puc_poison("save table full");
 		return;
 	}
@@ -530,18 +549,22 @@ static void puc_save_orig(unsigned long addr, u32 orig, u32 patched)
 	n = atomic_inc_return(&puc_saved_n) - 1;
 	if (n >= PUC_MAXSAVE) {
 		atomic_dec(&puc_saved_n);
+		puc_unlock();
 		puc_poison("save table full");
 		return;
 	}
 	puc_saved[n].addr = addr;
 	puc_saved[n].orig = orig;
 	puc_saved[n].patched = patched;
+	puc_unlock();
 }
 
 static void puc_restore_all(void)
 {
-	int i, n = atomic_read(&puc_saved_n), done = 0;
+	int i, n, done = 0;
 
+	puc_lock();
+	n = atomic_read(&puc_saved_n);
 	for (i = 0; i < n && i < PUC_MAXSAVE; i++) {
 		if (!puc_saved[i].addr)
 			continue;
@@ -556,11 +579,12 @@ static void puc_restore_all(void)
 		done++;
 	}
 	atomic_set(&puc_saved_n, 0);
+	puc_unlock();
 	if (done)
 		pr_info("cvchg: ladder table restored (%d rows)\n", done);
 }
 
-/* ladder_hook 参数：写 1 重新允许改写（并清 poison），写 0 恢复原表 */
+/* ladder_hook 参数：写 1 = 允许改写（不清 poison，清 poison 要写 ladder_reset=1）；写 0 = 恢复原表 */
 static int puc_hook_set(const char *val, const struct kernel_param *kp)
 {
 	int v = 0, ret = kstrtoint(val, 0, &v);

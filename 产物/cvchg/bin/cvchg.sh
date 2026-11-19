@@ -131,7 +131,11 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
     elif [ -n "$_lp" ]; then
         log "STALE_LOCK pid=$_lp dead -> reclaim"
     fi
-    rm -rf "$LOCKD" 2>/dev/null
+    # 原子重夺：mv 是原子的，两个实例同时抢时只有一个能把旧锁搬走，
+    # 避免 "A 删锁->建锁, B 再删掉 A 的新锁->又建" 导致双实例同时写 votable
+    if mv "$LOCKD" "$LOCKD.stale.$" 2>/dev/null; then
+        rm -rf "$LOCKD.stale.$" 2>/dev/null
+    fi
     mkdir "$LOCKD" 2>/dev/null || { log "LOCK_FAIL, exit"; exit 0; }
 fi
 printf "%s\n" "$$" > "$LOCKD/pid" 2>/dev/null
