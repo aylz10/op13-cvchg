@@ -1,6 +1,9 @@
 #!/system/bin/sh
-# Boot-early stale force cleanup: if the service was SIGKILLed while charging,
-# clear active + handover vote nodes and restore mmi_charging_enable=1 before charger init.
+# Boot-early stale state cleanup:
+# - Cold boot resets kernel votables automatically, while soft reboot or pre-service boot
+#   may leave votable forces or stale disk lock/runtime state files behind.
+# - Clears active + handover votables (if ready), restores mmi_charging_enable=1,
+#   and removes stale disk lock/state files before service.sh starts.
 case "$0" in
     */*) _pdir=${0%/*} ;;
     *)   _pdir=. ;;
@@ -11,6 +14,7 @@ MODDIR=$(cd "$_pdir" 2>/dev/null && pwd)
 if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"
     clear_all_forces
+    command -v clear_kernel_hooks >/dev/null 2>&1 && clear_kernel_hooks
     ht_hold_clear
 else
     VOT_NODES="UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
@@ -23,6 +27,9 @@ else
             chmod 0444 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null
         fi
     done
+    for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook; do
+        [ -e "$p" ] && echo 0 > "$p" 2>/dev/null
+    done
     MMI=/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable
     if [ -e "$MMI" ]; then
         chmod 0644 "$MMI" 2>/dev/null
@@ -31,4 +38,13 @@ else
     : "${HT_HOLD_FILE:=$MODDIR/logs/.ht_hold}"
     rm -f "$HT_HOLD_FILE" "$MODDIR/logs/.ht_hold" 2>/dev/null
 fi
+
+rm -rf "$MODDIR/logs/.cvchg.lock" \
+       "$MODDIR/logs/.service.lock" \
+       "$MODDIR/logs/.conf.lock" \
+       "$MODDIR/logs"/.*.lock.stale.* 2>/dev/null
+rm -f "$MODDIR/logs/.thermal" \
+      "$MODDIR/logs/.state" \
+      "$MODDIR/logs/.thermal.tmp."* \
+      "$MODDIR/logs/.state.tmp."* 2>/dev/null
 exit 0

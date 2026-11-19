@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.22.6-thermal
-versionCode=83
+version=v1.23.0-auditfix
+versionCode=84
 author=枫落1911
-description=v1.9.1-uifix：WebUI 信息架构重整——充电会话CSV→总览；协议与实验策略、内核钩子开关→调参；诊断只留计数器与日志。智能温控卡改用 tele-grid 遥测版式并新增「预测温度」「温控电流上限」。修复 webui.sh 残留调用已删除的 derate_ceiling_calc（曾导致 status 报错）、删除残留的 PRESET 写入逻辑。
+description=v1.23.0-auditfix：全仓审计修复——重构滑动窗预测温控、修复 TIMER_RESET 双协议重协商与 22s 挂票、拆除 RE-ENGAGE 温控重置炸弹与熔断恢复死代码；cvchg.ko 关中断+Acquire/Release 自旋锁与 votable 白名单撤票；内核钩子统一收口至接管期；WebUI 增量保存、运行期禁用清节点、CSV 永久保留+手动删除、覆盖升级保留 logs/。
 updateJson=

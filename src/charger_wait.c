@@ -9,17 +9,16 @@
  * 调用方（service.sh）用法：
  *      while :; do
  *          charger_wait || break     # 阻塞到插电（未插电时本进程 0% CPU）
- *          zwcv2                     # 插电后才跑；拔线时 zwcv2 自行退出
+ *          cvchg.sh                  # 插电后才跑；拔线时 cvchg.sh 自行退出
  *      done
- *  拔线判定由 shell 负责（shell 自己 cat online），本工具不参与。
+ *  拔线判定由 shell 负责（shell 自己读 online），本工具不参与。
  *
  * ---------------------------------------------------------------------------
  * 为什么「零轮询」
  *   1) socket(AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT)
- *   2) bind 到 nl_groups = 1（内核 uevent 广播组）
- *   3) 此后唯一的阻塞点是 recvfrom()。内核在没有事件时把进程挂到 netlink
- *      等待队列上（TASK_INTERRUPTIBLE），不消耗 CPU。
- *      全程没有 sleep 循环、没有定时器、没有周期性 open/read。
+ *   2) 设置 SO_RCVBUF（256KB）并 bind 到 nl_groups = 1（内核 uevent 广播组）
+ *   3) 此后唯一的阻塞点是 recvfrom()（校验 src.nl_pid == 0 为内核源）。内核在
+ *      没有事件时把进程挂到 netlink 等待队列（TASK_INTERRUPTIBLE），0% CPU。
  *
  * 为什么「不漏事件」（竞态消除）
  *   先 bind，再复核 sysfs。若 bind 之后 online 发生变化，内核必然向该组播组
@@ -31,16 +30,10 @@
  *   「重新读 sysfs 且值 == 目标值」。所以任何无关的 power_supply uevent
  *   （battery/wireless/ucsi 等）都不会造成误退出。
  *
- * 为什么「不需要 argv」（原 bug 的修复）
- *   原实现用内联汇编 "mov %0, sp" 读栈再解析 argc/argv。这不可靠：编译器在
- *   函数序言里可能已经调整过 sp（压栈/预留局部区），此时读到的 sp 指向的不是
- *   内核给的原始栈顶，sp[0] 不是 argc。实测表现就是 -v 完全无输出。
- *   现在本工具是单一职责、零参数，代码里根本不触碰 sp，因此不存在该问题。
- *
  * 无 libc：裸 svc #0 + 静态链接 + 自定义入口 _start（-nostdlib -Wl,-e,_start）。
  *
  * 编译（宿主机已验证可产出设备可跑的静态 aarch64 二进制）：
- *   clang --target=aarch64-linux-android -nostdlib -static -Os \
+ *   clang --target=aarch64-linux-android -fuse-ld=lld -nostdlib -static -Os \
  *         -fno-stack-protector -Wl,-e,_start -o charger_wait charger_wait.c
  *
  * 可选编译期开关（仅用于自测，正式产物一律用默认值）：
@@ -52,12 +45,9 @@
  *   0  online == 目标值
  *   2  socket() 失败
  *   3  bind() 失败
- *   4  ONLINE_PATH 打不开（不存在 / 权限不足）或读取失败
- *   5  recvfrom() 连续 CW_MAX_ERRS 次致命错误
+ *   4  ONLINE_PATH 打不开（不存在 / 权限不足）或读取内容非法
+ *   5  recvfrom() 连续 CW_MAX_ERRS 次错误
  * ==========================================================================*/
-
-typedef unsigned long u64;
-typedef long i64;
 
 /* ------------------------------------------------------------------ syscall */
 /* aarch64 Linux：x8=系统调用号，x0..x5=参数，返回值 x0（负值 = -errno）。 */
@@ -70,14 +60,15 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
     return x0;
 }
 
-#define SYS_openat   56
-#define SYS_close    57
-#define SYS_read     63
-#define SYS_write    64
-#define SYS_exit     93
-#define SYS_socket   198
-#define SYS_bind     200
-#define SYS_recvfrom 207
+#define SYS_openat     56
+#define SYS_close      57
+#define SYS_read       63
+#define SYS_write      64
+#define SYS_exit       93
+#define SYS_socket     198
+#define SYS_bind       200
+#define SYS_recvfrom   207
+#define SYS_setsockopt 208
 
 #define AT_FDCWD   (-100)
 #define O_RDONLY   0
@@ -86,13 +77,15 @@ static long sc(long n, long a, long b, long c, long d, long e, long f) {
 #define SOCK_DGRAM        2
 #define NL_KOBJECT_UEVENT 15
 #define NL_GROUP_KERNEL   1
+#define SOL_SOCKET        1
+#define SO_RCVBUF         8
 
-/* -errno 里可恢复、应当直接重试的几种 */
+/* -errno 常量 */
 #define EINTR    4
-#define EAGAIN   11
 #define ENOBUFS  105
 
-#define CW_MAX_ERRS 64
+#define CW_RCVBUF_SZ (256 * 1024)
+#define CW_MAX_ERRS  64
 
 /* ------------------------------------------------------------ 编译期开关 */
 #ifndef CW_TARGET
@@ -115,7 +108,9 @@ static void swrite(const char *s, long n) {
     if (n > 0) sc(SYS_write, 2, (long)s, n, 0, 0, 0);
 }
 static void say(const char *s) { swrite(s, slen(s)); }
+#if CW_DEBUG
 static void sayc(char c) { sc(SYS_write, 2, (long)&c, 1, 0, 0, 0); }
+#endif
 
 static void __attribute__((noreturn)) die(long code) {
     sc(SYS_exit, code, 0, 0, 0, 0, 0);
@@ -123,15 +118,27 @@ static void __attribute__((noreturn)) die(long code) {
 }
 
 /* --------------------------------------------------------- 读 online 状态 */
-/* 返回 1 / 0；-1 = 打不开或读失败。 */
+/* 返回 1 / 0；-1 = 打不开、读失败或内容非 '0'/'1'。对 -EINTR 自动重试。 */
 static int read_online(void) {
-    long fd = sc(SYS_openat, AT_FDCWD, (long)ONLINE_PATH, O_RDONLY, 0, 0, 0);
-    if (fd < 0) return -1;
+    long fd, n;
     char b[8];
-    long n = sc(SYS_read, fd, (long)b, 7, 0, 0, 0);
+
+    do {
+        fd = sc(SYS_openat, AT_FDCWD, (long)ONLINE_PATH, O_RDONLY, 0, 0, 0);
+    } while (fd == -EINTR);
+    if (fd < 0) return -1;
+
+    do {
+        n = sc(SYS_read, fd, (long)b, 7, 0, 0, 0);
+    } while (n == -EINTR);
     sc(SYS_close, fd, 0, 0, 0, 0, 0);
+
     if (n <= 0) return -1;
-    return (b[0] == '1') ? 1 : 0;
+    if (n >= 2 && b[1] != '\n' && b[1] != '\r' && b[1] != '\0')
+        return -1;
+    if (b[0] == '1') return 1;
+    if (b[0] == '0') return 0;
+    return -1;
 }
 
 struct sockaddr_nl {
@@ -144,12 +151,9 @@ struct sockaddr_nl {
 static char ubuf[16384];
 
 /* ------------------------------------------- 判断这条 uevent 是否 power_supply */
-/* ★ 实测（本机 6.6.118 android15 内核）：NETLINK_KOBJECT_UEVENT 的 datagram
- *   就是 uevent 的 env 缓冲区本身 —— 一串以 NUL 分隔的 "KEY=VALUE"，
- *   【没有 nlmsghdr】。第一条串形如 "change@/devices/..."。
- *   （原始报文 hexdump 与完整字符串集见报告。）
- *   所以这里从偏移 0 开始按 NUL 扫描，遇到 SUBSYSTEM=power_supply 即命中。
- *   n 是 recvfrom 的返回长度，扫描严格限制在 [0,n) 内，越界不会发生。 */
+/* 本机 Linux 6.6 NETLINK_KOBJECT_UEVENT datagram 载荷为以 NUL 分隔的 "KEY=VALUE"
+ * 环境变量串（无 nlmsghdr，首串形如 "change@/devices/..."）。
+ * 从偏移 0 开始按 NUL 扫描（严格限制在 [0, n) 内），遇到 SUBSYSTEM=power_supply 即命中。 */
 static int uevent_is_power_supply(const char *buf, long n, const char **first, long *first_len) {
     long i = 0;
     *first = 0; *first_len = 0;
@@ -178,11 +182,14 @@ static void dbg(const char *tag, const char *s, long n) {
 #endif
 
 /* ----------------------------------------------------------------- 入口 */
-/* 注意：本函数【不读 sp、不解析 argc/argv】。内核直接跳转到 _start，编译器
- * 的序言如何调整 sp 与本逻辑无关 —— 这正是原 bug 的根因所在。 */
+/* 不读 sp、不解析 argc/argv：内核直接跳至 _start，规避编译器序言调整 sp 导致的栈偏移问题。 */
 void _start(void) {
     long fd = sc(SYS_socket, AF_NETLINK, SOCK_DGRAM, NL_KOBJECT_UEVENT, 0, 0, 0);
     if (fd < 0) { say("charger_wait: socket(AF_NETLINK) failed\n"); die(2); }
+
+    /* 调大接收缓冲以降低事件突发时 ENOBUFS 概率（非致命，失败时沿用内核默认值） */
+    int rcvbuf = CW_RCVBUF_SZ;
+    sc(SYS_setsockopt, fd, SOL_SOCKET, SO_RCVBUF, (long)&rcvbuf, (long)sizeof(rcvbuf), 0);
 
     struct sockaddr_nl sa;
     sa.nl_family = AF_NETLINK;
@@ -193,8 +200,7 @@ void _start(void) {
         say("charger_wait: bind(netlink, group=1) failed\n"); die(3);
     }
 
-    /* ★ 关键顺序：bind 之后再复核 sysfs。
-     *   bind 之后发生的任何 online 变化都会以 uevent 到达，因此不会漏。 */
+    /* 关键顺序：bind 之后再复核 sysfs，确保不漏边沿事件 */
     int cur = read_online();
     if (cur < 0) {
         say("charger_wait: cannot read ");
@@ -213,15 +219,25 @@ void _start(void) {
 
     long errs = 0;
     for (;;) {
-        long n = sc(SYS_recvfrom, fd, (long)ubuf, (long)sizeof(ubuf), 0, 0, 0);
+        struct sockaddr_nl src;
+        unsigned int srclen = (unsigned int)sizeof(src);
+        src.nl_family = 0;
+        src.nl_pad    = 0;
+        src.nl_pid    = 1;                  /* 非 0 初值，确保内核填充后校验可靠 */
+        src.nl_groups = 0;
+
+        long n = sc(SYS_recvfrom, fd, (long)ubuf, (long)sizeof(ubuf), 0,
+                    (long)&src, (long)&srclen);
         if (n < 0) {
+            if (n == -EINTR) continue;
             if (n == -ENOBUFS) {
+                errs = 0;                   /* 缓冲溢出属可恢复瞬态，复核 sysfs 防漏事件 */
                 int v = read_online();
                 if (v < 0) { say("charger_wait: online unreadable after ENOBUFS\n"); die(4); }
                 if (v == CW_TARGET) die(0);
                 continue;
             }
-            if (n == -EINTR || n == -EAGAIN) continue;
+            /* 包含 -EAGAIN 在内的其余异常均计入 errs，防止意外非阻塞忙等 */
             if (++errs >= CW_MAX_ERRS) {
                 say("charger_wait: recvfrom() fatal error\n");
                 die(5);
@@ -230,6 +246,12 @@ void _start(void) {
         }
         errs = 0;
         if (n == 0) continue;
+
+        /* 仅接受来自内核（nl_pid == 0）的合法 AF_NETLINK 报文 */
+        if (srclen < (unsigned int)sizeof(src) ||
+            src.nl_family != AF_NETLINK ||
+            src.nl_pid != 0)
+            continue;
 
         const char *first = 0; long flen = 0;
         int hit = uevent_is_power_supply(ubuf, n, &first, &flen);

@@ -6,19 +6,41 @@ esac
 MODDIR=$(cd "$_udir" 2>/dev/null && pwd)
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/cvchg
 
+un_clear_hooks() {
+    if command -v clear_kernel_hooks >/dev/null 2>&1; then
+        clear_kernel_hooks
+    else
+        local p
+        for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook; do
+            [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
+        done
+    fi
+}
+
+un_rmmod_cvchg() {
+    grep -q '^cvchg ' /proc/modules 2>/dev/null || return 0
+    if ! rmmod cvchg 2>/dev/null; then
+        sleep 1
+        if ! rmmod cvchg 2>/dev/null; then
+            echo "cvchg uninstall: WARN rmmod cvchg failed (hooks already cleared to 0)" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"
     kill_module_procs all "$MODDIR"
-    P=/sys/module/cvchg/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-    P=/sys/module/cvchg/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-    rmmod cvchg 2>/dev/null
+    un_clear_hooks
+    un_rmmod_cvchg || true
     clear_all_forces
     ht_hold_clear
 else
-    pids=$(ps -A -o pid,args 2>/dev/null | awk -v md="$MODDIR" '
+    pids=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$MODDIR" '
         index($0, md "/bin/watchdog.sh") ||
         index($0, md "/service.sh") ||
-        index($0, md "/bin/charger_wait") ||
+        index($0, md "/bin/charger_wait") || $2 == "charger_wait" ||
         index($0, md "/bin/cvchg.sh") { print $1 }
     ')
     if [ -n "$pids" ]; then
@@ -26,7 +48,8 @@ else
         sleep 1
         kill -9 $pids 2>/dev/null
     fi
-    rmmod cvchg 2>/dev/null
+    un_clear_hooks
+    un_rmmod_cvchg || true
     VOT_NODES="UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
     STOCK_HANDOVER_NODES="VOOC_CURR WIRED_FCC WIRED_ICL"
     for v in $VOT_NODES $STOCK_HANDOVER_NODES; do
@@ -46,4 +69,10 @@ else
     rm -f "$HT_HOLD_FILE" "$MODDIR/logs/.ht_hold" 2>/dev/null
 fi
 
-rm -rf "$MODDIR/logs/.cvchg.lock" 2>/dev/null || true
+rm -rf "$MODDIR/logs/.cvchg.lock" \
+       "$MODDIR/logs/.service.lock" \
+       "$MODDIR/logs/.conf.lock" 2>/dev/null || true
+rm -f "$MODDIR/logs/.thermal" \
+      "$MODDIR/logs/.state" \
+      "$MODDIR/logs/.thermal.tmp."* \
+      "$MODDIR/logs/.state.tmp."* 2>/dev/null || true

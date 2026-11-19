@@ -16,12 +16,136 @@ CONF="$MODDIR/cvchg.conf"
 LOGDIR="$MODDIR/logs"
 LOGFILE="$LOGDIR/cvchg.log"
 PROP="$MODDIR/module.prop"
+STATEFILE="$LOGDIR/.state"
+THERMALFILE="$LOGDIR/.thermal"
+CSV_CACHE="$LOGDIR/.csv_rows.cache"
 
 if [ ! -f "$MODDIR/lib/common.sh" ]; then
-    printf 'RESULT=fail\nCODE=missing_common_sh\nDETAIL=%s\n' "$MODDIR/lib/common.sh"
+    printf 'RESULT=err\nCODE=missing_common_sh\nERR=missing_common_sh\nDETAIL=%s\n' "$MODDIR/lib/common.sh"
     exit 1
 fi
 . "$MODDIR/lib/common.sh"
+
+_webui_lock_held=0
+_webui_lock_dir="$LOGDIR/.conf.lock"
+
+webui_lock_acquire() {
+    if type conf_lock_acquire >/dev/null 2>&1; then
+        conf_lock_acquire || return 1
+        _webui_lock_held=1
+        return 0
+    fi
+    mkdir -p "$LOGDIR" 2>/dev/null || true
+    local i=0 pid=""
+    while [ "$i" -lt 40 ]; do
+        if mkdir "$_webui_lock_dir" 2>/dev/null; then
+            echo "$$" > "$_webui_lock_dir/pid" 2>/dev/null || true
+            _webui_lock_held=2
+            return 0
+        fi
+        if [ -r "$_webui_lock_dir/pid" ]; then
+            read -r pid < "$_webui_lock_dir/pid" 2>/dev/null || pid=""
+            if is_num "$pid" && ! kill -0 "$pid" 2>/dev/null; then
+                rm -rf "$_webui_lock_dir" 2>/dev/null || true
+                continue
+            fi
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+webui_lock_release() {
+    if [ "$_webui_lock_held" = "1" ]; then
+        conf_lock_release 2>/dev/null || true
+    elif [ "$_webui_lock_held" = "2" ]; then
+        rm -rf "$_webui_lock_dir" 2>/dev/null || true
+    fi
+    _webui_lock_held=0
+}
+
+webui_lock_trap() {
+    if type conf_lock_force_release >/dev/null 2>&1; then
+        conf_lock_force_release 2>/dev/null || true
+    elif [ "$_webui_lock_held" = "1" ]; then
+        while [ "${_CONF_LOCK_DEPTH:-0}" -gt 0 ]; do
+            conf_lock_release 2>/dev/null || break
+        done
+    fi
+    if [ "$_webui_lock_held" = "2" ]; then
+        rm -rf "$_webui_lock_dir" 2>/dev/null || true
+    fi
+    _webui_lock_held=0
+}
+
+trap 'webui_lock_trap' EXIT
+trap 'webui_lock_trap; exit 130' INT
+trap 'webui_lock_trap; exit 143' TERM
+trap 'webui_lock_trap; exit 129' HUP
+
+do_clear_kernel_hooks() {
+    if type clear_kernel_hooks >/dev/null 2>&1; then
+        clear_kernel_hooks
+        return 0
+    fi
+    [ -w "$CVCHG_PARAM_DIR/full_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/full_hook" 2>/dev/null || true
+    [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/ladder_hook" 2>/dev/null || true
+    return 0
+}
+
+# 严格文件名校验：仅允许 cvchg-run-<数字>.csv 或 cvchg-run-<数字>.csv.gz
+validate_csv_name() {
+    local bn=$1 stem
+    case "$bn" in
+        cvchg-run-*.csv)    stem=${bn#cvchg-run-}; stem=${stem%.csv} ;;
+        cvchg-run-*.csv.gz) stem=${bn#cvchg-run-}; stem=${stem%.csv.gz} ;;
+        *) return 1 ;;
+    esac
+    case "$stem" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#stem}" -le 20 ] || return 1
+    return 0
+}
+
+# 安全 glob 遍历 CSV 历史文件（按 mtime 倒序；$1=0 表示全部输出，>0 限条数；$2=plain 仅匹配未压缩 .csv）
+list_csv_files() {
+    local limit=${1:-0} mode=${2:-all} f found=0
+    set --
+    if [ "$mode" = "plain" ]; then
+        for f in "$LOGDIR"/cvchg-run-*.csv; do
+            [ -f "$f" ] || continue
+            validate_csv_name "${f##*/}" || continue
+            set -- "$@" "$f"
+            found=1
+        done
+    else
+        for f in "$LOGDIR"/cvchg-run-*.csv "$LOGDIR"/cvchg-run-*.csv.gz; do
+            [ -f "$f" ] || continue
+            validate_csv_name "${f##*/}" || continue
+            set -- "$@" "$f"
+            found=1
+        done
+    fi
+    [ "$found" = "1" ] || return 0
+    if is_num "$limit" && [ "$limit" -gt 0 ]; then
+        ls -1t -- "$@" 2>/dev/null | head -n "$limit"
+    else
+        ls -1t -- "$@" 2>/dev/null
+    fi
+}
+
+# 在独立函数内关闭通配符解析 puc_stat，避免污染外层 $@
+parse_puc_stat() {
+    local _old_f=0
+    case $- in *f*) _old_f=1 ;; esac
+    set -f
+    set -- $1
+    [ "$_old_f" = "0" ] && set +f
+    is_num "$2" && puc_patched=$2
+    is_num "$7" && puc_skipped=$7
+}
 
 read_log_phase_flags() {
     term_active=0
@@ -32,6 +156,7 @@ read_log_phase_flags() {
         /start cvchg|cvchg [^ ]* start|STARTUP_CLEANUP|STOP_AND_CLEAR|watchdog cleanup done/ { t=0; ht=0 }
         /HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD/ { ht=1 }
         /HIGH_TEMP_RESUME|ENGAGE / { ht=0 }
+        /DONE_FULL_RESUME/ { t=0 }
         /TERMINATE / { t=1 }
         END { printf "%d|%d\n", t+0, ht+0 }
     ' "$LOGFILE" 2>/dev/null)
@@ -53,7 +178,7 @@ ht_hold_status() {
             t=""
         fi
     fi
-    if is_num "$t"; then
+    if is_int "$t"; then
         [ "$t" -ge "$max_t" ] && return 0
         [ "$t" -le "$res_t" ] && return 1
         if ht_hold_is_active "$t" "$max_t" "$res_t"; then
@@ -70,14 +195,16 @@ ht_hold_status() {
 }
 
 cmd_status() {
-    local mod_ver="" mod_vcode="" mod_dis=0 k v
+    local mod_ver="" mod_vcode="" mod_dis=0 k v sk sv
     local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
-    local hook_ld=0 puc_stat full_stat hook_full=N hook_ladder=N puc_patched=0 puc_skipped=0
+    local hook_ld=0 puc_stat="" full_stat="" hook_full=0 hook_ladder=0 puc_patched=0 puc_skipped=0
     local vbat_mv=0 ibat_ma=0 ui_soc=0 batt_soc=0 batt_temp=0 shell_temp=0 blog_ok=0
-    local online=0 chgtype=0 vbus_mv=0 ibus_ma=0 fv_mv=0 fcc_ma=0 icl_ma=0 mmi_chg=1 batt_rm=0 batt_fcc=0 batt_soh=0
-    local adp_pw cpa_pw dyn_cap=0 max_cap dyn_ceil curve_ceil mmi_node pack_mw ibat_abs
-    local ufcs_dis_act ufcs_dis_val vooc_dis_act vooc_dis_val pps_dis_act pps_dis_val chg_dis_act chg_dis_val
-    local latest_csv csv_info last_target=0 last_note="" timer_count=0 ctl_phase="idle" hook_warn=0 term_active=0 ht_active=0 ht_hold=0
+    local online=0 chgtype=0 vbus_mv=0 ibus_ma=0 fv_mv=0 fcc_ma=0 icl_ma=0 mmi_chg=1 batt_rm=0 batt_fcc=0 batt_soh=0 _aid=""
+    local adp_pw=0 cpa_pw=0 dyn_cap=0 dyn_ceil="" mmi_node="NA" pack_mw=0 ibat_abs=0
+    local th_t="" th_pred="" th_ith="" th_tgt="" _th_rest=""
+    local st_loaded=0 st_phase="" st_engaged=0 st_cv_only=0 st_target_ma="" st_ceiling_ma="" st_thermal_pred="" st_timer_count="" st_drop_count=0
+    local ufcs_dis_act=0 ufcs_dis_val=0 vooc_dis_act=0 vooc_dis_val=0 pps_dis_act=0 pps_dis_val=0 chg_dis_act=0 chg_dis_val=0
+    local latest_csv="" csv_info="" last_target=0 last_note="" timer_count=0 ctl_phase="idle" term_active=0 ht_active=0 ht_hold=0
 
     if [ -f "$PROP" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
@@ -99,14 +226,12 @@ cmd_status() {
     read_val "$CVCHG_PARAM_DIR/puc_stat"; puc_stat=$_rv
     read_val "$CVCHG_PARAM_DIR/full_stat"; full_stat=$_rv
     if [ -n "$puc_stat" ]; then
-        set -- $puc_stat
-        is_num "$2" && puc_patched=$2
-        is_num "$7" && puc_skipped=$7
+        parse_puc_stat "$puc_stat"
     fi
 
     if read_battery_log; then
         blog_ok=1
-        IFS='|' read -r vbat_mv ibat_ma ui_soc batt_soc batt_temp shell_temp online chgtype vbus_mv ibus_ma fv_mv fcc_ma icl_ma mmi_chg batt_rm batt_fcc batt_soh <<EOF
+        IFS='|' read -r vbat_mv ibat_ma ui_soc batt_soc batt_temp shell_temp online chgtype vbus_mv ibus_ma fv_mv fcc_ma icl_ma mmi_chg batt_rm batt_fcc batt_soh _aid <<EOF
 $_blog
 EOF
     fi
@@ -119,20 +244,49 @@ EOF
 
     cap_for_proto "$chgtype" "$adp_pw" "$cpa_pw" "$CAP_MAX" "$PPS_CAP_MAX" || true
     dyn_cap=${_proto_cap:-0}
-    max_cap=${_proto_max_cap:-$CAP_MAX}
-    dyn_cap=${_proto_cap:-0}
-    max_cap=${_proto_max_cap:-$CAP_MAX}
-    # 温控上限由 cvchg.sh 的闭环实时写入状态文件（logs/.thermal：T pred ith ceiling）
-    dyn_ceil=""; th_pred=""; th_tgt=${THERMAL_TARGET:-450}
-    if [ -r "$MODDIR/logs/.thermal" ]; then
-        read -r th_t th_pred dyn_ceil _th_r < "$MODDIR/logs/.thermal" 2>/dev/null || true
+    th_tgt=${THERMAL_TARGET:-450}
+
+    # 仅在 cvchg.sh 运行中读取运行时状态文件（logs/.state 与 logs/.thermal），避免展示陈旧数据与全量扫描日志/CSV
+    if [ "$ZW_PID" != "0" ]; then
+        if [ -r "$STATEFILE" ]; then
+            st_loaded=1
+            while IFS='=' read -r sk sv || [ -n "$sk" ]; do
+                case "$sk" in
+                    PHASE)        st_phase=$sv ;;
+                    ENGAGED)      st_engaged=$sv ;;
+                    CV_ONLY)      st_cv_only=$sv ;;
+                    TARGET_MA)    st_target_ma=$sv ;;
+                    CEILING_MA)   st_ceiling_ma=$sv ;;
+                    THERMAL_PRED) st_thermal_pred=$sv ;;
+                    TIMER_COUNT)  st_timer_count=$sv ;;
+                    DROP_COUNT)   st_drop_count=$sv ;;
+                esac
+            done < "$STATEFILE"
+        fi
+        # logs/.thermal 格式为 4 列：temp pred ith ceiling（第 4 列为温控电流上限 ceiling）
+        if [ -r "$THERMALFILE" ]; then
+            read -r th_t th_pred th_ith dyn_ceil _th_rest < "$THERMALFILE" 2>/dev/null || true
+            is_num "$dyn_ceil" || dyn_ceil=""
+            is_int "$th_pred" || th_pred=""
+        fi
+        if [ "$st_loaded" = "1" ]; then
+            [ -z "$dyn_ceil" ] && is_num "$st_ceiling_ma" && [ "$st_ceiling_ma" -gt 0 ] && dyn_ceil=$st_ceiling_ma
+            [ -z "$th_pred" ] && is_int "$st_thermal_pred" && { [ "$st_engaged" = "1" ] || [ "$st_thermal_pred" -ne 0 ]; } && th_pred=$st_thermal_pred
+            is_num "$st_target_ma" && last_target=$st_target_ma
+            is_num "$st_timer_count" && timer_count=$st_timer_count
+            [ "$st_phase" = "high_temp" ] && ht_active=1
+            [ "$st_phase" = "done_full" ] && term_active=1
+        fi
     fi
-    curve_ceil=$dyn_ceil
 
     ibat_abs=${ibat_ma#-}
     is_num "$ibat_abs" || ibat_abs=0
     is_num "$vbat_mv" || vbat_mv=0
-    pack_mw=$(( 2 * vbat_mv * ibat_abs / 1000 ))
+    if [ "${#vbat_mv}" -le 6 ] && [ "${#ibat_abs}" -le 6 ]; then
+        pack_mw=$(( 2 * vbat_mv * ibat_abs / 1000 ))
+    else
+        pack_mw=0
+    fi
 
     read_val "$VOT/UFCS_DISABLE/force_active"; ufcs_dis_act=${_rv:-0}
     read_val "$VOT/UFCS_DISABLE/force_val"; ufcs_dis_val=${_rv:-0}
@@ -143,22 +297,26 @@ EOF
     read_val "$VOT/CHG_DISABLE/force_active"; chg_dis_act=${_rv:-0}
     read_val "$VOT/CHG_DISABLE/force_val"; chg_dis_val=${_rv:-0}
 
-    latest_csv=$(ls -1t "$LOGDIR"/cvchg-run-*.csv 2>/dev/null | head -n 1)
-    if [ -n "$latest_csv" ] && [ -f "$latest_csv" ]; then
-        csv_info=$(awk -F, '
-            BEGIN { t="0"; n=""; c=0 }
-            { sub(/\r$/, "") }
-            NR>1 { t=$8; n=$9; if ($9=="TIMER_DONE") c++ }
-            END { printf "%s|%s|%d\n", t, n, c }
-        ' "$latest_csv" 2>/dev/null)
-        IFS='|' read -r last_target last_note timer_count <<EOF
+    latest_csv=$(list_csv_files 1 plain)
+
+    # 仅在 cvchg.sh 运行中且尚未写出 .state 时，回退扫描最新 CSV 与日志
+    if [ "$ZW_PID" != "0" ] && [ "$st_loaded" = "0" ]; then
+        if [ -n "$latest_csv" ] && [ -f "$latest_csv" ]; then
+            csv_info=$(awk -F, '
+                BEGIN { t="0"; n=""; c=0 }
+                { sub(/\r$/, "") }
+                NR>1 { t=$8; n=$9; if ($9=="TIMER_DONE") c++ }
+                END { printf "%s|%s|%d\n", t, n, c }
+            ' "$latest_csv" 2>/dev/null)
+            IFS='|' read -r last_target last_note timer_count <<EOF
 $csv_info
 EOF
+        fi
+        read_log_phase_flags
     fi
 
-    read_log_phase_flags
     ht_hold=0
-    if [ "$blog_ok" = "1" ] && is_num "$batt_temp"; then
+    if [ "$blog_ok" = "1" ] && is_int "$batt_temp"; then
         ht_hold_status "$batt_temp" && ht_hold=1
     else
         ht_hold_status && ht_hold=1
@@ -169,40 +327,71 @@ EOF
     elif [ "$CW_PID" != "0" ] && [ "$ZW_PID" = "0" ]; then
         ctl_phase="waiting_plug"
     elif [ "$ZW_PID" != "0" ]; then
-        case "$last_note" in
-            FAILSAFE_HOLD*|FAILSAFE*) ctl_phase="failsafe" ;;
-            *)
-                if [ "$ht_active" = "1" ] || [ "$ht_hold" = "1" ]; then
-                    ctl_phase="high_temp"
-                else
-                    case "$last_note" in
-                        HARD_RED*) ctl_phase="hard_red" ;;
-                        EMERG*) ctl_phase="emerg" ;;
-                        CV_ONLY*) ctl_phase="cv_only" ;;
-                        BUS_DROP*) ctl_phase="bus_drop" ;;
-                        *)
-                            case "$chgtype" in
-                                8|15)
-                                    if [ "$dyn_cap" -gt 0 ]; then
-                                        ctl_phase="engaged"
-                                    else
-                                        ctl_phase="no_cap"
-                                    fi
-                                    ;;
-                                *) ctl_phase="unsupported" ;;
-                            esac
-                            ;;
-                    esac
-                fi
-                ;;
-        esac
-        [ "$term_active" = "1" ] && ctl_phase="terminated"
+        if [ "$st_loaded" = "1" ]; then
+            case "$st_phase" in
+                failsafe)     ctl_phase="failsafe" ;;
+                high_temp)    ctl_phase="high_temp" ;;
+                done_full)    ctl_phase="terminated" ;;
+                drop_latched) ctl_phase="drop_latched" ;;
+                cv_only)      ctl_phase="cv_only" ;;
+                engaged)
+                    if [ "$st_cv_only" = "1" ]; then
+                        ctl_phase="cv_only"
+                    else
+                        ctl_phase="engaged"
+                    fi
+                    ;;
+                hard_red|emerg|bus_drop|terminated|unsupported|no_cap)
+                    ctl_phase=$st_phase ;;
+                *)
+                    if [ "$ht_hold" = "1" ]; then
+                        ctl_phase="high_temp"
+                    else
+                        case "$chgtype" in
+                            8|15)
+                                if [ "$dyn_cap" -gt 0 ]; then
+                                    ctl_phase="idle"
+                                else
+                                    ctl_phase="no_cap"
+                                fi
+                                ;;
+                            *) ctl_phase="unsupported" ;;
+                        esac
+                    fi
+                    ;;
+            esac
+        else
+            case "$last_note" in
+                FAILSAFE_HOLD*|FAILSAFE*) ctl_phase="failsafe" ;;
+                *)
+                    if [ "$ht_active" = "1" ] || [ "$ht_hold" = "1" ]; then
+                        ctl_phase="high_temp"
+                    else
+                        case "$last_note" in
+                            HARD_RED*) ctl_phase="hard_red" ;;
+                            EMERG*)    ctl_phase="emerg" ;;
+                            CV_ONLY*)  ctl_phase="cv_only" ;;
+                            BUS_DROP*) ctl_phase="bus_drop" ;;
+                            *)
+                                case "$chgtype" in
+                                    8|15)
+                                        if [ "$dyn_cap" -gt 0 ]; then
+                                            ctl_phase="engaged"
+                                        else
+                                            ctl_phase="no_cap"
+                                        fi
+                                        ;;
+                                    *) ctl_phase="unsupported" ;;
+                                esac
+                                ;;
+                        esac
+                    fi
+                    ;;
+            esac
+            [ "$term_active" = "1" ] && ctl_phase="terminated"
+        fi
     else
         ctl_phase="boot_delay"
-    fi
-
-    if [ "$UFCS_ENABLE" = "1" ] && ! cvchg_armed && [ "$ctl_phase" != "high_temp" ] && [ "$ht_hold" != "1" ]; then
-        hook_warn=1
     fi
 
     echo 'RESULT=ok'
@@ -223,9 +412,6 @@ EOF
     echo "FULL_STAT=${full_stat:-}"
     echo "PUC_PATCHED=$puc_patched"
     echo "PUC_SKIPPED=$puc_skipped"
-    echo "HOOK_WARN=$hook_warn"
-    echo "RAMP_COARSE_MA=$RAMP_COARSE_MA"
-    echo "RAMP_COARSE_BELOW_PCT=$RAMP_COARSE_BELOW_PCT"
     echo "VBAT_MV=$vbat_mv"
     echo "IBAT_MA=$ibat_ma"
     echo "IBAT_ABS=$ibat_abs"
@@ -250,7 +436,6 @@ EOF
     echo "CPA_POWER=$cpa_pw"
     echo "DYN_CAP=$dyn_cap"
     echo "DYN_CEILING=$dyn_ceil"
-    echo "CURVE_CEILING=$curve_ceil"
     echo "THERMAL_PRED=${th_pred:-}"
     echo "THERMAL_TGT=${th_tgt:-}"
     echo "UFCS_DIS_ACTIVE=$ufcs_dis_act"
@@ -265,6 +450,7 @@ EOF
     echo "LAST_TARGET_MA=${last_target:-0}"
     echo "LAST_NOTE=$last_note"
     echo "TIMER_COUNT=${timer_count:-0}"
+    echo "DROP_COUNT=${st_drop_count:-0}"
 
     echo "CFG_THERMAL_TARGET=$THERMAL_TARGET"
     echo "CFG_DERATE_FLOOR_MA=$DERATE_FLOOR_MA"
@@ -273,6 +459,8 @@ EOF
     echo "CFG_UFCS_ENABLE=$UFCS_ENABLE"
     echo "CFG_VOOC_ENABLE=$VOOC_ENABLE"
     echo "CFG_PPS_ENABLE=$PPS_ENABLE"
+    echo "CFG_FULL_HOOK_ENABLE=$FULL_HOOK_ENABLE"
+    echo "CFG_LADDER_HOOK_ENABLE=$LADDER_HOOK_ENABLE"
     echo "CFG_CAP_MAX=$CAP_MAX"
     echo "CFG_PPS_CAP_MAX=$PPS_CAP_MAX"
     echo "CFG_SOC_CV_ONLY=$SOC_CV_ONLY"
@@ -301,7 +489,6 @@ EOF
     echo "CFG_TERM_SOC=$TERM_SOC"
     echo "CFG_TERM_COUNT=$TERM_COUNT"
     echo "CFG_FULL_HOOK_MAX_TEMP=$FULL_HOOK_MAX_TEMP"
-    echo "CFG_FULL_HOOK_MV=$FULL_HOOK_MV"
     echo "CFG_LADDER_MV_MARGIN=$LADDER_MV_MARGIN"
     echo "CFG_RAMP_COARSE_MA=$RAMP_COARSE_MA"
     echo "CFG_RAMP_COARSE_BELOW_PCT=$RAMP_COARSE_BELOW_PCT"
@@ -337,13 +524,148 @@ cmd_nodes() {
     emit_nodes_body
 }
 
+count_csv_rows() {
+    local f=$1 lines=""
+    case "$f" in
+        *.gz) lines=$(gzip -dc "$f" 2>/dev/null | wc -l 2>/dev/null) ;;
+        *)    lines=$(wc -l < "$f" 2>/dev/null) ;;
+    esac
+    trim_str "$lines"
+    lines=${_ts%%[[:space:]]*}
+    if is_num "$lines" && [ "$lines" -gt 0 ]; then
+        _csv_rows=$((lines - 1))
+    else
+        _csv_rows=0
+    fi
+}
+
+prune_csv_cache_entry() {
+    local bn=$1 tmp="$LOGDIR/.csv_rows.cache.tmp.$$"
+    [ -f "$CSV_CACHE" ] || return 0
+    if awk -F'|' -v target="$bn" '$1 != target' "$CSV_CACHE" > "$tmp" 2>/dev/null; then
+        if [ -s "$tmp" ]; then
+            mv -f "$tmp" "$CSV_CACHE" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        else
+            rm -f "$tmp" "$CSV_CACHE" 2>/dev/null || true
+        fi
+    else
+        rm -f "$tmp" 2>/dev/null || true
+    fi
+}
+
 emit_csv_list_body() {
-    local f rows
-    for f in $(ls -1t "$LOGDIR"/cvchg-run-*.csv "$LOGDIR"/cvchg-run-*.csv.gz 2>/dev/null | head -n 10); do
+    local f found=0
+    local kind bn rows sz mt cache_dirty cache_buf tmp_cache nl
+    set --
+    for f in "$LOGDIR"/cvchg-run-*.csv "$LOGDIR"/cvchg-run-*.csv.gz; do
         [ -f "$f" ] || continue
-        rows=$(csv_stream "$f" | awk 'END { print (NR > 0 ? NR - 1 : 0) }' 2>/dev/null)
-        printf 'CSV=%s|%s\n' "${f##*/}" "${rows:-0}"
+        validate_csv_name "${f##*/}" || continue
+        set -- "$@" "$f"
+        found=1
     done
+    if [ "$found" != "1" ]; then
+        [ -f "$CSV_CACHE" ] && rm -f "$CSV_CACHE" 2>/dev/null || true
+        return 0
+    fi
+    {
+        if [ -r "$CSV_CACHE" ]; then
+            printf '===CACHE===\n'
+            cat "$CSV_CACHE" 2>/dev/null
+        fi
+        printf '===STAT===\n'
+        stat -c '%n|%s|%Y' -- "$@" 2>/dev/null
+        printf '===LIST===\n'
+        ls -1t -- "$@" 2>/dev/null
+    } | awk -F'|' '
+        BEGIN { sec = 0; c_lines = 0; hit_gz = 0 }
+        $0 == "===CACHE===" { sec = 1; next }
+        $0 == "===STAT==="  { sec = 2; next }
+        $0 == "===LIST==="  { sec = 3; next }
+        sec == 1 {
+            c_lines++
+            if (NF >= 4 && $1 != "" && $4 ~ /^[0-9]+$/) {
+                c_sz[$1] = $2; c_mt[$1] = $3; c_rows[$1] = $4
+            }
+            next
+        }
+        sec == 2 && NF >= 3 {
+            bn = $1; sub(/^.*\//, "", bn)
+            f_sz[bn] = $2; f_mt[bn] = $3
+            next
+        }
+        sec == 3 && $0 != "" {
+            bn = $0; sub(/^.*\//, "", bn)
+            if (bn ~ /\.csv\.gz$/) {
+                if ((bn in c_rows) && f_sz[bn] != "" && f_mt[bn] != "" && c_sz[bn] == f_sz[bn] && c_mt[bn] == f_mt[bn]) {
+                    hit_gz++
+                    printf "HIT|%s|%s|%s|%s\n", bn, c_rows[bn], f_sz[bn], f_mt[bn]
+                } else {
+                    printf "MISS|%s||%s|%s\n", bn, f_sz[bn], f_mt[bn]
+                }
+            } else {
+                printf "MISS|%s||%s|%s\n", bn, f_sz[bn], f_mt[bn]
+            }
+        }
+        END {
+            if (c_lines != hit_gz) printf "STALE||||\n"
+        }
+    ' 2>/dev/null | {
+        cache_dirty=0
+        cache_buf=""
+        tmp_cache=""
+        nl='
+'
+        while IFS='|' read -r kind bn rows sz mt; do
+            case "$kind" in
+                HIT)
+                    printf 'CSV=%s|%s\n' "$bn" "${rows:-0}"
+                    case "$bn" in
+                        *.gz)
+                            if [ -n "$sz" ] && [ -n "$mt" ] && [ -n "$rows" ]; then
+                                case "$sz$mt$rows" in
+                                    *[!0-9]*) ;;
+                                    *) cache_buf="${cache_buf}${bn}|${sz}|${mt}|${rows}${nl}" ;;
+                                esac
+                            fi
+                            ;;
+                    esac
+                    ;;
+                MISS)
+                    count_csv_rows "$LOGDIR/$bn"
+                    rows=$_csv_rows
+                    printf 'CSV=%s|%s\n' "$bn" "$rows"
+                    case "$bn" in
+                        *.gz)
+                            if [ -n "$sz" ] && [ -n "$mt" ]; then
+                                case "$sz$mt" in
+                                    *[!0-9]*) ;;
+                                    *)
+                                        cache_buf="${cache_buf}${bn}|${sz}|${mt}|${rows}${nl}"
+                                        cache_dirty=1
+                                        ;;
+                                esac
+                            fi
+                            ;;
+                    esac
+                    ;;
+                STALE)
+                    cache_dirty=1
+                    ;;
+            esac
+        done
+        if [ "$cache_dirty" = "1" ]; then
+            if [ -n "$cache_buf" ]; then
+                tmp_cache="$LOGDIR/.csv_rows.cache.tmp.$$"
+                if printf '%s' "$cache_buf" > "$tmp_cache" 2>/dev/null; then
+                    mv -f "$tmp_cache" "$CSV_CACHE" 2>/dev/null || rm -f "$tmp_cache" 2>/dev/null || true
+                else
+                    rm -f "$tmp_cache" 2>/dev/null || true
+                fi
+            else
+                rm -f "$CSV_CACHE" 2>/dev/null || true
+            fi
+        fi
+    }
 }
 
 cmd_diag() {
@@ -359,10 +681,12 @@ cmd_diag() {
 }
 
 cmd_set_conf() {
-    [ $# -gt 0 ] || { printf 'RESULT=fail\nCODE=invalid_arg\nDETAIL=empty_args\n'; return 1; }
+    [ $# -gt 0 ] || { printf 'RESULT=err\nCODE=invalid_arg\nERR=invalid_arg\nDETAIL=empty_args\n'; return 1; }
+    webui_lock_acquire || { printf 'RESULT=err\nCODE=lock_busy\nERR=lock_busy\n'; return 1; }
+
     conf_parse_file "$CONF"
     local old_ufcs=$UFCS_ENABLE old_vooc=$VOOC_ENABLE old_pps=$PPS_ENABLE
-    local preset_set=0 curve_arg=0 replug=0 deferred_ht=0 term_active=0 ht_active=0 ht_hold=0
+    local replug=0 deferred_ht=0 term_active=0 ht_active=0 ht_hold=0
     local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
     local arg k v
 
@@ -373,44 +697,56 @@ cmd_set_conf() {
                 v=${arg#*=}
                 ;;
             *)
-                printf 'RESULT=fail\nCODE=invalid_arg\nDETAIL=%s\n' "$arg"
+                webui_lock_release
+                printf 'RESULT=err\nCODE=invalid_arg\nERR=invalid_arg\nDETAIL=%s\n' "$arg"
                 return 1
                 ;;
         esac
         if ! conf_set_var "$k" "$v"; then
-            printf 'RESULT=fail\nCODE=%s\nDETAIL=%s\n' "${_conf_err_code:-invalid_value}" "${_conf_err_detail:-$k}"
+            local ec=${_conf_err_code:-invalid_value} ed=${_conf_err_detail:-$k}
+            webui_lock_release
+            printf 'RESULT=err\nCODE=%s\nERR=%s\nDETAIL=%s\n' "$ec" "$ec" "$ed"
             return 1
         fi
-        [ "${_conf_is_curve:-0}" = "1" ] && curve_arg=1
     done
 
-
     if ! conf_validate_vars; then
-        printf 'RESULT=fail\nCODE=%s\nDETAIL=%s\n' "${_conf_err_code:-invalid_value}" "${_conf_err_detail:-conf}"
+        local ec=${_conf_err_code:-invalid_value} ed=${_conf_err_detail:-conf}
+        webui_lock_release
+        printf 'RESULT=err\nCODE=%s\nERR=%s\nDETAIL=%s\n' "$ec" "$ec" "$ed"
         return 1
     fi
 
-    conf_update_keys "$@" || { printf 'RESULT=fail\nCODE=write_failed\n'; return 1; }
+    if ! conf_update_keys "$@"; then
+        webui_lock_release
+        printf 'RESULT=err\nCODE=write_failed\nERR=write_failed\n'
+        return 1
+    fi
 
     find_module_pids "$MODDIR"
-    read_log_phase_flags
+    [ "$ZW_PID" != "0" ] && read_log_phase_flags
     ht_hold_status && ht_hold=1
 
     if [ "$UFCS_ENABLE" != "$old_ufcs" ] || [ "$VOOC_ENABLE" != "$old_vooc" ] || [ "$PPS_ENABLE" != "$old_pps" ]; then
         if [ "$ht_hold" = "1" ]; then
             deferred_ht=1
-        else
+        elif [ "$ZW_PID" = "0" ]; then
+            # 控制器未运行时直接同步协议节点；运行中交由 cvchg.sh 热重载同步以消除 chmod 竞态
             sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
+            deferred_ht=0
+        else
             deferred_ht=0
         fi
         read_val /sys/class/power_supply/usb/online
         [ "$_rv" = "1" ] && replug=1
     fi
 
+    webui_lock_release
     printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
 }
 
 cmd_reset_conf() {
+    webui_lock_acquire || { printf 'RESULT=err\nCODE=lock_busy\nERR=lock_busy\n'; return 1; }
     local old_ufcs=1 old_vooc=1 old_pps=1 replug=0 deferred_ht=0 term_active=0 ht_active=0
     local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
     if [ -f "$CONF" ]; then
@@ -419,20 +755,29 @@ cmd_reset_conf() {
         old_vooc=$VOOC_ENABLE
         old_pps=$PPS_ENABLE
     fi
-    conf_write_default "$CONF" || { printf 'RESULT=fail\nCODE=write_failed\n'; return 1; }
+    if ! conf_write_default "$CONF"; then
+        webui_lock_release
+        printf 'RESULT=err\nCODE=write_failed\nERR=write_failed\n'
+        return 1
+    fi
     conf_parse_file "$CONF"
     find_module_pids "$MODDIR"
-    read_log_phase_flags
+    [ "$ZW_PID" != "0" ] && read_log_phase_flags
     if ht_hold_status; then
         deferred_ht=1
-    else
+    elif [ "$ZW_PID" = "0" ]; then
         sync_protocol_disables 1 1 1
         deferred_ht=0
+    else
+        deferred_ht=0
     fi
+    # 未接管时同步清零内核钩子；运行中由 cvchg.sh 热重载同步
+    [ "$ZW_PID" = "0" ] && do_clear_kernel_hooks
     if [ "$old_ufcs" != "1" ] || [ "$old_vooc" != "1" ] || [ "$old_pps" != "1" ]; then
         read_val /sys/class/power_supply/usb/online
         [ "$_rv" = "1" ] && replug=1
     fi
+    webui_lock_release
     printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
 }
 
@@ -443,7 +788,9 @@ stop_services_only() {
 
 cmd_stop_and_clear() {
     stop_services_only
+    do_clear_kernel_hooks
     ht_hold_clear
+    rm -f "$THERMALFILE" "$STATEFILE" 2>/dev/null || true
     if [ -f "$LOGFILE" ]; then
         echo "[$(log_ts)] STOP_AND_CLEAR" >> "$LOGFILE" 2>/dev/null || true
     fi
@@ -451,26 +798,22 @@ cmd_stop_and_clear() {
 }
 
 cmd_clear_forces() {
+    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    find_module_pids "$MODDIR"
+    if [ "$ZW_PID" != "0" ]; then
+        printf 'RESULT=err\nCODE=controller_running\nERR=controller_running\n'
+        return 1
+    fi
     clear_all_forces
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
-# 按 conf 把两个钩子节点写回去（service.sh 启动时会先清零，避免插拔后状态与 conf 不一致）
-restore_hooks_from_conf() {
-    local c="$MODDIR/cvchg.conf" fh lh
-    [ -f "$c" ] || return 0
-    fh=$(grep -E '^FULL_HOOK_ENABLE=' "$c" | tail -1 | cut -d= -f2 | tr -d ' ')
-    lh=$(grep -E '^LADDER_HOOK_ENABLE=' "$c" | tail -1 | cut -d= -f2 | tr -d ' ')
-    [ "$fh" = "1" ] && echo 1 > /sys/module/cvchg/parameters/full_hook 2>/dev/null
-    [ "$lh" = "1" ] && echo 1 > /sys/module/cvchg/parameters/ladder_hook 2>/dev/null
-    return 0
-}
-
 cmd_restart_service() {
     stop_services_only
+    do_clear_kernel_hooks
+    rm -f "$THERMALFILE" "$STATEFILE" 2>/dev/null || true
     setsid sh "$MODDIR/service.sh" >/dev/null 2>&1 < /dev/null &
     sleep 1
-    restore_hooks_from_conf
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
@@ -478,16 +821,23 @@ cmd_set_hook() {
     local param=$1 val=$2 node
     case "$param" in
         full|ladder)
-            case "$val" in 0|1) : ;; *) printf 'RESULT=fail\nCODE=invalid_value\n'; return 1 ;; esac
+            case "$val" in 0|1) : ;; *) printf 'RESULT=err\nCODE=invalid_value\nERR=invalid_value\n'; return 1 ;; esac
             ;;
         reset)
-            [ "$val" = "1" ] || { printf 'RESULT=fail\nCODE=invalid_value\n'; return 1; }
+            [ "$val" = "1" ] || { printf 'RESULT=err\nCODE=invalid_value\nERR=invalid_value\n'; return 1; }
             ;;
-        *) printf 'RESULT=fail\nCODE=invalid_arg\n'; return 1 ;;
+        *) printf 'RESULT=err\nCODE=invalid_arg\nERR=invalid_arg\n'; return 1 ;;
     esac
     if ! cvchg_loaded; then
-        printf 'RESULT=fail\nCODE=cvchg_not_loaded\n'
+        printf 'RESULT=err\nCODE=cvchg_not_loaded\nERR=cvchg_not_loaded\n'
         return 1
+    fi
+    if [ "$param" = "full" ] || [ "$param" = "ladder" ]; then
+        # 钩子统一由 cvchg.sh 在 ENGAGE 接管期按配置启用：禁止外部直接写 1（允许写 0 紧急关闭）
+        if [ "$val" = "1" ]; then
+            printf 'RESULT=err\nCODE=use_set_conf\nERR=use_set_conf\n'
+            return 1
+        fi
     fi
     case "$param" in
         full)   node=full_hook ;;
@@ -495,7 +845,7 @@ cmd_set_hook() {
         reset)  node=ladder_reset ;;
     esac
     echo "$val" > "$CVCHG_PARAM_DIR/$node" 2>/dev/null || {
-        printf 'RESULT=fail\nCODE=write_failed\n'
+        printf 'RESULT=err\nCODE=write_failed\nERR=write_failed\n'
         return 1
     }
     printf 'RESULT=ok\nCODE=ok\n'
@@ -503,7 +853,9 @@ cmd_set_hook() {
 
 cmd_logs() {
     local n=$1
-    is_num "$n" || n=120
+    if ! is_num "$n" || [ "${#n}" -gt 5 ]; then
+        n=120
+    fi
     [ "$n" -gt 300 ] && n=300
     [ "$n" -lt 10 ] && n=10
     printf 'RESULT=ok\n'
@@ -518,13 +870,10 @@ cmd_logs() {
 
 safe_csv_path() {
     local bn=$1
-    case "$bn" in
-        cvchg-run-[0-9]*.csv|cvchg-run-[0-9]*.csv.gz)
-            case "$bn" in */*|*..*) return 1 ;; esac
-            [ -f "$LOGDIR/$bn" ] && { printf '%s/%s' "$LOGDIR" "$bn"; return 0; }
-            ;;
-    esac
-    return 1
+    validate_csv_name "$bn" || return 1
+    [ -f "$LOGDIR/$bn" ] || return 1
+    printf '%s/%s' "$LOGDIR" "$bn"
+    return 0
 }
 
 # 透明读取明文或 gzip 压缩的历史会话
@@ -537,7 +886,8 @@ csv_stream() {
 
 cmd_csv_read() {
     local bn=$1 f
-    f=$(safe_csv_path "$bn") || { printf 'RESULT=fail\nCODE=not_found\n'; return 1; }
+    validate_csv_name "$bn" || { printf 'RESULT=err\nCODE=invalid_filename\nERR=invalid_filename\n'; return 1; }
+    f=$(safe_csv_path "$bn") || { printf 'RESULT=err\nCODE=not_found\nERR=not_found\n'; return 1; }
     printf 'RESULT=ok\n'
     printf 'FILE=%s\n' "$bn"
     csv_stream "$f" | awk -F, '
@@ -547,15 +897,16 @@ cmd_csv_read() {
             cv_soc=-1; ah=0; wh=0;
             start_ts_s="0"; end_ts_s="0"; start_ts=0; end_ts=0;
             start_soc=0; end_soc=0; prev_ts=0; prev_i=0; prev_pw=0;
-            idx_maxp=0; idx_minp=0; idx_maxt=0; idx_mint=0; bad=0; prev_raw=0; started=0;
+            idx_maxp=0; idx_minp=0; idx_maxi=0; idx_mini=0;
+            idx_maxv=0; idx_minv=0; idx_maxt=0; idx_mint=0;
+            n_evt=0; bad=0; prev_raw=0; started=0; prev_evt_note="";
         }
         { sub(/\r$/, "") }
         NR==1 { next }
         $1 == "init" || $2 == "init" || $1 == "" || $2 == "" { next }
         {
-            # 读侧校验（抄 BatteryRecorder 的 RecordFileParser 三条规则）：
-            # 列数必须 >=9、时间戳/电量必须为数字、电压必须 >0、时间戳必须严格递增
-            if (NF < 9 || $1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+$/ || ($3 + 0) <= 0) { bad++; next }
+            # 读侧校验：列数 >=9、时间戳/电量/电压必须为数字、电压 >0、时间戳严格递增
+            if (NF < 9 || $1 !~ /^[0-9]+(\.[0-9]+)?$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ || ($3 + 0) <= 0) { bad++; next }
             if (started && ($1 + 0) <= prev_raw) { bad++; next }
             prev_raw = $1 + 0; started = 1
             n++
@@ -568,18 +919,19 @@ cmd_csv_read() {
             if (n == 1) {
                 start_ts_s=ts_s; start_ts=ts; start_soc=soc
                 maxp=pw; minp=pw; idx_maxp=1; idx_minp=1
-                maxi=i; mini=i
+                maxi=i; mini=i; idx_maxi=1; idx_mini=1
                 maxt=tp; mint=tp; idx_maxt=1; idx_mint=1
-                minv=v; maxv=v; maxvbus=vbus
+                minv=v; maxv=v; idx_minv=1; idx_maxv=1
+                maxvbus=vbus
             } else {
                 if (pw > maxp) { maxp=pw; idx_maxp=n }
                 if (pw < minp) { minp=pw; idx_minp=n }
-                if (i > maxi) maxi=i
-                if (i < mini) mini=i
+                if (i > maxi) { maxi=i; idx_maxi=n }
+                if (i < mini) { mini=i; idx_mini=n }
                 if (tp > maxt) { maxt=tp; idx_maxt=n }
                 if (tp < mint) { mint=tp; idx_mint=n }
-                if (v < minv) minv=v
-                if (v > maxv) maxv=v
+                if (v < minv) { minv=v; idx_minv=n }
+                if (v > maxv) { maxv=v; idx_maxv=n }
                 if (vbus > maxvbus) maxvbus=vbus
                 if (prev_ts > 0 && ts > 0) {
                     dt = ts - prev_ts
@@ -591,6 +943,14 @@ cmd_csv_read() {
             }
             end_ts_s=ts_s; end_ts=ts; end_soc=soc
             prev_ts=ts; prev_i=i; prev_pw=pw
+            if (note != "" && note !~ /^adj=-?[0-9]+([[:space:]]+err=-?[0-9]+)?([[:space:]]+int=-?[0-9]+)?$/ && note !~ /^err=-?[0-9]+$/) {
+                if (note != prev_evt_note) {
+                    if (n_evt < 40) evt_idx[++n_evt] = n
+                    prev_evt_note = note
+                }
+            } else {
+                prev_evt_note = ""
+            }
             if (note == "TIMER_DONE") tr++
             if (note == "FAILSAFE" || note == "HARD_RED" || note == "EMERG" || note == "HIGH_TEMP_RELEASE" || note == "BUS_DROP") prot++
             if (cv_soc < 0 && note == "CV_ONLY") cv_soc=int(soc + 0.5)
@@ -614,8 +974,13 @@ cmd_csv_read() {
             keep[1]=1; keep[n]=1
             if (idx_maxp > 0) keep[idx_maxp]=1
             if (idx_minp > 0) keep[idx_minp]=1
+            if (idx_maxi > 0) keep[idx_maxi]=1
+            if (idx_mini > 0) keep[idx_mini]=1
+            if (idx_maxv > 0) keep[idx_maxv]=1
+            if (idx_minv > 0) keep[idx_minv]=1
             if (idx_maxt > 0) keep[idx_maxt]=1
             if (idx_mint > 0) keep[idx_mint]=1
+            for (e=1; e<=n_evt; e++) keep[evt_idx[e]]=1
             fk=0; for (k in keep) fk++
             need=160-fk
             if (need > 0) {
@@ -641,21 +1006,60 @@ cmd_csv_read() {
     ' 2>/dev/null
 }
 
+cmd_csv_delete() {
+    local bn=$1 active_csv="" sk sv
+    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    validate_csv_name "$bn" || { printf 'RESULT=err\nCODE=invalid_filename\nERR=invalid_filename\n'; return 1; }
+    [ -f "$LOGDIR/$bn" ] || { printf 'RESULT=err\nCODE=not_found\nERR=not_found\n'; return 1; }
+
+    find_module_pids "$MODDIR"
+    if [ "$ZW_PID" != "0" ]; then
+        if [ -r "$STATEFILE" ]; then
+            while IFS='=' read -r sk sv || [ -n "$sk" ]; do
+                if [ "$sk" = "CSV_FILE" ]; then
+                    trim_str "$sv"
+                    active_csv=${_ts##*/}
+                    break
+                fi
+            done < "$STATEFILE"
+        fi
+        if [ -z "$active_csv" ] || ! validate_csv_name "$active_csv"; then
+            active_csv=$(list_csv_files 1 plain)
+            active_csv=${active_csv##*/}
+        fi
+        if [ -n "$active_csv" ] && [ "$bn" = "$active_csv" ]; then
+            printf 'RESULT=err\nCODE=csv_in_use\nERR=csv_in_use\n'
+            return 1
+        fi
+    fi
+
+    rm -f -- "$LOGDIR/$bn" 2>/dev/null || { printf 'RESULT=err\nCODE=delete_failed\nERR=delete_failed\n'; return 1; }
+    if [ -e "$LOGDIR/$bn" ]; then
+        printf 'RESULT=err\nCODE=delete_failed\nERR=delete_failed\n'
+        return 1
+    fi
+    case "$bn" in
+        *.gz) prune_csv_cache_entry "$bn" ;;
+    esac
+    printf 'RESULT=ok\nCODE=ok\nFILE=%s\n' "$bn"
+}
+
 cmd_export() {
     local kind=$1 arg=$2 src dstdir="/sdcard/Download/cvchg"
-    mkdir -p "$dstdir" 2>/dev/null || { printf 'RESULT=fail\nCODE=mkdir_failed\n'; return 1; }
+    mkdir -p "$dstdir" 2>/dev/null || { printf 'RESULT=err\nCODE=mkdir_failed\nERR=mkdir_failed\n'; return 1; }
     if [ "$kind" = "log" ]; then
-        [ -f "$LOGFILE" ] || { printf 'RESULT=fail\nCODE=not_found\n'; return 1; }
+        [ -f "$LOGFILE" ] || { printf 'RESULT=err\nCODE=not_found\nERR=not_found\n'; return 1; }
         local out="$dstdir/cvchg-$(date +%Y%m%d-%H%M%S).log"
-        cp -f "$LOGFILE" "$out" 2>/dev/null || { printf 'RESULT=fail\nCODE=copy_failed\n'; return 1; }
+        cp -f "$LOGFILE" "$out" 2>/dev/null || { printf 'RESULT=err\nCODE=copy_failed\nERR=copy_failed\n'; return 1; }
         printf 'RESULT=ok\nPATH=%s\n' "$out"
     elif [ "$kind" = "csv" ]; then
-        src=$(safe_csv_path "$arg") || { printf 'RESULT=fail\nCODE=not_found\n'; return 1; }
+        validate_csv_name "$arg" || { printf 'RESULT=err\nCODE=invalid_filename\nERR=invalid_filename\n'; return 1; }
+        src=$(safe_csv_path "$arg") || { printf 'RESULT=err\nCODE=not_found\nERR=not_found\n'; return 1; }
         local out="$dstdir/$arg"
-        cp -f "$src" "$out" 2>/dev/null || { printf 'RESULT=fail\nCODE=copy_failed\n'; return 1; }
+        cp -f "$src" "$out" 2>/dev/null || { printf 'RESULT=err\nCODE=copy_failed\nERR=copy_failed\n'; return 1; }
         printf 'RESULT=ok\nPATH=%s\n' "$out"
     else
-        printf 'RESULT=fail\nCODE=invalid_arg\n'
+        printf 'RESULT=err\nCODE=invalid_arg\nERR=invalid_arg\n'
         return 1
     fi
 }
@@ -674,9 +1078,10 @@ case "$sub" in
     set_hook)        cmd_set_hook "$1" "$2" ;;
     logs)            cmd_logs "$1" ;;
     csv_read)        cmd_csv_read "$1" ;;
+    csv_delete)      cmd_csv_delete "$1" ;;
     export)          cmd_export "$1" "$2" ;;
     *)
-        printf 'RESULT=fail\nCODE=unknown_cmd\nDETAIL=%s\n' "$sub"
+        printf 'RESULT=err\nCODE=unknown_cmd\nERR=unknown_cmd\nDETAIL=%s\n' "$sub"
         exit 1
         ;;
 esac

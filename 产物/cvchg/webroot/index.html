@@ -5,24 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>恒压充电模块 · MIUIX WebUI</title>
-  <!-- 首帧定主题：早于任何样式表，避免深色模式白闪 -->
-  <script>
-    (function () {
-      document.documentElement.classList.add("mx-boot");
-      // 硬兜底：即使 app.js 没跑起来也不能永久白屏
-      setTimeout(function () { document.documentElement.classList.remove("mx-boot"); }, 1500);
-    })();
-  </script>
+  <!-- 首帧底色防白闪：早于外部样式表声明亮/暗背景 -->
   <style>
     html { height: 100%; background: #f7f7f7; }
     html[data-theme="dark"] { background: #000; }
     @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) { background: #000; } }
     body { margin: 0; height: 100%; overflow: hidden; }
-    /* 视觉门控已移除：任何"先隐藏再显示"的策略一旦出错就是整页不可见，
-       这里改为永不隐藏。首屏防抖只靠延迟数据渲染，不靠隐藏 UI。 */
   </style>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=35">
+  <link rel="stylesheet" href="style.css?v=37">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -154,14 +145,15 @@
         <div class="card-head">
           <div>
             <h2>充电会话曲线</h2>
-            <p>最近 10 份会话的趋势预览与导出</p>
+            <p>全部历史充电会话的趋势预览、导出与手动删除管理</p>
           </div>
           <div class="head-btns">
+            <button class="text-btn danger" id="deleteCsvBtn" type="button">删除</button>
             <button class="text-btn" id="exportCsvBtn" type="button">导出到 Download</button>
           </div>
         </div>
         <div class="csv-toolbar">
-          <select class="miuix-select" id="csvSelect" aria-label="选择 CSV 会话" hidden></select>
+          <select id="csvSelect" aria-label="选择 CSV 会话" hidden></select>
           <button type="button" class="mx-row" id="csvSelectTrigger" aria-haspopup="dialog" aria-expanded="false">
             <span class="mx-row__center">
               <span class="mx-row__title">当前会话</span>
@@ -192,8 +184,6 @@
         </div>
       </section>
 
-      
-
       <section class="miuix-card">
         <div class="card-head">
           <div>
@@ -204,7 +194,10 @@
         <div class="action-grid">
           <button class="miuix-btn tinted" id="restartSvcBtn" type="button">重启控制服务</button>
           <button class="miuix-btn danger-tinted" id="stopClearBtn" type="button">停用并释放节点</button>
-          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">仅清强控节点/MMI</button>
+          <button class="miuix-btn neutral" id="clearNodesBtn" type="button">
+            <span class="btn-label">仅清强控节点/MMI</span>
+            <small class="btn-hint" id="clearNodesHint" hidden>充电中请先停止接管</small>
+          </button>
           <button class="miuix-btn neutral" id="resetConfBtn" type="button">恢复默认配置</button>
         </div>
       </section>
@@ -262,7 +255,8 @@
           <button class="miuix-switch" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
       </section>
-            <section class="miuix-card">
+
+      <section class="miuix-card">
         <div class="card-head">
           <div>
             <h2>智能温控目标</h2>
@@ -285,17 +279,17 @@
         <div class="card-head">
           <div>
             <h2>高温退回原厂 (滞回保护)</h2>
-            <p>达到上限即清零节点并关闭 cvchg，完全交还原厂接管</p>
+            <p>达到上限即清零节点并关闭内核钩子，完全交还原厂接管</p>
           </div>
         </div>
         <div class="form-grid">
           <label class="field">
-            <span>退回阈值 MAX_TEMP (°C, ≤50)</span>
+            <span>退回阈值 MAX_TEMP (°C, 35–50)</span>
             <input id="inEngageMaxTemp" type="number" step="0.5" min="35" max="50">
           </label>
           <label class="field">
-            <span>恢复阈值 RESUME_TEMP (°C, 30–49.5)</span>
-            <input id="inEngageResumeTemp" type="number" step="0.5" min="30" max="49.5">
+            <span>恢复阈值 RESUME_TEMP (°C, 30–49.9)</span>
+            <input id="inEngageResumeTemp" type="number" step="0.1" min="30" max="49.9">
           </label>
         </div>
       </section>
@@ -304,19 +298,25 @@
         <div class="card-head">
           <div>
             <h2>内核钩子开关</h2>
-            <p>两个 kprobe 拦截的总开关；计数器在「诊断」页</p>
+            <p>开关绑定配置意图，由控制器仅在接管期热同步启用；未插电/高温/释放时内核自动清零</p>
           </div>
         </div>
         <div class="miuix-row compact">
           <div class="row-text">
-            <b>阶梯末档改写 (ladder_hook)</b>
+            <div class="row-title-line">
+              <b>阶梯末档改写 (ladder_hook)</b>
+              <small class="node-pill" id="ladderNodePill">—</small>
+            </div>
             <span>把三方 PPS/UFCS 曲线末档从 4500mV 抬到 4570mV，避免策略提前 curve exit 掉 5V</span>
           </div>
           <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
         </div>
         <div class="miuix-row compact">
           <div class="row-text">
-            <b>满充票拦截 (full_hook)</b>
+            <div class="row-title-line">
+              <b>满充票拦截 (full_hook)</b>
+              <small class="node-pill" id="fullHookNodePill">—</small>
+            </div>
             <span>拦下内核"低电流误判满充"，把满充判定推迟到 4560mV；温度超过 FULL_HOOK_MAX_TEMP 自动关闭</span>
           </div>
           <button class="miuix-switch" id="fullHookSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
@@ -329,10 +329,6 @@
           <button class="text-btn" id="ladderResetBtn" type="button">重置</button>
         </div>
       </section>
-
-
-
-      
 
       <section class="miuix-card">
         <div class="card-head">
@@ -400,7 +396,7 @@
         <summary class="card-head accordion-head">
           <div>
             <h2>进阶控制参数</h2>
-            <p>电压环（恒压）PID 与计时/采样参数——与温控曲线无关；一般无需改动</p>
+            <p>电压环（恒压）PID 与计时/采样参数——与温控闭环无关；一般无需改动</p>
           </div>
           <span class="accordion-chev" aria-hidden="true">▾</span>
         </summary>
@@ -426,8 +422,8 @@
             <input id="inTermSoc" type="number" step="1" min="90" max="100">
           </label>
           <label class="field">
-            <span>满充票温度阀 FULL_HOOK_MAX_TEMP (0.1℃)</span>
-            <input id="inFullHookTemp" type="number" step="5" min="300" max="500">
+            <span>满充票温度阀 FULL_HOOK_MAX_TEMP (°C, 30–50)</span>
+            <input id="inFullHookTemp" type="number" step="0.5" min="30" max="50">
           </label>
           <label class="field">
             <span>粗调步长 RAMP_COARSE_MA (mA/拍，0=关)</span>
@@ -487,11 +483,11 @@
           </label>
           <label class="field">
             <span>硬红线 HARD_RED (mV)</span>
-            <input id="inHardRed" type="number" step="5" min="4305" max="4595" disabled>
+            <input id="inHardRed" type="number" step="5" min="4301" max="4595" disabled>
           </label>
           <label class="field">
             <span>锁存线 FAILSAFE (mV)</span>
-            <input id="inFailsafe" type="number" step="5" min="4310" max="4600" disabled>
+            <input id="inFailsafe" type="number" step="5" min="4302" max="4600" disabled>
           </label>
           <label class="field">
             <span>锁存拍数 HOLD_TICKS (1–10)</span>
@@ -525,7 +521,6 @@
           <div class="kv-cell"><span>阶梯钩子状态</span><b id="ladderState">—</b></div>
           <div class="kv-cell"><span>电池 SOH / 容量</span><b id="battSoh">—</b></div>
         </div>
-
       </section>
 
       <section class="miuix-card">
@@ -540,8 +535,6 @@
           <div class="empty-tip">加载中…</div>
         </div>
       </section>
-
-      
 
       <section class="miuix-card">
         <div class="card-head">
@@ -561,11 +554,12 @@
         </div>
         <pre class="log-pre" id="logPre">加载中…</pre>
       </section>
-    </main>    </div>
+    </main>
+    </div>
   </div>
   </div>
 
-  <!-- MIUIX 悬浮底部胶囊导航栏 -->
+  <!-- 悬浮参数保存栏 -->
   <div class="save-bar" id="saveBar">
     <span id="dirtyText">参数已同步</span>
     <div class="save-bar-btns">
@@ -574,15 +568,16 @@
     </div>
   </div>
 
+  <!-- MIUIX 悬浮底部胶囊导航栏 -->
   <nav class="floating-nav" aria-label="主导航">
     <button type="button" class="nav-item active" data-tab="overview">
-      <span class="nav-item__ind"></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
       </svg>
       <span>总览</span>
     </button>
     <button type="button" class="nav-item" data-tab="tuning">
-      <span class="nav-item__ind"></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <line x1="4" y1="21" x2="4" y2="14"></line>
         <line x1="4" y1="10" x2="4" y2="3"></line>
         <line x1="12" y1="21" x2="12" y2="12"></line>
@@ -596,14 +591,14 @@
       <span>调参</span>
     </button>
     <button type="button" class="nav-item" data-tab="diag">
-      <span class="nav-item__ind"></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
       </svg>
       <span>诊断</span>
     </button>
   </nav>
 
-  <!-- MIUIX CSV 会话曲线详细分析弹窗 -->
+  <!-- MIUIX 充电会话选择底部弹层 -->
   <div class="mx-sheet-layer" id="csvSheet" hidden>
     <div class="mx-sheet-dim" data-close></div>
     <div class="mx-sheet" role="dialog" aria-modal="true" aria-labelledby="csvSheetTitle">
@@ -615,6 +610,7 @@
     </div>
   </div>
 
+  <!-- MIUIX CSV 会话曲线详细分析弹窗 -->
   <div class="modal-backdrop csv-modal-backdrop" id="csvModalBackdrop" hidden>
     <div class="miuix-dialog csv-modal-sheet" role="dialog" aria-modal="true" aria-labelledby="csvModalTitle">
       <div class="csv-modal-head">
@@ -623,13 +619,25 @@
           <h3 id="csvModalTitle">充电曲线详情</h3>
           <p class="csv-modal-sub" id="csvModalSub">—</p>
         </div>
-        <button class="close-pill" id="csvModalClose" type="button" aria-label="关闭">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-          </svg>
-          <span>关闭</span>
-        </button>
+        <div class="csv-modal-head-actions">
+          <button class="close-pill danger-pill" id="csvModalDelete" type="button" aria-label="删除此记录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+            <span>删除记录</span>
+          </button>
+          <button class="close-pill" id="csvModalClose" type="button" aria-label="关闭">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+            </svg>
+            <span>关闭</span>
+          </button>
+        </div>
       </div>
 
       <div class="csv-series-bar" id="csvSeriesBar" role="group" aria-label="曲线指标筛选">
@@ -666,6 +674,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=41"></script>
+  <script src="app.js?v=43"></script>
 </body>
 </html>

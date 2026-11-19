@@ -1,17 +1,17 @@
 #!/system/bin/sh
 # =============================================================================
-# cvchg.sh v1.4.2-timer — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器（timer reset）
-#   UFCS(15) / PPS(8) 恒压控流；动态 cap；主动 CV_ONLY；FAILSAFE 地板锁存；SVOOC(14) 旁路交还原厂。
-#   控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
-#   清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
-#   协议开关：UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE（均默认 1，不可同时为 0；禁用对应置 *_DISABLE=1，
-#   需物理重新拔插生效；模块仅对 UFCS(15) 与 PPS(8) 调流，SVOOC(14) 开启时仍旁路交还原厂控制）。
-#   功率自适应：按 min(adapter_power, cpa_power) 计算上限，受全局 CAP_MAX(默认12500, 500..13700)
-#   及协议封顶约束：PPS<=PPS_CAP_MAX(5000)、UFCS 原厂 100W DTBO 下封顶 9100（150W DTBO 下 <=UFCS_CAP_MAX=13700）。
-#   UFCS 目标 4560mV；PPS 目标 PPS_SETPOINT=4480mV（<4500mV DT 回落点，已移除 PPS 5V）。
-#   温控模型：<=50°C 走可定制折线降流；>=50°C(ENGAGE_MAX_TEMP=500) 释放全部节点、置位 $HT_HOLD_FILE 并
-#   高温退出/重启时释放全部 force 交还原厂（保持挂起），降至 <=ENGAGE_RESUME_TEMP(480) 后恢复接管。
-#   FAILSAFE(4575mV)：电芯安全红线对全协议保持 4575mV，锁存优先级高于高温退出。
+# cvchg.sh v1.23.0 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
+#   - 接管协议：UFCS(15) / PPS(8) 恒压控流 + 滑动窗口闭环温控；SVOOC(14) 旁路交还原厂。
+#   - 控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
+#   - 清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
+#   - 协议开关：UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE（默认 1，不可全关；变更需拔插生效）。
+#   - 功率自适应：按 min(adapter_power, cpa_power) 与 UFCS ADAPTER_IMAX_VOTER 计算上限，
+#     受全局 CAP_MAX(默认 13700, 500..13700) 与 PPS_CAP_MAX(默认 5000) 约束。
+#   - 2S 电池阈值均为单芯值（整包功率 = 2 * 单芯）：UFCS 目标 SETPOINT(4560mV)，
+#     PPS 目标 PPS_SETPOINT(4560mV；关闭阶梯钩子时压回 <=4490mV)，FAILSAFE=4575mV。
+#   - 温控模型：外环滑动窗口预测温度控制电流上限（默认目标 THERMAL_TARGET=450=45.0℃）；
+#     >=ENGAGE_MAX_TEMP(500=50.0℃) 释放全部节点并置 $HT_HOLD_FILE 交还原厂，降至 <=48.0℃ 恢复。
+#   - 内核钩子：仅 ENGAGE 接管期、非高温、非 failsafe 且协议 8/15 时按配置置 1，其余态一律清 0。
 # =============================================================================
 DRY_RUN=$DRY_RUN
 [ -n "$DRY_RUN" ] || DRY_RUN=0
@@ -47,15 +47,18 @@ if [ -z "$CONF" ]; then
 fi
 LOG_DIR=$LOG_DIR
 [ -n "$LOG_DIR" ] || LOG_DIR=/data/local/tmp
-mkdir -p "$LOG_DIR" 2>/dev/null
+mkdir -p "$LOG_DIR" "$MODDIR/logs" 2>/dev/null
 LOGCSV=$LOG_DIR/cvchg-run-$(date +%s).csv
 INTEGRAL_CLAMP=200
 # 粗调段参数 RAMP_COARSE_MA / RAMP_COARSE_BELOW_PCT 由 cvchg.conf 提供（见 common.sh）
 MAX_STEP_EMERG_PCT=8
+
+# ---- 运行期状态变量（全部显式初始化）----
 pid_integral=0
 pid_last_error=0
 pid_last_ms=0
 target_current=0
+last_written_ma=-1
 freeze_raise=0
 engaged=0
 active_proto=0
@@ -63,9 +66,13 @@ term_hits=0
 dropped_to_5v=0
 thermal_init=0
 ith_cur=0
-t_prev=0
-dt_ema=0
 _th_ceil=0
+_th_pred=0
+_th_hist=""
+_th_hist_last_ms=0
+thermal_last_ms=0
+thermal_drop_ms=0
+ceiling=0
 proto_lost_hits=0
 warn_tick=0
 saw_high_v=0
@@ -75,15 +82,21 @@ drop_count=0
 drop_limit_logged=0
 last_drop_ms=0
 drop_soc_ref=0
+drop_temp_ref=0
+drop_lo_since_ms=0
+_gate_log_ms=0
 last_timer_reset_ms=0
 timer_reset_count=0
 renegotiate_until_ms=0
+vooc_temp_disabled=0
 cap_current=0
 cap_valid=0
+cap_logged=0
 cv_only=0
 cv_unlock_hits=0
 failsafe_hits=0
 failsafe_latched=0
+preserve_chg_disable=0
 zero_ibat_hits=0
 write_fail=0
 last_chgtype=0
@@ -92,37 +105,90 @@ vooc_last=""
 pps_last=""
 fv_last=""
 gauge_last=""
+ladder_mv_last=""
 proto_safety_logged=0
 high_temp_hold=0
+high_temp_logged=0
 full_hook_on=0
 ladder_hook_on=0
+ladder_dead=0
+ladder_fail_logged=0
+ladder_health_ms=0
 LADDER_MV=4570
-high_temp_logged=0
 eff_setpoint=4560
 eff_warn=4500
 eff_stop=4530
 eff_volt_max=4565
 eff_hard_red=4570
 eff_vbat_cv_only=4560
-# 重要：本机 sh 的 $(( )) 是 32 位算术（实测 epoch 毫秒 1795049020137 -> -247309591），
-# 直接把 epoch 毫秒拿去做差值会溢出成负数，导致"永远不到 60s"——
-# 这就是健康检查/定时器复位从来不触发的真因。
-# 改用开机毫秒数（/proc/uptime），只有几十亿分之几，32 位足够（开机 24 天内安全）。
+g_vbat_mv=0
+g_ibat_ma=0
+g_discharging=0
+g_soc=0
+g_temp=0
+g_online=0
+g_chgtype=0
+g_vbus_mv=0
+g_adapter_power=0
+g_cpa_power=0
+_pid_adjust=0
+_pid_write=0
+error=0
+_last_thermal_line=""
+_last_state_line=""
+
+# 零 fork 读取开机毫秒数（/proc/uptime）。
+# 本机 mksh $(( )) 为 32 位有符号整数：开机超 24.85 天后数值会自然回绕为负，
+# 因此所有时间判断一律使用差值 (t2 - t1)，严禁与 0 做绝对大小比较（0 仅作“未设置”哨兵）。
 now_ms() {
-    local up frac
-    up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
-    frac=$(cut -d. -f2 /proc/uptime 2>/dev/null | cut -c1-3)
-    if [ -z "$up" ]; then
-        up=$(date +%s)
-        frac=000
+    local _u _idle up frac _ms
+    if read -r _u _idle < /proc/uptime 2>/dev/null; then
+        up=${_u%%.*}
+        case "$_u" in
+            *.*) frac=${_u#*.} ;;
+            *)   frac=000 ;;
+        esac
+        frac=${frac%%[!0-9]*}
+        case "${#frac}" in
+            0) frac=000 ;;
+            1) frac="${frac}00" ;;
+            2) frac="${frac}0" ;;
+            3) ;;
+            *) frac=$(printf '%.3s' "$frac") ;;
+        esac
+        # 去前导零，避免八进制解析（兼容 POSIX sh 与 mksh）
+        frac=${frac#0}
+        frac=${frac#0}
+        [ -n "$frac" ] || frac=0
+        _ms=$(( up * 1000 + frac ))
+    else
+        # Fallback：仅在 /proc/uptime 不可读时触发；直接做 up * 1000（32 位 mksh 下按 2^32 自然模回绕，
+        # 64 位 sh 下单调递增），保证 (t2 - t1) 差值跨边界无跳变
+        up=$(date +%s 2>/dev/null)
+        case "$up" in
+            ''|*[!0-9]*) _ms=0 ;;
+            *) _ms=$(( up * 1000 )) ;;
+        esac
     fi
-    while [ "${#frac}" -lt 3 ]; do frac="${frac}0"; done
-    echo $(( up * 1000 + 10#$frac ))
+    # 绝不返回 0，确保 0 可安全作为“窗口关闭/未设置”哨兵
+    [ "$_ms" -eq 0 ] && _ms=1
+    printf '%s\n' "$_ms"
+}
+is_ms_val() {
+    local _v=$1
+    case "$_v" in
+        -*) _v=${_v#-} ;;
+    esac
+    case "$_v" in
+        ''|*[!0-9]*) return 1 ;;
+        *) [ "${#_v}" -le 15 ] ;;
+    esac
 }
 log() { echo "[$(date +%H:%M:%S)] $*"; }
+
 # ---- 单实例锁：原子 mkdir + 写 pid 后回读校验 ----
 # 要点：① 抢锁失败时不得直接 rm 掉对方的锁（对方可能刚 mkdir 还没写 pid）
-#       ② 抢到后必须回读确认 pid == $，否则说明被另一个实例覆盖，主动退出
+#       ② 抢到后必须回读确认 pid == $$，否则说明被另一个实例覆盖，主动退出
 #       ③ 锁的释放统一由 cleanup() 负责（trap 只注册一次）
 LOCKD="$MODDIR/logs/.cvchg.lock"
 if ! mkdir "$LOCKD" 2>/dev/null; then
@@ -132,8 +198,6 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
         [ -n "$_lp" ] && break
         sleep 0.3
     done
-    # 只有"pid 活着 且 cmdline 确实是 cvchg.sh"才算别人在跑；
-    # 否则一律视为陈旧锁（覆盖：进程已死 / pid 被复用 / 1.2s 内没写 pid）
     if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
         if tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'cvchg'; then
             log "ALREADY_RUNNING pid=$_lp, exit"
@@ -143,10 +207,9 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
     elif [ -n "$_lp" ]; then
         log "STALE_LOCK pid=$_lp dead -> reclaim"
     fi
-    # 原子重夺：mv 是原子的，两个实例同时抢时只有一个能把旧锁搬走，
-    # 避免 "A 删锁->建锁, B 再删掉 A 的新锁->又建" 导致双实例同时写 votable
-    if mv "$LOCKD" "$LOCKD.stale.$" 2>/dev/null; then
-        rm -rf "$LOCKD.stale.$" 2>/dev/null
+    # 原子重夺：使用 $$ 避免多实例同时搬走陈旧锁时碰撞同一目录名
+    if mv "$LOCKD" "$LOCKD.stale.$$" 2>/dev/null; then
+        rm -rf "$LOCKD.stale.$$" 2>/dev/null
     fi
     mkdir "$LOCKD" 2>/dev/null || { log "LOCK_FAIL, exit"; exit 0; }
 fi
@@ -158,7 +221,7 @@ if [ "$(cat "$LOCKD/pid" 2>/dev/null)" != "$$" ]; then
 fi
 csv() { echo "$*" >> "$LOGCSV"; }
 
-# 关段自动压缩：把已关闭的历史会话压成 .gz（约省 84% 空间）；绝不压当前正在写的文件
+# 关段自动压缩：把已关闭的历史会话压成 .gz；绝不压当前正在写的文件
 if command -v gzip >/dev/null 2>&1; then
     for _old in "$LOG_DIR"/cvchg-run-*.csv; do
         [ -f "$_old" ] || continue
@@ -166,25 +229,84 @@ if command -v gzip >/dev/null 2>&1; then
         gzip -9 "$_old" 2>/dev/null || true
     done
 fi
+
+write_thermal_file() {
+    local line tmp="$MODDIR/logs/.thermal.tmp.$$"
+    line="$g_temp ${_th_pred:-$g_temp} ${ith_cur:-0} ${_th_ceil:-0}"
+    [ "$line" = "$_last_thermal_line" ] && [ -f "$MODDIR/logs/.thermal" ] && return 0
+    printf '%s\n' "$line" > "$tmp" 2>/dev/null \
+        && mv -f "$tmp" "$MODDIR/logs/.thermal" 2>/dev/null \
+        && _last_thermal_line=$line \
+        || rm -f "$tmp" 2>/dev/null
+}
+
+write_state_file() {
+    local phase="idle" tmp="$MODDIR/logs/.state.tmp.$$" ceil_v pred_v csv_base="" sig
+    if [ "$failsafe_latched" = "1" ]; then
+        phase="failsafe"
+    elif [ "$high_temp_hold" = "1" ]; then
+        phase="high_temp"
+    elif [ "$done_full" = "1" ]; then
+        phase="done_full"
+    elif [ "$engaged" = "1" ]; then
+        if [ "$cv_only" = "1" ]; then
+            phase="cv_only"
+        else
+            phase="engaged"
+        fi
+    elif [ "$drop_count" -gt 0 ] && [ "$drop_count" -ge "$MAX_REENGAGE" ]; then
+        phase="drop_latched"
+    else
+        phase="idle"
+    fi
+    if [ "$engaged" = "1" ]; then
+        ceil_v=${ceiling:-${_th_ceil:-0}}
+        pred_v=${_th_pred:-${g_temp:-0}}
+    else
+        ceil_v=0
+        pred_v=0
+    fi
+    if [ -n "$LOGCSV" ] && [ -f "$LOGCSV" ]; then
+        csv_base=${LOGCSV##*/}
+    fi
+    sig="$phase|${engaged:-0}|${cv_only:-0}|${target_current:-0}|$ceil_v|$pred_v|${timer_reset_count:-0}|${drop_count:-0}|$csv_base"
+    [ "$sig" = "$_last_state_line" ] && [ -f "$MODDIR/logs/.state" ] && return 0
+    printf 'PHASE=%s\nENGAGED=%s\nCV_ONLY=%s\nTARGET_MA=%s\nCEILING_MA=%s\nTHERMAL_PRED=%s\nTIMER_COUNT=%s\nDROP_COUNT=%s\nCSV_FILE=%s\n' \
+        "$phase" "${engaged:-0}" "${cv_only:-0}" "${target_current:-0}" "$ceil_v" "$pred_v" "${timer_reset_count:-0}" "${drop_count:-0}" "${csv_base:-}" \
+        > "$tmp" 2>/dev/null \
+        && mv -f "$tmp" "$MODDIR/logs/.state" 2>/dev/null \
+        && _last_state_line=$sig \
+        || rm -f "$tmp" 2>/dev/null
+}
+
 fetch() {
-    local _b_bsoc _b_stemp _b_rest
+    local _b_bsoc _b_stemp _ibat_raw _b_ibus _b_fv _b_fcc _b_icl _b_mmi _b_rm _b_fcc2 _b_soh _b_aid
     read_battery_log || return 1
-    IFS='|' read -r g_vbat_mv g_ibat_ma g_soc _b_bsoc g_temp _b_stemp g_online g_chgtype g_vbus_mv _b_ibus _b_fv _b_fcc _b_icl _b_mmi _b_rm _b_fcc2 _b_soh _b_aid <<EOF
+    IFS='|' read -r g_vbat_mv _ibat_raw g_soc _b_bsoc g_temp _b_stemp g_online g_chgtype g_vbus_mv _b_ibus _b_fv _b_fcc _b_icl _b_mmi _b_rm _b_fcc2 _b_soh _b_aid <<EOF
 $_blog
 EOF
     read_num_val "$ADP"; g_adapter_power=$_rv
     read_num_val "$CPA"; g_cpa_power=$_rv
-    g_ibat_ma=${g_ibat_ma#-}
-    # 取电流绝对值（放电为负）
     is_num "$g_vbat_mv" || return 1
-    is_num "$g_ibat_ma" || return 1
+    is_int "$_ibat_raw" || return 1
     is_num "$g_soc" || return 1
-    is_num "$g_temp" || return 1
+    is_int "$g_temp" || return 1
     is_num "$g_online" || return 1
     is_num "$g_chgtype" || return 1
     is_num "$g_vbus_mv" || return 1
+    # OPLUS battery_log 极性：ibat_ma < 0 表示充电，> 0 表示净放电（>50mA 判定为边充边放净放电）
+    if [ "$_ibat_raw" -lt 0 ]; then
+        g_ibat_ma=$(( 0 - _ibat_raw ))
+        g_discharging=0
+    elif [ "$_ibat_raw" -gt 50 ]; then
+        g_ibat_ma=0
+        g_discharging=1
+    else
+        g_ibat_ma=0
+        g_discharging=0
+    fi
     [ "$g_vbat_mv" -gt 0 ] || return 1
-    [ "$g_temp" -gt 0 ] && [ "$g_temp" -lt 1000 ] || return 1
+    [ "$g_temp" -ge -200 ] && [ "$g_temp" -le 800 ] || return 1
     [ "$g_soc" -ge 0 ] && [ "$g_soc" -le 100 ] || return 1
     [ "$g_online" -eq 0 ] || [ "$g_online" -eq 1 ] || return 1
     return 0
@@ -204,7 +326,6 @@ update_cap() {
         return 1
     fi
     cap_current=$_proto_cap
-    # 只在"有效 cap 变化"时记录，避免每 loop 刷屏
     if [ "$cap_current" -ne "${cap_logged:-0}" ]; then
         log "CAP proto=$g_chgtype power=$_proto_pow mW -> $cap_current mA (cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX)"
         cap_logged=$cap_current
@@ -212,22 +333,24 @@ update_cap() {
     cap_valid=1
     return 0
 }
-# 钩子健康检查：puc_stat="calls patched kprobe_ok poisoned"
-# poisoned=1 表示内核侧校验失败已永久停写 —— 此时必须显式关闭钩子，
-# 否则会出现"LADDER_HOOK on 但实际没改写"的假成功。
+# 钩子健康检查：puc_stat="calls patched kprobe_ok poisoned"（零 fork 读取）
+# kprobe_ok=0 或 poisoned=1 时显式关钩子并置 ladder_dead=1，避免每拍重复重开。
 ladder_health() {
+    local _calls _patched _kp _poison _rest _ps
+    [ -r "$CVCHG_PARAM_DIR/puc_stat" ] || return 0
+    read -r _calls _patched _kp _poison _rest < "$CVCHG_PARAM_DIR/puc_stat" 2>/dev/null || return 0
+    _ps="$_calls $_patched $_kp $_poison"
+    if [ "$_kp" = "1" ] && [ "$_poison" = "0" ]; then
+        ladder_dead=0
+        return 0
+    fi
     [ "$ladder_hook_on" = "1" ] || return 0
-    _ps=$(cat /sys/module/cvchg/parameters/puc_stat 2>/dev/null)
-    [ -n "$_ps" ] || return 0
-    _poison=$(echo "$_ps" | awk '{print $4}')
-    _kp=$(echo "$_ps" | awk '{print $3}')
-    # kprobe_ok=0 表示钩子根本没挂上（锚点解析失败 / register_kprobe 失败），
-    # 此时 poison 仍是 0，只看 poison 会漏判成"健康"。
     if [ "$_kp" = "0" ]; then
         log "LADDER_HOOK_DEAD kprobe_ok=0 puc_stat=[$_ps] -> off（锚点解析/注册失败，见 dmesg cvchg）"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_NOHOOK"
         cv_set ladder_hook 0 || true
         ladder_hook_on=0
+        ladder_dead=1
         return 0
     fi
     if [ "$_poison" = "1" ]; then
@@ -235,9 +358,77 @@ ladder_health() {
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,LADDER_DEAD"
         cv_set ladder_hook 0 || true
         ladder_hook_on=0
+        ladder_dead=1
     fi
 }
-# 计算本拍生效的阈值（纯计算，无状态、无学习、无持久化）
+# 统一收口内核钩子（full_hook / ladder_hook / ladder_vbat）与热重载同步：
+# 仅 ENGAGE 接管期、非高温、非 failsafe、协议 8/15 且温度 < FULL_HOOK_MAX_TEMP 时置 1；
+# 其余任意状态均无条件核对内核参数文件并写 0（不依赖内存布尔 full_hook_on/ladder_hook_on）。
+sync_kernel_hooks() {
+    local allow=0 cur_fh="" cur_lh=""
+    if [ "$engaged" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
+       && [ "$g_temp" -lt "$FULL_HOOK_MAX_TEMP" ] \
+       && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; }; then
+        allow=1
+    fi
+
+    # ---- full_hook（bool 参数内核回读为 Y/N，统一归一化为 1/0）----
+    if [ -e "$CVCHG_PARAM_DIR/full_hook" ]; then
+        read_val "$CVCHG_PARAM_DIR/full_hook"; cur_fh=$_rv
+        case "$cur_fh" in Y|y|1) cur_fh=1 ;; *) cur_fh=0 ;; esac
+        if [ "$allow" = "1" ] && [ "$FULL_HOOK_ENABLE" = "1" ]; then
+            if [ "$full_hook_on" != "1" ] || [ "$cur_fh" != "1" ]; then
+                if cv_set full_hook 1; then
+                    full_hook_on=1
+                    log "FULL_HOOK on type=$g_chgtype max_temp=$FULL_HOOK_MAX_TEMP (kernel full-vote suppressed)"
+                fi
+            fi
+        else
+            if [ "$full_hook_on" = "1" ] || [ "$cur_fh" != "0" ]; then
+                cv_set full_hook 0 || true
+                full_hook_on=0
+                log "FULL_HOOK off engaged=$engaged temp=$g_temp type=$g_chgtype fs=$failsafe_latched cfg=$FULL_HOOK_ENABLE"
+            fi
+        fi
+    else
+        full_hook_on=0
+    fi
+
+    # ---- ladder_hook & ladder_vbat ----
+    if [ -e "$CVCHG_PARAM_DIR/ladder_hook" ]; then
+        read_val "$CVCHG_PARAM_DIR/ladder_hook"; cur_lh=$_rv
+        case "$cur_lh" in Y|y|1) cur_lh=1 ;; *) cur_lh=0 ;; esac
+        if [ "$allow" = "1" ] && [ "$LADDER_HOOK_ENABLE" = "1" ] && [ "$eff_setpoint" -ge 4500 ] && [ "$ladder_dead" = "0" ]; then
+            if [ "$LADDER_MV" != "$ladder_mv_last" ]; then
+                if cv_set ladder_vbat "$LADDER_MV"; then
+                    ladder_mv_last=$LADDER_MV
+                    [ "$ladder_hook_on" = "1" ] && log "LADDER_MV=$LADDER_MV hot-applied"
+                fi
+            fi
+            if [ "$ladder_hook_on" != "1" ] || [ "$cur_lh" != "1" ]; then
+                if cv_set ladder_vbat "$LADDER_MV" && cv_set ladder_hook 1; then
+                    ladder_mv_last=$LADDER_MV
+                    ladder_hook_on=1
+                    ladder_fail_logged=0
+                    log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV setpoint=$eff_setpoint"
+                    ladder_health
+                elif [ "$ladder_fail_logged" = "0" ]; then
+                    ladder_fail_logged=1
+                    log "LADDER_HOOK on FAILED type=$g_chgtype（ko 缺 ladder_vbat/ladder_hook 参数或写入失败）"
+                fi
+            fi
+        else
+            if [ "$ladder_hook_on" = "1" ] || [ "$cur_lh" != "0" ]; then
+                cv_set ladder_hook 0 || true
+                ladder_hook_on=0
+                log "LADDER_HOOK off engaged=$engaged temp=$g_temp type=$g_chgtype fs=$failsafe_latched cfg=$LADDER_HOOK_ENABLE sp=$eff_setpoint dead=$ladder_dead"
+            fi
+        fi
+    else
+        ladder_hook_on=0
+    fi
+}
+# 计算本拍生效的单芯电压阈值（纯计算，无持久化）
 compute_eff_thresholds() {
     if [ "$g_chgtype" = "8" ]; then
         eff_setpoint=$PPS_SETPOINT
@@ -260,13 +451,23 @@ compute_eff_thresholds() {
         eff_hard_red=$HARD_RED
         eff_vbat_cv_only=$VBAT_CV_ONLY
     fi
-    # 阶梯末档目标：SETPOINT + margin，钳在 4400..4590
+    # 阶梯末档目标：eff_setpoint + margin，钳在 4400..4590
     LADDER_MV=$((eff_setpoint + LADDER_MV_MARGIN))
     [ "$LADDER_MV" -gt 4590 ] && LADDER_MV=4590
     [ "$LADDER_MV" -lt 4400 ] && LADDER_MV=4400
 }
 apply_protocol_switches() {
     sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
+}
+restore_vooc_temp_disable() {
+    if [ "$vooc_temp_disabled" = "1" ]; then
+        vooc_temp_disabled=0
+        if [ "$high_temp_hold" = "0" ]; then
+            apply_protocol_switches || true
+        else
+            set_disable_node VOOC_DISABLE 0 || true
+        fi
+    fi
 }
 apply_forces() {
     vset $VOT/COOL_DOWN/force_val 0 || write_fail=1
@@ -275,25 +476,39 @@ apply_forces() {
     vset $VOT/FV_MAX/force_active 1 || write_fail=1
     vset $VOT/GAUGE_UPDATE/force_val "$GAUGE_RATE" || write_fail=1
     vset $VOT/GAUGE_UPDATE/force_active 1 || write_fail=1
-    apply_protocol_switches
+    apply_protocol_switches || true
 }
+# 释放所有强控节点与内核钩子。
+# 参数 $1="keep_thermal"（仅 BUS_DROP 暂退使用）：保留温控积分 ith_cur 与 dropped_to_5v=1；
+# 参数 $1="keep_chg_disable"（仅 FAILSAFE 锁存且 USB 在线异常退出使用）：保留 CHG_DISABLE=1 供 service.sh 兜底；
+# 其余释放（拔线/高温/切协议/满充/错误/启动）清零 thermal_init=0 与 dropped_to_5v=0。
 release_all() {
-    if [ "$full_hook_on" = "1" ]; then
-        cv_set full_hook 0 || true
-        full_hook_on=0
-    fi
-    if [ "$ladder_hook_on" = "1" ]; then
-        cv_set ladder_hook 0 || true
-        ladder_hook_on=0
-    fi
+    local mode=${1:-full}
+    clear_kernel_hooks
+    full_hook_on=0
+    ladder_hook_on=0
+    ladder_mv_last=""
+    ladder_fail_logged=0
 
-    log "RELEASE_ALL forces"
-    clear_all_forces
-    thermal_init=0
+    log "RELEASE_ALL forces (mode=$mode)"
+    if [ "$mode" = "keep_chg_disable" ]; then
+        clear_all_forces keep_chg_disable
+    else
+        clear_all_forces
+    fi
+    rm -f "$MODDIR/logs/.thermal" "$MODDIR/logs/.thermal.tmp.$$" 2>/dev/null
+    _last_thermal_line=""
+
     engaged=0
     cv_only=0
+    cv_unlock_hits=0
+    term_hits=0
+    drop_lo_since_ms=0
+    freeze_raise=0
+    pid_integral=0
+    pid_last_error=0
     failsafe_hits=0
-    failsafe_latched=0
+    [ "$mode" = "keep_chg_disable" ] || failsafe_latched=0
     zero_ibat_hits=0
     write_fail=0
     last_chgtype=0
@@ -301,14 +516,32 @@ release_all() {
     drop_limit_logged=0
     saw_high_v=0
     renegotiate_until_ms=0
+    last_written_ma=-1
+    _th_hist=""
+    _th_hist_last_ms=0
+    _th_pred=0
+    if [ "$mode" = "keep_thermal" ]; then
+        dropped_to_5v=1
+    else
+        thermal_init=0
+        dropped_to_5v=0
+        target_current=0
+        thermal_drop_ms=0
+        ceiling=0
+        _th_ceil=0
+    fi
+}
+release_and_sync_proto() {
+    release_all "$1"
+    [ "$high_temp_hold" = "0" ] && apply_protocol_switches || true
 }
 write_current() {
-    local val=$1 ok=1
-    [ "$val" -lt 0 ] && val=0
-    if [ "$cap_current" -gt 0 ] && [ "$val" -gt "$cap_current" ]; then
-        val=$cap_current
+    local val_ma=$1 val ok=1
+    [ "$val_ma" -lt 0 ] && val_ma=0
+    if [ "$cap_current" -gt 0 ] && [ "$val_ma" -gt "$cap_current" ]; then
+        val_ma=$cap_current
     fi
-    val=$(( val / VOTABLE_DIV ))
+    val=$(( val_ma / VOTABLE_DIV ))
     case "$g_chgtype" in
         8)
             vset $VOT/PPS_CURR/force_val "$val" || ok=0
@@ -328,6 +561,7 @@ write_current() {
         write_fail=1
         return 1
     fi
+    last_written_ma=$val_ma
     return 0
 }
 # PPS 的 vbus 跟随 2×vbat（低 SOC 约 7–8V）；UFCS 低 SOC 约 7.3–7.7V、中高段 ~9–11V。
@@ -343,13 +577,12 @@ v_high_ok() {
 }
 set_cv_only() {
     if [ "$cv_only" = "1" ]; then
-        # 回滞解锁：高电流时端压被 IR 抬高会过早锁 CV，之后 EMERG 降流会把电压拉回，
-        # 若不解锁就一直"no raise"导致后 25% 极慢（实测 soc75 卡在 1.1A）
-        if [ "$g_vbat_mv" -lt $((eff_setpoint - 30)) ]; then
+        # 回滞解锁：高电流时端压被 IR 抬高可能过早锁 CV，降流后且 SOC 低于阈值且端压明显回落才解锁
+        if [ "$g_soc" -lt "$SOC_CV_ONLY" ] && [ "$g_vbat_mv" -lt $((eff_setpoint - 30)) ]; then
             cv_unlock_hits=$((cv_unlock_hits + 1))
             if [ "$cv_unlock_hits" -ge 10 ]; then
                 cv_only=0; cv_unlock_hits=0
-                log "CV_UNLATCH vbat=$g_vbat_mv < $((eff_setpoint - 30)) -> resume raise"
+                log "CV_UNLATCH soc=$g_soc < $SOC_CV_ONLY vbat=$g_vbat_mv < $((eff_setpoint - 30)) -> resume raise"
             fi
         else
             cv_unlock_hits=0
@@ -359,7 +592,7 @@ set_cv_only() {
     if [ "$g_soc" -ge "$SOC_CV_ONLY" ] || [ "$g_vbat_mv" -ge "$eff_vbat_cv_only" ]; then
         cv_only=1
         if [ "$engaged" = "1" ]; then
-            if [ "$target_current" -gt "$g_ibat_ma" ]; then
+            if [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 0 ] && [ "$target_current" -gt "$g_ibat_ma" ]; then
                 target_current=$g_ibat_ma
             fi
             if [ "$target_current" -gt "$cap_current" ]; then
@@ -368,9 +601,7 @@ set_cv_only() {
             if [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ]; then
                 target_current=300
             fi
-            write_current "$target_current"
-        fi
-        if [ "$engaged" = "1" ]; then
+            write_current "$target_current" || true
             log "CV_ONLY soc=$g_soc vbat=$g_vbat_mv target=$target_current (no raise)"
         else
             log "CV_ONLY soc=$g_soc vbat=$g_vbat_mv (no raise; initial target follows)"
@@ -379,94 +610,159 @@ set_cv_only() {
     fi
 }
 # ============================================================================
-# 智能温控闭环（外环）：把充电中的电池温度稳定在 THERMAL_TARGET
-#   输入 $1=batt_temp(0.1C) $2=cap_current $3=floor $4=target(0.1C)
-#   输出 $_th_ceil（交给电压环当做电流上限）
-# 与"高温交接"(ENGAGE_MAX_TEMP)完全解耦：这里只降流，不交出控制权。
-# 原理：电池热惯性 3~10 分钟，纯反馈必然过冲，因此用温升速率做"预测温度"提前收油门。
+# 智能温控闭环（外环）：按真实 dt_ms 与 45s 滑动窗口温升速率预测温度，温和调节电流上限
+#   输入 $1=batt_temp(0.1C) $2=cap_current $3=floor $4=target(0.1C) [$5=now_ms]
+#   输出 $_th_ceil（交给电压环当做电流上限）、$_th_pred（钳位后的预测温度）
+# 与“高温退回原厂”(ENGAGE_MAX_TEMP)完全解耦：这里仅调电流上限，不交出控制权。
 # ============================================================================
+thermal_reset_window() {
+    local t=$1 now_t=${2:-$(now_ms)}
+    is_int "$t" || return 0
+    thermal_last_ms=$now_t
+    _th_hist="${now_t}:${t}"
+    _th_hist_last_ms=$now_t
+    _th_pred=$t
+}
 thermal_step() {
-    local t=$1 cap=$2 floor=$3 target=$4
-    local d pred margin delta
-    local k_up=20 k_dn=60 pred_s=60 dead=3 up_max=300 dn_max=800
+    local t=$1 cap=$2 floor=$3 target=$4 now_t=${5:-$(now_ms)}
+    local dt_ms=0 pred pred_add=0 margin rate_ma_s=0 delta=0
+    local new_hist="" entry ts_e t_e ref_ts="" ref_t="" span_ms=0
+    # 温和积分增益：按真实秒归一化，匹配电池 3~10 分钟热惯性，杜绝短时砍半过冲
+    local k_up=8 k_dn=12 dead=3 up_max_s=120 dn_max_s=180
 
-    is_num "$t" || { _th_ceil=$cap; return 0; }
+    is_int "$t" || { _th_ceil=$cap; return 0; }
     is_num "$cap" || cap=0
-    [ "$cap" -le 0 ] && { _th_ceil=0; return 0; }
+    [ "$cap" -le 0 ] && { _th_ceil=0; _th_pred=$t; write_thermal_file; return 0; }
     is_num "$floor" || floor=910
     is_num "$target" || target=450
-    [ "$cap" -lt "$floor" ] && { _th_ceil=$cap; return 0; }
+    if [ "$cap" -lt "$floor" ]; then
+        _th_ceil=$cap
+        _th_pred=$t
+        write_thermal_file
+        return 0
+    fi
 
     if [ "$thermal_init" != "1" ]; then
         ith_cur=$cap
-        t_prev=$t
-        dt_ema=0
+        thermal_reset_window "$t" "$now_t"
         thermal_init=1
+    elif [ -z "$_th_hist" ]; then
+        # BUS_DROP 重接管保留 ith_cur，仅重置滑动窗口基准
+        thermal_reset_window "$t" "$now_t"
     fi
-    # 温升速率 EMA（单位 0.001 * 0.1C/s；约 32 拍窗口 ≈ 半分钟，抗 0.1C 量化噪声）
-    d=$(( (t - t_prev) * 1000 ))
-    # EMA 分档：升温用 /32 平滑（抗 0.1C 量化噪声）；
-    # 平台/回落用 /8 快速收敛。否则电流已经砍下去、温度因热惯性还没反应时，
-    # 预测值会长期虚高 -> 每拍都在降流 -> 26 秒内从 9100 砍到 4360（实测事故）。
-    if [ "$d" -le 0 ]; then
-        dt_ema=$(( dt_ema + (d - dt_ema) / 8 ))
+
+    # 滑动窗口采样（每 5s 记一个 ts:temp 点，窗口 45s，抗 0.1℃ 量化噪声且无非对称衰减偏置）
+    if [ $(( now_t - _th_hist_last_ms )) -ge 5000 ]; then
+        _th_hist="${_th_hist:+$_th_hist }${now_t}:${t}"
+        _th_hist_last_ms=$now_t
+    fi
+    # 裁剪超过 45s 的陈旧点，并取窗口内最早锚点 (ref_ts, ref_t)
+    for entry in $_th_hist; do
+        ts_e=${entry%%:*}
+        t_e=${entry#*:}
+        if [ $(( now_t - ts_e )) -le 45000 ]; then
+            new_hist="${new_hist:+$new_hist }${entry}"
+            if [ -z "$ref_ts" ]; then
+                ref_ts=$ts_e
+                ref_t=$t_e
+            fi
+        fi
+    done
+    if [ -z "$new_hist" ]; then
+        new_hist="${now_t}:${t}"
+        ref_ts=$now_t
+        ref_t=$t
+    fi
+    _th_hist=$new_hist
+
+    span_ms=$(( now_t - ref_ts ))
+    if [ "$span_ms" -ge 15000 ]; then
+        if [ "$span_ms" -lt 30000 ]; then
+            # 15~30s 预热期平滑阻尼，避免单次 0.1℃ 跳变被放大
+            pred_add=$(( (t - ref_t) * 45000 / 30000 ))
+        else
+            pred_add=$(( (t - ref_t) * 45000 / span_ms ))
+        fi
     else
-        dt_ema=$(( dt_ema + (d - dt_ema) / 32 ))
+        pred_add=0
     fi
-    t_prev=$t
-    # 预测温度(0.1C)：当前温度 + 平均温升速率 * 预测时域
-    pred=$(( t + dt_ema * pred_s / 1000 ))
-    # 防跑飞：60s 内预测升温最多 +1.5C。实测满流温升约 0.8C/min，
-    # 上限给到 1.5C 既保留提前收油门的能力，又不让陈旧速率把预测吹到 +2.3C。
-    [ "$pred" -gt $(( t + 15 )) ] && pred=$(( t + 15 ))
+    # 预测温升钳位 [-1.0℃, +1.5℃]
+    [ "$pred_add" -gt 15 ] && pred_add=15
+    [ "$pred_add" -lt -10 ] && pred_add=-10
+    pred=$(( t + pred_add ))
     _th_pred=$pred
-    margin=$(( target - pred ))
-    if [ "$margin" -gt "$dead" ]; then
-        delta=$(( margin * k_up ))
-    elif [ "$margin" -lt $(( 0 - dead )) ]; then
-        delta=$(( margin * k_dn ))
-    else
-        delta=0
+
+    dt_ms=$(( now_t - thermal_last_ms ))
+    thermal_last_ms=$now_t
+    if [ "$dt_ms" -gt 0 ]; then
+        [ "$dt_ms" -gt 5000 ] && dt_ms=5000
+        margin=$(( target - pred ))
+        if [ "$margin" -gt "$dead" ]; then
+            rate_ma_s=$(( margin * k_up ))
+            [ "$rate_ma_s" -gt "$up_max_s" ] && rate_ma_s=$up_max_s
+        elif [ "$margin" -lt $(( 0 - dead )) ]; then
+            rate_ma_s=$(( margin * k_dn ))
+            [ "$rate_ma_s" -lt $(( 0 - dn_max_s )) ] && rate_ma_s=$(( 0 - dn_max_s ))
+        else
+            rate_ma_s=0
+        fi
+        delta=$(( rate_ma_s * dt_ms / 1000 ))
+        if [ "$delta" -lt 0 ]; then
+            thermal_drop_ms=$now_t
+        fi
+        ith_cur=$(( ith_cur + delta ))
     fi
-    [ "$delta" -gt "$up_max" ] && delta=$up_max
-    [ "$delta" -lt $(( 0 - dn_max )) ] && delta=$(( 0 - dn_max ))
-    ith_cur=$(( ith_cur + delta ))
+
     [ "$ith_cur" -gt "$cap" ] && ith_cur=$cap
     [ "$ith_cur" -lt "$floor" ] && ith_cur=$floor
     _th_ceil=$ith_cur
-    _th_pred=$pred
+    write_thermal_file
 }
 
 set_initial_target() {
-    local ceiling
-    thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
-    ceiling=$_th_ceil
-    printf '%s %s %s %s\n' "$g_temp" "${_th_pred:-0}" "$ith_cur" "$ceiling" > "$MODDIR/logs/.thermal" 2>/dev/null
-    # 5V 握手期 ibat 只有几百 mA，直接拿来当目标会得到 1200 这种荒谬值。
-    if [ "$saw_high_v" = "1" ] && [ "$g_vbus_mv" -ge 6500 ]; then
+    local ceiling_init hi_v
+    thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET" "$now"
+    ceiling_init=$_th_ceil
+    ceiling=$ceiling_init
+    hi_v=$(high_v_mv)
+    # 高压已建立且处于净充电时直接跟随当前实测电流；低 VBUS 握手期避免用低电流误初始化
+    if [ "$g_vbus_mv" -ge "$hi_v" ] && [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 0 ]; then
         target_current=$g_ibat_ma
     else
-        target_current=${target_current:-0}
-        [ "$target_current" -lt 2000 ] && target_current=2000
+        target_current=0
     fi
-    [ "$cv_only" = "0" ] && [ "$target_current" -lt 2000 ] && target_current=2000
-    [ "$cv_only" = "1" ] && [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
+    if [ "$cv_only" = "0" ]; then
+        [ "$target_current" -lt 2000 ] && target_current=2000
+    else
+        [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
+    fi
     [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-    [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
+    [ "$target_current" -gt "$ceiling_init" ] && target_current=$ceiling_init
     [ "$target_current" -lt 0 ] && target_current=0
 }
 # Shared PID step: pid_step <dt_ms> -> updates target_current, sets _pid_adjust & _pid_write
 pid_step() {
-    local dt_s=$1 deriv p adjust next_curr
+    local dt_ms=$1 deriv p adjust next_curr int_step
     _pid_adjust=0
     _pid_write=0
-    [ "$dt_s" -le 0 ] && dt_s=1
+    [ "$dt_ms" -le 0 ] && dt_ms=1
     if [ "$error" -gt 0 ] && [ "$freeze_raise" = "0" ]; then
-        pid_integral=$(( pid_integral + error * dt_s / 1000 ))
-        [ "$pid_integral" -gt "$INTEGRAL_CLAMP" ] && pid_integral=$INTEGRAL_CLAMP
-        [ "$pid_integral" -lt "-$INTEGRAL_CLAMP" ] && pid_integral=-$INTEGRAL_CLAMP
+        pid_integral=$(( pid_integral + error * dt_ms / 1000 ))
+    elif [ "$error" -lt 0 ]; then
+        # 超出恒压点：先快速泄放正向积分，再按负误差回退，恢复 CV 死区主动减流能力
+        [ "$pid_integral" -gt 0 ] && pid_integral=$(( pid_integral / 4 ))
+        int_step=$(( error * dt_ms / 1000 ))
+        [ "$int_step" -eq 0 ] && int_step=-1
+        pid_integral=$(( pid_integral + int_step ))
+    elif [ "$error" -eq 0 ]; then
+        # 位于恒压点：积分温和回零
+        [ "$pid_integral" -gt 0 ] && pid_integral=$(( pid_integral * 3 / 4 ))
+        [ "$pid_integral" -lt 0 ] && pid_integral=$(( pid_integral * 3 / 4 ))
     fi
-    deriv=$(( (error - pid_last_error) * 10000 / dt_s ))
+    [ "$pid_integral" -gt "$INTEGRAL_CLAMP" ] && pid_integral=$INTEGRAL_CLAMP
+    [ "$pid_integral" -lt $(( 0 - INTEGRAL_CLAMP )) ] && pid_integral=$(( 0 - INTEGRAL_CLAMP ))
+
+    deriv=$(( (error - pid_last_error) * 10000 / dt_ms ))
     pid_last_error=$error
     p=$(( KP * error + KI * pid_integral + KD * deriv ))
     adjust=0
@@ -488,7 +784,7 @@ pid_step() {
         target_current=300
         [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
         [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-        _pid_write=1
+        [ "$target_current" != "$last_written_ma" ] && _pid_write=1
         return 0
     elif [ "$adjust" != "0" ]; then
         if [ "$adjust" -gt 0 ] && [ "${RAMP_COARSE_MA:-0}" -gt 0 ] && [ "$cap_current" -gt 0 ] \
@@ -509,28 +805,63 @@ pid_step() {
         [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
         [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
         [ "$target_current" -lt 0 ] && target_current=0
+        # 仅当钳位后目标相对上次实际写入值变化时刷写 sysfs，消除稳态无效刷写
+        [ "$target_current" != "$last_written_ma" ] && _pid_write=1
+    elif [ "$last_written_ma" -lt 0 ]; then
+        # 若此前（如 TIMER_RESET 撤票后）尚未重新下发电流票，即使 adjust=0 也需恢复写入
+        [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
+        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        [ "$target_current" -lt 0 ] && target_current=0
         _pid_write=1
     fi
 }
 timer_reset() {
-    local pulse_s poll=0 renego_ok=0
+    local pulse_ms pulse_s pulse_frac pulse_arg poll=0 renego_ok=0 now_end
     log "TIMER_RESET #$((timer_reset_count+1)) start type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma vbus=$g_vbus_mv"
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,TIMER_START"
+
+    # ① 触发前先撤 UFCS_CURR，避免带压重协商
+    vset $VOT/UFCS_CURR/force_active 0 || true
+    vset $VOT/UFCS_CURR/force_val 0 || true
+    last_written_ma=-1
+
+    # ② 若 VOOC_ENABLE=1，复位期间临时写 VOOC_DISABLE=1 防止双协议头被 CPA 仲裁成 SVOOC(14)
+    # 提前置位 vooc_temp_disabled=1，确保即使部分写失败也能被恢复路径还原
+    if [ "$VOOC_ENABLE" = "1" ]; then
+        vooc_temp_disabled=1
+        if set_disable_node VOOC_DISABLE 1; then
+            log "TIMER_RESET temp VOOC_DISABLE=1 (guard against SVOOC takeover)"
+        else
+            log "TIMER_RESET temp VOOC_DISABLE=1 partial/failed (will restore on exit)"
+        fi
+    fi
+
     if ! vset "$MMI" 0; then
         log "TIMER_RESET write0 failed"
         last_timer_reset_ms=$(now_ms)
-        mmi_restore
+        mmi_restore || true
+        restore_vooc_temp_disable
+        thermal_reset_window "$g_temp" "$last_timer_reset_ms"
         return 1
     fi
-    pulse_s=$((TIMER_RESET_PULSE_MS / 1000))
-    [ "$pulse_s" -lt 1 ] && pulse_s=2
+    pulse_ms=$TIMER_RESET_PULSE_MS
+    is_num "$pulse_ms" && [ "$pulse_ms" -ge 1000 ] || pulse_ms=2000
+    pulse_s=$((pulse_ms / 1000))
+    pulse_frac=$((pulse_ms % 1000))
+    if [ "$pulse_frac" -lt 10 ]; then
+        pulse_frac="00$pulse_frac"
+    elif [ "$pulse_frac" -lt 100 ]; then
+        pulse_frac="0$pulse_frac"
+    fi
+    pulse_arg="${pulse_s}.${pulse_frac}"
     if [ "$DRY_RUN" != "1" ]; then
-        sleep "$pulse_s"
+        sleep "$pulse_arg" 2>/dev/null || sleep "$pulse_s"
     fi
     if ! mmi_restore; then
         log "TIMER_RESET write1 failed -> retry"
         if ! mmi_restore; then
             log "TIMER_RESET write1 retry failed -> write_fail"
+            restore_vooc_temp_disable
             write_fail=1
             return 1
         fi
@@ -539,13 +870,22 @@ timer_reset() {
     last_timer_reset_ms=$(now_ms)
     saw_high_v=0
     renegotiate_until_ms=$((last_timer_reset_ms + 15000))
+    [ "$renegotiate_until_ms" -eq 0 ] && renegotiate_until_ms=1
     if [ "$DRY_RUN" != "1" ]; then
         while [ "$poll" -lt 12 ]; do
             sleep 1
             poll=$((poll + 1))
             if fetch; then
-                [ "$g_online" = "0" ] && break
+                if [ "$g_online" = "0" ]; then
+                    renegotiate_until_ms=0
+                    break
+                fi
                 case "$g_chgtype" in
+                    14)
+                        # 若仍被仲裁成 SVOOC(14)，立即中止轮询并清零重协商窗，让主循环当拍释放
+                        renegotiate_until_ms=0
+                        break
+                        ;;
                     8|15)
                         if v_high_ok; then
                             renego_ok=1
@@ -561,25 +901,42 @@ timer_reset() {
         renego_ok=1
         renegotiate_until_ms=0
     fi
-    if [ "$renego_ok" = "0" ] && [ "$g_online" = "1" ]; then
-        renegotiate_until_ms=$(( $(now_ms) + 8000 ))
+    # 恢复原协议开关（含 VOOC_DISABLE）
+    restore_vooc_temp_disable
+
+    now_end=$(now_ms)
+    if [ "$renego_ok" = "0" ] && [ "$g_online" = "1" ] && [ "$g_chgtype" != "14" ]; then
+        renegotiate_until_ms=$(( now_end + 8000 ))
+        [ "$renegotiate_until_ms" -eq 0 ] && renegotiate_until_ms=1
+    else
+        renegotiate_until_ms=0
     fi
-    last_timer_reset_ms=$(now_ms)
-    log "TIMER_RESET done pulse=${pulse_s}s poll=${poll}s renego=$renego_ok count=$timer_reset_count vbus=$g_vbus_mv type=$g_chgtype"
+    last_timer_reset_ms=$now_end
+    # 重置温控滑动窗口基准，避免断充冷却负温差砸穿温控
+    thermal_reset_window "$g_temp" "$now_end"
+    log "TIMER_RESET done pulse=${pulse_arg}s poll=${poll}s renego=$renego_ok count=$timer_reset_count vbus=$g_vbus_mv type=$g_chgtype"
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,TIMER_DONE"
     return 0
 }
 cleanup_done=0
 cleanup() {
-    cv_set full_hook 0 || true
+    clear_kernel_hooks
     full_hook_on=0
-    cv_set ladder_hook 0 || true
     ladder_hook_on=0
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
     log "CLEANUP"
-    release_all
-    mmi_restore
+    restore_vooc_temp_disable
+    if [ "$preserve_chg_disable" = "1" ]; then
+        release_all keep_chg_disable
+    else
+        release_all
+    fi
+    rm -f "$MODDIR/logs/.thermal" "$MODDIR/logs/.thermal.tmp.$$" \
+          "$MODDIR/logs/.state" "$MODDIR/logs/.state.tmp.$$" 2>/dev/null
+    _last_thermal_line=""
+    _last_state_line=""
+    conf_lock_force_release
     rm -rf "$LOCKD" 2>/dev/null
 }
 trap 'cleanup; exit 0' INT TERM HUP
@@ -608,11 +965,7 @@ if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "cvchg v1.5.0-ladder start DRY_RUN=$DRY_RUN setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
-# 启动时按 conf 恢复钩子节点：service.sh 会先清零内核节点，
-# 否则"满充票拦截/阶梯改写"在重启控制服务后会静默失效（且控制器只在充电中才重新打开）
-if [ "${FULL_HOOK_ENABLE:-0}" = "1" ]; then cv_set full_hook 1 >/dev/null 2>&1 && full_hook_on=1; fi
-if [ "${LADDER_HOOK_ENABLE:-0}" = "1" ]; then cv_set ladder_hook 1 >/dev/null 2>&1 && ladder_hook_on=1; fi
+log "cvchg v1.23.0 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""
@@ -628,37 +981,37 @@ log "STARTUP_CLEANUP stale forces"
 if [ "$_ht_active" = "0" ]; then
     high_temp_hold=1
     high_temp_logged=1
-    if is_num "$_init_temp" && [ "$_init_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
+    if is_int "$_init_temp" && [ "$_init_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
         ht_hold_set
     fi
     release_all
-    mmi_restore
     log "STARTUP_HIGH_TEMP_HOLD temp=${_init_temp:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP -> stock (protocol switches deferred)"
 elif ht_hold_exists; then
     ht_hold_clear
-    release_all
-    mmi_restore
-    apply_protocol_switches
+    release_and_sync_proto
     log "HIGH_TEMP_RESUME_STARTUP temp=${_init_temp:-NA} <= $ENGAGE_RESUME_TEMP ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE"
 else
-    release_all
-    mmi_restore
-    apply_protocol_switches
+    release_and_sync_proto
     log "PROTO_SWITCHES ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE (replug required after change)"
 fi
-# now_ms 正向性自检：本机 $(( )) 是 32 位，epoch 毫秒会溢出成负数，
-# 而"与 0 比较"的绝对时间门（如 renegotiate_until_ms）会因此恒假 ->
-# BUS_DROP / 定时器整段静默不执行（v1.4.2~v1.22.0 实际发生过 5 天）。
-_nowchk=$(now_ms)
-if [ -z "$_nowchk" ] || [ "$_nowchk" -lt 60000 ]; then
-    log "NOW_MS_SANITY_FAIL now=$_nowchk -> 时间门可能失效，请检查 now_ms 实现"
+# now_ms 差值单调性自检（兼容开机 >24.85 天 32 位回绕，绝不做绝对值 >0 判断）
+_now1=$(now_ms)
+sleep 0.05 2>/dev/null || sleep 1
+_now2=$(now_ms)
+_nowd=$(( _now2 - _now1 ))
+if ! is_ms_val "$_now1" || ! is_ms_val "$_now2" || [ "$_nowd" -lt 0 ] || [ "$_nowd" -gt 10000 ]; then
+    log "NOW_MS_SANITY_FAIL t1=$_now1 t2=$_now2 dt=$_nowd -> 时间基准异常"
+else
+    log "NOW_MS ok now=$_now2 dt=${_nowd}ms (开机毫秒)"
 fi
-log "NOW_MS ok now=$_nowchk (开机毫秒)"
+ladder_health_ms=$_now2
+last_drop_ms=$_now2
+write_state_file
 
 while true; do
     _tick=$(( ${_tick:-0} + 1 ))
     _tlog=0; { [ "$_tick" -le 5 ] || [ $(( _tick % 10 )) -eq 0 ]; } && _tlog=1
-    [ "$_tlog" = "1" ] && log "TICK $_tick phase=loop_enter online=$(cat /sys/class/power_supply/usb/online 2>/dev/null)"
+    [ "$_tlog" = "1" ] && { read_val "$USB_ONLINE_FILE"; log "TICK $_tick phase=loop_enter online=${_rv:-NA}"; }
     load_conf
     [ "$_tlog" = "1" ] && log "TICK $_tick phase=conf_loaded engaged=${engaged:-0} target=${target_current:-0}"
     if [ "$UFCS_ENABLE" != "$ufcs_last" ] || [ "$VOOC_ENABLE" != "$vooc_last" ] || [ "$PPS_ENABLE" != "$pps_last" ]; then
@@ -666,7 +1019,7 @@ while true; do
         vooc_last=$VOOC_ENABLE
         pps_last=$PPS_ENABLE
         if [ "$high_temp_hold" = "0" ]; then
-            apply_protocol_switches
+            apply_protocol_switches || true
             log "PROTO_SWITCHES changed ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE -> replug required"
         else
             log "PROTO_SWITCHES changed ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE during high_temp_hold (deferred)"
@@ -692,10 +1045,18 @@ while true; do
         fetch_fail=$((fetch_fail + 1))
         log "FETCH_FAIL x$fetch_fail"
         if [ "$fetch_fail" -ge 3 ]; then
-            log "FETCH_FAIL x3 -> release all & exit"
-            release_all
+            read_val "$USB_ONLINE_FILE"; _usb_on=$_rv
+            if [ "$failsafe_latched" = "1" ] && [ "$_usb_on" = "1" ]; then
+                log "FETCH_FAIL x3 (failsafe_latched=1 online=1) -> release keep_chg_disable & exit"
+                preserve_chg_disable=1
+                release_all keep_chg_disable
+            else
+                log "FETCH_FAIL x3 -> release all & exit"
+                release_all
+            fi
             exit 1
         fi
+        write_state_file
         sleep 2
         continue
     fi
@@ -703,46 +1064,29 @@ while true; do
     [ "$_tlog" = "1" ] && log "TICK $_tick phase=fetched type=${g_chgtype:-?} temp=${g_temp:-?} soc=${g_soc:-?} ibat=${g_ibat_ma:-?} vbat=${g_vbat_mv:-?}"
     update_cap
     compute_eff_thresholds
-    [ "$_tlog" = "1" ] && log "TICK $_tick phase=computed target=${target_current:-?} ceiling=${ceiling_ma:-?} engaged=${engaged:-0}"
-    # 心跳 + 钩子健康检查（每 60s 一次）
-    # 心跳改成【无条件】：之前它被 if ladder_hook_on=1 包着，
-    # 一旦钩子没开就完全看不到任何输出，无法判断"是健康检查没跑"还是"钩子没开"。
-    _nowh=$(now_ms)
-    if [ $(( _nowh - ${ladder_health_ms:-0} )) -ge 60000 ]; then
-        ladder_health_ms=$_nowh
-        _ps=$(cat /sys/module/cvchg/parameters/puc_stat 2>/dev/null)
-        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps]"
-        if [ "$ladder_hook_on" = "1" ]; then
-            ladder_health
-        fi
-    fi
-    # FULL_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 立刻把满充判定还给内核
-    if [ "$full_hook_on" = "1" ]; then
-        # 注意：这里**不再**用 vbat 触发。端压越限由 HARD_RED(冻升) / EMERG(降流) / FAILSAFE(锁存) 处理；
-        # 一旦在此处关钩子，内核满充票立刻生效 -> PPS 直接退 5V（实测 4565mV 就掉），属于自伤。
-        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
-            cv_set full_hook 0 || true
-            full_hook_on=0
-            log "FULL_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (kernel full-vote restored)"
-        fi
-    fi
-    # LADDER_HOOK 安全阀：温度超限 / 端压到顶 / 协议不再受控 -> 把阶梯表末档还给内核
-    if [ "$ladder_hook_on" = "1" ]; then
-        if [ "$g_temp" -ge "$FULL_HOOK_MAX_TEMP" ] || { [ "$g_chgtype" != "8" ] && [ "$g_chgtype" != "15" ]; }; then
-            cv_set ladder_hook 0 || true
-            ladder_hook_on=0
-            log "LADDER_HOOK off temp=$g_temp vbat=$g_vbat_mv type=$g_chgtype (ladder table restored)"
-        fi
-    fi
+    [ "$_tlog" = "1" ] && log "TICK $_tick phase=computed target=${target_current:-?} ceiling=${ceiling:-?} engaged=${engaged:-0}"
     if [ "$write_fail" = "1" ]; then
-        log "WRITE_FAIL -> release/exit"
-        release_all
+        read_val "$USB_ONLINE_FILE"; _usb_on=$_rv
+        if [ "$failsafe_latched" = "1" ] && [ "$_usb_on" = "1" ]; then
+            log "WRITE_FAIL (failsafe_latched=1 online=1) -> release keep_chg_disable & exit"
+            preserve_chg_disable=1
+            release_all keep_chg_disable
+        else
+            log "WRITE_FAIL -> release/exit"
+            release_all
+        fi
         exit 1
     fi
+    now=$(now_ms)
+    # 无条件 60s 心跳 + 钩子健康检查（基于差值，兼容 >24.85 天溢出）
+    if [ $(( now - ladder_health_ms )) -ge 60000 ]; then
+        ladder_health_ms=$now
+        read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
+        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps]"
+        ladder_health
+    fi
     if [ "$g_online" != "1" ]; then
-        # 区分"真拔线"与"协议掉线"：以 VBUS 是否存在（usb/online）为准。
-        # 第三方 PPS 头过热、或请求超过适配器 PDO 时，都会出现 wired_online=0 / type=0
-        # 但电缆仍插着（usb/online=1）的情况 —— 此时不能退出，否则要等 service 60s 才重启。
+        # 区分“真拔线”与“协议掉线”：以 VBUS 是否存在（usb/online）为准
         read_val "$USB_ONLINE_FILE"; _usb_on=$_rv
         if [ "$_usb_on" = "0" ] || [ -z "$_usb_on" ]; then
             if [ "$engaged" = "1" ]; then
@@ -756,72 +1100,62 @@ while true; do
             proto_lost_hits=$((proto_lost_hits + 1))
             log "PROTO_LOST type=$g_chgtype vbat=$g_vbat_mv ibat=$g_ibat_ma usb_online=1 hits=$proto_lost_hits -> wait re-negotiate (not exit)"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PROTO_LOST"
+        else
+            sync_kernel_hooks
         fi
+        write_state_file
         sleep 2
         continue
     fi
-    if [ "$done_full" = "1" ]; then
-        sleep 5
-        continue
-    fi
-    now=$(now_ms)
-    # 差值比较（绝对值比较在 now 为负时会恒真/恒假）：0 表示窗口未开启
-    if [ "$engaged" = "1" ] && [ "$renegotiate_until_ms" -ne 0 ] \
-       && [ $(( renegotiate_until_ms - now )) -gt 0 ]; then
-        case "$g_chgtype" in
-            8|15)
-                if [ "$cap_valid" != "1" ]; then
-                    sleep 1
-                    continue
-                fi
-                ;;
-            *)
-                sleep 1
-                continue
-                ;;
-        esac
-    fi
-    if [ "$last_chgtype" = "0" ]; then
-        last_chgtype=$g_chgtype
-    elif [ "$g_chgtype" != "$last_chgtype" ]; then
-        case "$last_chgtype" in
-            8)
-                vset $VOT/PPS_CURR/force_active 0
-                vset $VOT/PPS_CURR/force_val 0
-                ;;
-            15)
-                vset $VOT/UFCS_CURR/force_active 0
-                vset $VOT/UFCS_CURR/force_val 0
-                ;;
-        esac
-        # 记录协议切换（仅记录，不退档、不学习）
-        log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
-        last_chgtype=$g_chgtype
-        if [ "$engaged" = "1" ]; then
-            active_proto=$g_chgtype
-            case "$g_chgtype" in
-                8|15)
-                    [ "$cap_valid" = "1" ] && { write_current "$target_current" || continue; }
-                    ;;
-            esac
-        fi
-    fi
+
+    # ---- 安全最高优先级（绝不被重协商窗跳过）：FAILSAFE 锁存 / 实时过压 / 高温退回 ----
     if [ "$failsafe_latched" = "1" ]; then
+        sync_kernel_hooks
         if [ "$g_vbat_mv" -lt "$FAILSAFE_RECOVER_MV" ]; then
-            vset $VOT/CHG_DISABLE/force_val 0
-            vset $VOT/CHG_DISABLE/force_active 0
-            failsafe_latched=0
-            failsafe_hits=0
-            freeze_raise=0
-            pid_last_ms=$(now_ms)
-            log "FAILSAFE recover vbat=$g_vbat_mv"
+            if vset $VOT/CHG_DISABLE/force_active 0 && vset $VOT/CHG_DISABLE/force_val 0; then
+                failsafe_latched=0
+                failsafe_hits=0
+                freeze_raise=0
+                pid_last_ms=$(now_ms)
+                log "FAILSAFE recover vbat=$g_vbat_mv"
+            else
+                log "FAILSAFE recover write failed -> write_fail"
+                write_fail=1
+                continue
+            fi
         else
-            vset $VOT/CHG_DISABLE/force_val 1
-            vset $VOT/CHG_DISABLE/force_active 1
+            vset $VOT/CHG_DISABLE/force_val 1 || write_fail=1
+            vset $VOT/CHG_DISABLE/force_active 1 || write_fail=1
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE_HOLD"
+            write_state_file
             sleep 1
             continue
         fi
+    fi
+    # 实时电芯安全红线 FAILSAFE(4575mV)：即使处于重协商窗也立即响应
+    if [ "$engaged" = "1" ] && [ "$g_vbat_mv" -ge "$FAILSAFE" ]; then
+        failsafe_hits=$((failsafe_hits + 1))
+        [ "$target_current" -gt "$DERATE_FLOOR_MA" ] && target_current=$DERATE_FLOOR_MA
+        [ "$cap_current" -gt 0 ] && [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        if [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; then
+            write_current "$target_current" || true
+        fi
+        pid_integral=0
+        freeze_raise=1
+        log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
+        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
+        if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ] && [ "$failsafe_latched" = "0" ]; then
+            failsafe_latched=1
+            sync_kernel_hooks
+            vset $VOT/CHG_DISABLE/force_val 1 || write_fail=1
+            vset $VOT/CHG_DISABLE/force_active 1 || write_fail=1
+            log "FAILSAFE latch $failsafe_hits >= $FAILSAFE_HOLD_TICKS -> CHG_DISABLE (no release)"
+        fi
+        write_state_file
+        sleep 0.2
+        continue
+    else
+        failsafe_hits=0
     fi
     if [ "$g_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
         if [ "$engaged" = "1" ]; then
@@ -842,8 +1176,13 @@ while true; do
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_HOLD"
             release_all
             ht_hold_set
+        else
+            clear_kernel_hooks
+            full_hook_on=0
+            ladder_hook_on=0
         fi
         high_temp_hold=1
+        write_state_file
         sleep 5
         continue
     elif [ "$high_temp_hold" = "1" ]; then
@@ -852,24 +1191,122 @@ while true; do
             high_temp_hold=0
             high_temp_logged=0
             check_protocol_safety
-            apply_protocol_switches
+            apply_protocol_switches || true
             log "HIGH_TEMP_RESUME temp=$g_temp <= $ENGAGE_RESUME_TEMP ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE"
         else
             if [ "$engaged" = "1" ]; then
                 release_all
+            else
+                clear_kernel_hooks
+                full_hook_on=0
+                ladder_hook_on=0
             fi
+            write_state_file
             sleep 5
             continue
         fi
     fi
+
+    # 统一收口内核钩子（安全阀 + 配置热重载同步）
+    sync_kernel_hooks
+
+    # 充满终止态：SOC 掉回 < TERM_SOC - 5（相对滞回，默认 <95）时自动解除，重新允许接管
+    if [ "$done_full" = "1" ]; then
+        _res_soc=$(( TERM_SOC - 5 ))
+        if [ "$g_soc" -lt "$_res_soc" ]; then
+            done_full=0
+            term_hits=0
+            log "DONE_FULL_RESUME soc=$g_soc < $_res_soc (TERM_SOC=$TERM_SOC) -> re-allow engage"
+        else
+            write_state_file
+            sleep 5
+            continue
+        fi
+    fi
+
+    # 重协商窗口门控（位于所有安全检查之后；遇 SVOOC=14 立刻清零放行释放）
+    if [ "$engaged" = "1" ] && [ "$renegotiate_until_ms" -ne 0 ]; then
+        if [ $(( renegotiate_until_ms - now )) -le 0 ]; then
+            renegotiate_until_ms=0
+        elif [ "$g_chgtype" = "14" ]; then
+            renegotiate_until_ms=0
+        else
+            case "$g_chgtype" in
+                8|15)
+                    if [ "$cap_valid" != "1" ]; then
+                        write_state_file
+                        sleep 1
+                        continue
+                    fi
+                    ;;
+                *)
+                    write_state_file
+                    sleep 1
+                    continue
+                    ;;
+            esac
+        fi
+    fi
+
+    if [ "$last_chgtype" = "0" ]; then
+        last_chgtype=$g_chgtype
+    elif [ "$g_chgtype" != "$last_chgtype" ]; then
+        case "$last_chgtype" in
+            8)
+                vset $VOT/PPS_CURR/force_active 0 || write_fail=1
+                vset $VOT/PPS_CURR/force_val 0 || write_fail=1
+                ;;
+            15)
+                vset $VOT/UFCS_CURR/force_active 0 || write_fail=1
+                vset $VOT/UFCS_CURR/force_val 0 || write_fail=1
+                ;;
+        esac
+        log "PROTO_SWITCH $last_chgtype -> $g_chgtype; old CURR cleared"
+        last_chgtype=$g_chgtype
+        drop_lo_since_ms=0
+        last_written_ma=-1
+        if [ "$engaged" = "1" ]; then
+            active_proto=$g_chgtype
+            case "$g_chgtype" in
+                8|15)
+                    if [ "$cap_valid" = "1" ]; then
+                        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+                        write_current "$target_current" || continue
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+
+    # ---- drop_count 恢复（位于协议门控与 engaged=0 判定之前，确保熔断或 5V 驻留期均可恢复！）----
+    # 降温 >=3.0℃（相对 drop_temp_ref）或 SOC 前进 >=10 点 -> 清零；连续 5 分钟无新 drop -> 递减
+    if [ "$drop_count" -gt 0 ]; then
+        if [ $(( drop_temp_ref - g_temp )) -ge 30 ] || [ $(( g_soc - drop_soc_ref )) -ge 10 ]; then
+            log "DROP_RESET drop_count=$drop_count -> 0 (temp=$g_temp ref_t=$drop_temp_ref soc=$g_soc ref_soc=$drop_soc_ref)"
+            drop_count=0
+            drop_limit_logged=0
+            drop_soc_ref=$g_soc
+            drop_temp_ref=$g_temp
+            last_drop_ms=$now
+        elif [ $(( now - last_drop_ms )) -ge 300000 ]; then
+            drop_count=$(( drop_count - 1 ))
+            drop_limit_logged=0
+            last_drop_ms=$now
+            log "DROP_DECAY drop_count=$drop_count (no drop for 5min)"
+        fi
+    else
+        drop_soc_ref=$g_soc
+        drop_temp_ref=$g_temp
+    fi
+
     case "$g_chgtype" in
         8|15) : ;;
         *)
             if [ "$engaged" = "1" ]; then
                 log "unsupported protocol type=$g_chgtype -> release"
-                release_all
-                [ "$high_temp_hold" = "0" ] && apply_protocol_switches
+                release_and_sync_proto
             fi
+            write_state_file
             sleep 5
             continue
             ;;
@@ -877,31 +1314,36 @@ while true; do
     if [ "$cap_valid" != "1" ]; then
         if [ "$engaged" = "1" ]; then
             log "cap invalid -> release"
-            release_all
-            [ "$high_temp_hold" = "0" ] && apply_protocol_switches
+            release_and_sync_proto
         fi
+        write_state_file
         sleep 1
         continue
     fi
+
     if [ "$engaged" = "0" ]; then
         if ! v_high_ok; then
+            write_state_file
             sleep 2
             continue
         fi
-        if [ "$drop_count" -ge "$MAX_REENGAGE" ]; then
+        if [ "$drop_count" -gt 0 ] && [ "$drop_count" -ge "$MAX_REENGAGE" ]; then
             if [ "$drop_limit_logged" = "0" ]; then
                 log "drop limit reached $drop_count >= $MAX_REENGAGE, no engage"
                 drop_limit_logged=1
             fi
+            write_state_file
             sleep 5
             continue
         fi
         apply_forces
+        [ "$write_fail" = "1" ] && continue
         set_cv_only
         set_initial_target
         pid_integral=0
         pid_last_error=0
         pid_last_ms=$(now_ms)
+        last_written_ma=-1
         write_current "$target_current" || continue
         engaged=1
         active_proto=$g_chgtype
@@ -909,35 +1351,21 @@ while true; do
         saw_high_v=0
         freeze_raise=0
         failsafe_hits=0
+        drop_lo_since_ms=0
+        ladder_dead=0
         last_timer_reset_ms=$pid_last_ms
         if [ "$dropped_to_5v" = "1" ]; then
             dropped_to_5v=0
-# 温控积分不再清零：清零会让重接管后立刻回满功率 → 再降流 → 再掉压（正反馈）
-t_prev=0
-            log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv target=$target_current"
+            # 重接管保留温控积分 ith_cur，仅将滑动窗口基准重置为当前温度（无 t_prev=0 炸弹）
+            thermal_reset_window "$g_temp" "$pid_last_ms"
+            log "RE-ENGAGE drop=$drop_count max=$MAX_REENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ith=$ith_cur target=$target_current"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,REENGAGE"
         else
             log "ENGAGE type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma cap=$cap_current sp=$eff_setpoint cv=$cv_only target=$target_current"
         fi
-        if [ "$FULL_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } && [ "$full_hook_on" = "0" ]; then
-            if cv_set full_hook 1; then
-                full_hook_on=1
-                log "FULL_HOOK on type=$g_chgtype target=$FULL_HOOK_MV max_temp=$FULL_HOOK_MAX_TEMP (kernel full-vote suppressed)"
-            fi
-        fi
-        # 阶梯表钩子开关
-        # 阶梯末档改写：把三方 PPS/UFCS 曲线末档从 4500 抬到 SETPOINT+margin（默认 4570）
-        if [ "$LADDER_HOOK_ENABLE" = "1" ] && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } \
-           && [ "$eff_setpoint" -ge 4500 ] && [ "$ladder_hook_on" = "0" ]; then
-            if cv_set ladder_vbat "$LADDER_MV" && cv_set ladder_hook 1; then
-                ladder_hook_on=1
-                log "LADDER_HOOK on type=$g_chgtype last_level=$LADDER_MV setpoint=$eff_setpoint"
-                ladder_health
-            else
-                log "LADDER_HOOK on FAILED type=$g_chgtype（ko 缺 ladder_vbat/shift/ibus_floor 参数或写入失败）"
-            fi
-        fi
+        sync_kernel_hooks
     fi
+
     set_cv_only
     if [ "$cv_only" = "1" ] && [ "$g_ibat_ma" -le 10 ]; then
         zero_ibat_hits=$((zero_ibat_hits + 1))
@@ -948,39 +1376,29 @@ t_prev=0
     else
         zero_ibat_hits=0
     fi
-    # timer reset：每 TIMER_RESET_INTERVAL 秒、SOC<TIMER_RESET_SOC、仅 UFCS（禁止对 PPS 触发），
-    # mmi_charging_enable 0 -> pulse -> 1 后等待快速充电恢复，不误记 BUS_DROP。
-    if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] && [ "$g_vbat_mv" -lt $((eff_setpoint - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" = "15" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ]; then
-        if [ $(( $(now_ms) - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
+
+    # Timer Reset：仅 UFCS、非 CV、温控稳定（近 30s 无明显降流）、端压留有余量、SOC<上限、间隔达标
+    now=$(now_ms)
+    if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] \
+       && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] \
+       && [ "$g_vbat_mv" -lt $((eff_setpoint - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok \
+       && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" = "15" ] \
+       && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ] \
+       && { [ "$thermal_drop_ms" -eq 0 ] || [ $(( now - thermal_drop_ms )) -ge 30000 ]; }; then
+        if [ $(( now - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
             timer_reset
             pid_last_ms=$(now_ms)
+            write_state_file
             continue
         fi
     fi
+
     v_high_ok && saw_high_v=1
-    # FAILSAFE 对全协议保持电芯安全红线 $FAILSAFE(4575mV)，不降档到 PPS_SETPOINT。
-    if [ "$g_vbat_mv" -ge "$FAILSAFE" ]; then
-        failsafe_hits=$((failsafe_hits + 1))
-        [ "$target_current" -gt "$DERATE_FLOOR_MA" ] && target_current=$DERATE_FLOOR_MA
-        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-        write_current "$target_current" || continue
-        pid_integral=0
-        freeze_raise=1
-        log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
-        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
-        if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ] && [ "$failsafe_latched" = "0" ]; then
-            failsafe_latched=1
-            vset $VOT/CHG_DISABLE/force_val 1
-            vset $VOT/CHG_DISABLE/force_active 1
-            log "FAILSAFE latch $failsafe_hits >= $FAILSAFE_HOLD_TICKS -> CHG_DISABLE (no release)"
-        fi
-        sleep 0.2
-        continue
-    else
-        failsafe_hits=0
-    fi
-    thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET"
+
+    now=$(now_ms)
+    thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET" "$now"
     ceiling=$_th_ceil
+
     # HARD_RED 硬红线降流（端压到顶 -> 定点降 8%）
     if [ "$g_vbat_mv" -ge "$eff_hard_red" ]; then
         next_curr=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
@@ -994,6 +1412,7 @@ t_prev=0
         freeze_raise=1
         log "HARD_RED vbat=$g_vbat_mv red=$eff_hard_red -> target=$target_current (raise frozen)"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HARD_RED"
+        write_state_file
         sleep 0.5
         continue
     fi
@@ -1001,78 +1420,69 @@ t_prev=0
         freeze_raise=0
         log "unfreeze raise, vbat=$g_vbat_mv"
     fi
-    now=$(now_ms)
-    # ---- drop_count 恢复（C+A）：避免"一次抖动 -> 终身熔断" ----
-    # C: 工况变了就清零（温度回落到 目标-5℃ 以下，或 SOC 前进 >=10 点）
-    # A: 连续 5 分钟没有新 drop 则递减一格，缓慢恢复接管权
-    if [ "$drop_count" -gt 0 ]; then
-        if [ "$g_temp" -lt $(( THERMAL_TARGET - 50 )) ] || [ $(( g_soc - drop_soc_ref )) -ge 10 ]; then
-            log "DROP_RESET drop_count=$drop_count -> 0 (temp=$g_temp soc=$g_soc)"
-            drop_count=0
-            drop_limit_logged=0
-            drop_soc_ref=$g_soc
-            last_drop_ms=$now
-        elif [ $(( now - last_drop_ms )) -ge 300000 ]; then
-            drop_count=$(( drop_count - 1 ))
-            last_drop_ms=$now
-            log "DROP_DECAY drop_count=$drop_count (no drop for 5min)"
-        fi
-    else
-        drop_soc_ref=$g_soc
-    fi
+
+    # BUS_DROP 时间制防抖（连续低 VBUS >= 3500ms 才判掉 5V；非 CV <=1200mA 或 CV <=2000mA 尾段豁免，高流 CV 仍检测）
     drop_now=0
-    # 防抖：UFCS/PPS 重协商都会短暂经过 5V 基态（实测单采样、1-2s 自愈），
-    # 单拍判定会误判成"退出"，曾导致 3 次误判后永久放弃接管。
     if [ "$renegotiate_until_ms" -eq 0 ] || [ $(( renegotiate_until_ms - now )) -le 0 ]; then
+        renegotiate_until_ms=0
         _drop_lo=0
-        if [ "$g_chgtype" = "8" ]; then
-            [ "$g_vbus_mv" -lt 5500 ] && _drop_lo=1
-        else
-            [ "$g_vbus_mv" -lt 6000 ] && [ "$saw_high_v" = "1" ] && _drop_lo=1
+        if { [ "$cv_only" = "0" ] && [ "$target_current" -gt 1200 ]; } \
+           || { [ "$cv_only" = "1" ] && [ "$target_current" -gt 2000 ]; }; then
+            if [ "$g_chgtype" = "8" ]; then
+                [ "$g_vbus_mv" -lt 5500 ] && _drop_lo=1
+            else
+                [ "$g_vbus_mv" -lt 6000 ] && [ "$saw_high_v" = "1" ] && _drop_lo=1
+            fi
         fi
         if [ "$_drop_lo" = "1" ]; then
-            drop_hits=$(( ${drop_hits:-0} + 1 ))
-            [ "$drop_hits" -ge 3 ] && drop_now=1
+            if [ "$drop_lo_since_ms" -eq 0 ]; then
+                drop_lo_since_ms=$now
+            elif [ $(( now - drop_lo_since_ms )) -ge 3500 ]; then
+                drop_now=1
+            fi
         else
-            drop_hits=0
+            drop_lo_since_ms=0
         fi
     else
-        drop_hits=0
-        # 可观测性：门控关闭时每 60s 打一行，避免"功能静默不执行"再次查 5 天
-        if [ $(( now / 60000 )) -ne $(( ${_gate_log_ms:-0} / 60000 )) ]; then
+        drop_lo_since_ms=0
+        if [ "$_gate_log_ms" -eq 0 ] || [ $(( now - _gate_log_ms )) -ge 60000 ]; then
             _gate_log_ms=$now
             log "DROP_GATE closed now=$now until=$renegotiate_until_ms vbus=$g_vbus_mv"
         fi
     fi
     if [ "$drop_now" = "1" ] && [ "$dropped_to_5v" = "0" ]; then
-        drop_hits=0
-        dropped_to_5v=1
+        drop_lo_since_ms=0
         drop_count=$((drop_count + 1))
         last_drop_ms=$now
-        log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc vbus=$g_vbus_mv -> RELEASE_ALL"
+        drop_soc_ref=$g_soc
+        drop_temp_ref=$g_temp
+        log "BUS_DROP high->5V at type=$g_chgtype soc=$g_soc temp=$g_temp vbus=$g_vbus_mv count=$drop_count -> RELEASE_ALL(keep_thermal)"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,BUS_DROP"
-        release_all
-        [ "$high_temp_hold" = "0" ] && apply_protocol_switches
+        release_and_sync_proto keep_thermal
+        write_state_file
         sleep 2
         continue
     fi
-    if [ "$g_soc" -ge "$TERM_SOC" ] && [ "$g_ibat_ma" -le "$TERM_CURR" ]; then
+
+    if [ "$g_soc" -ge "$TERM_SOC" ] && [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -le "$TERM_CURR" ]; then
         term_hits=$((term_hits + 1))
         if [ "$term_hits" -ge "$TERM_COUNT" ]; then
             log "TERMINATE soc=$g_soc ibat=$g_ibat_ma -> release all"
             done_full=1
-            release_all
-            [ "$high_temp_hold" = "0" ] && apply_protocol_switches
+            release_and_sync_proto
+            write_state_file
             continue
         fi
     else
         term_hits=0
     fi
+
     if [ "$target_current" -gt "$ceiling" ]; then
         target_current=$ceiling
         write_current "$target_current" || continue
-        log "THERMAL t=$g_temp pred=$(( g_temp + dt_ema * 60 / 1000 )) tgt=$THERMAL_TARGET ith=$ith_cur ceiling=$ceiling target=$target_current"
+        log "THERMAL t=$g_temp pred=$_th_pred tgt=$THERMAL_TARGET ith=$ith_cur ceiling=$ceiling target=$target_current"
     fi
+
     now=$(now_ms)
     dt_ms=$(( now - pid_last_ms ))
     [ "$dt_ms" -le 0 ] && dt_ms=1
@@ -1092,6 +1502,7 @@ t_prev=0
         write_current "$target_current" || continue
         log "EMERG vbat=$g_vbat_mv vmax=$eff_volt_max exceed=$exceed mV step=$step_pct percent -> $target_current"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,EMERG"
+        write_state_file
         sleep 0.5
         continue
     fi
@@ -1099,6 +1510,7 @@ t_prev=0
     if [ "$_pid_write" = "1" ]; then
         write_current "$target_current" || continue
     fi
+    write_state_file
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,adj=$_pid_adjust err=$error int=$pid_integral"
     if [ "$g_vbat_mv" -ge "$eff_stop" ]; then
         sleep 0.2

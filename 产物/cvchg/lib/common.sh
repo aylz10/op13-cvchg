@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 恒压充电模块公共库 (POSIX sh / mksh / ash, zero-fork optimized)
+# 恒压充电模块公共库 (mksh / POSIX sh, 兼容 Android /system/bin/sh)
 # 用法: caller 先设置 MODDIR，再执行 `. "$MODDIR/lib/common.sh"`
 
 : "${MODDIR:=/data/adb/modules/cvchg}"
@@ -26,11 +26,92 @@ log_ts() {
     date '+%F %T'
 }
 
+# Unsigned integer check (<=9 digits to prevent 32-bit mksh signed comparison overflow)
 is_num() {
     case "$1" in
         ''|*[!0-9]*) return 1 ;;
-        *) return 0 ;;
+        *) [ "${#1}" -le 9 ] ;;
     esac
+}
+
+# Signed integer check (optional leading '-', <=9 digits)
+is_int() {
+    local _v=$1
+    case "$_v" in
+        -*) _v=${_v#-} ;;
+    esac
+    is_num "$_v"
+}
+
+# Re-entrant per-process mutex based on atomic mkdir ($MODDIR/logs/.conf.lock) + stale PID reclaim.
+# Serializes conf_update_keys, conf_write_default, clear_all_forces, and sync_protocol_disables across cvchg.sh & webui.sh.
+_CONF_LOCK_DEPTH=0
+
+conf_lock_acquire() {
+    local lockd="${CONF_LOCK_DIR:-$MODDIR/logs/.conf.lock}"
+    local parent=${lockd%/*} i=0 lp=""
+    if [ "${_CONF_LOCK_DEPTH:-0}" -gt 0 ]; then
+        _CONF_LOCK_DEPTH=$((_CONF_LOCK_DEPTH + 1))
+        return 0
+    fi
+    [ -n "$parent" ] && [ "$parent" != "$lockd" ] && mkdir -p "$parent" 2>/dev/null
+    while [ "$i" -lt 40 ]; do
+        if mkdir "$lockd" 2>/dev/null; then
+            printf '%s\n' "$$" > "$lockd/pid" 2>/dev/null
+            _CONF_LOCK_DEPTH=1
+            return 0
+        fi
+        if [ "$i" -ge 3 ]; then
+            lp=""
+            [ -r "$lockd/pid" ] && read -r lp < "$lockd/pid" 2>/dev/null
+            trim_str "$lp"; lp=$_ts
+            if [ -n "$lp" ]; then
+                if ! is_num "$lp" || ! kill -0 "$lp" 2>/dev/null; then
+                    if mv "$lockd" "$lockd.stale.$$" 2>/dev/null; then
+                        rm -rf "$lockd.stale.$$" 2>/dev/null
+                        continue
+                    fi
+                fi
+            elif [ "$i" -ge 15 ]; then
+                if mv "$lockd" "$lockd.stale.$$" 2>/dev/null; then
+                    rm -rf "$lockd.stale.$$" 2>/dev/null
+                    continue
+                fi
+            fi
+        fi
+        i=$((i + 1))
+        sleep 0.1 2>/dev/null || sleep 1
+    done
+    return 1
+}
+
+conf_lock_release() {
+    local lockd="${CONF_LOCK_DIR:-$MODDIR/logs/.conf.lock}" lp=""
+    if [ "${_CONF_LOCK_DEPTH:-0}" -le 0 ]; then
+        _CONF_LOCK_DEPTH=0
+        return 0
+    fi
+    _CONF_LOCK_DEPTH=$((_CONF_LOCK_DEPTH - 1))
+    [ "$_CONF_LOCK_DEPTH" -gt 0 ] && return 0
+    [ -r "$lockd/pid" ] && read -r lp < "$lockd/pid" 2>/dev/null
+    trim_str "$lp"; lp=$_ts
+    if [ "$lp" = "$$" ]; then
+        rm -rf "$lockd" 2>/dev/null
+    fi
+    return 0
+}
+
+# Unconditional lock release for signal/EXIT traps (resets re-entry depth to 0;
+# removes lock directory ONLY when $lockd/pid matches $$).
+conf_lock_force_release() {
+    local lockd="${CONF_LOCK_DIR:-$MODDIR/logs/.conf.lock}" lp=""
+    _CONF_LOCK_DEPTH=0
+    [ -r "$lockd/pid" ] && read -r lp < "$lockd/pid" 2>/dev/null
+    trim_str "$lp"; lp=$_ts
+    if [ "$lp" = "$$" ]; then
+        rm -rf "$lockd" 2>/dev/null
+    fi
+    return 0
 }
 
 # Zero-fork whitespace trim into global $_ts
@@ -64,10 +145,29 @@ cvchg_armed() {
 }
 
 cv_set() {
-    local p="$CVCHG_PARAM_DIR/$1"
+    local p="$CVCHG_PARAM_DIR/$1" want="$2" got="" _raw=""
     [ "$DRY_RUN" = "1" ] && return 0
     [ -w "$p" ] || return 1
-    echo "$2" > "$p" 2>/dev/null
+    echo "$want" > "$p" 2>/dev/null || return 1
+    if { read -r _raw < "$p"; } 2>/dev/null; then
+        trim_str "$_raw"; got=$_ts
+        case "$got" in
+            Y|y) got=1 ;;
+            N|n) got=0 ;;
+        esac
+        [ "$got" = "$want" ] || return 1
+    fi
+    return 0
+}
+
+# Unconditionally disable kernel full_hook & ladder_hook when parameter nodes exist.
+clear_kernel_hooks() {
+    local p
+    [ "$DRY_RUN" = "1" ] && return 0
+    for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook"; do
+        [ -e "$p" ] && echo 0 > "$p" 2>/dev/null || true
+    done
+    return 0
 }
 
 vset() {
@@ -82,21 +182,22 @@ vset() {
 }
 
 set_disable_node() {
-    local n=$1 v=$2
+    local n=$1 v=$2 expect_act=0 rc=0
     [ "$DRY_RUN" = "1" ] && return 0
-    [ -e "$VOT/$n/force_val" ] || return 1
+    [ -e "$VOT/$n/force_val" ] && [ -e "$VOT/$n/force_active" ] || return 1
+    [ "$v" = "1" ] && expect_act=1
+    conf_lock_acquire || return 1
     chmod 0644 "$VOT/$n/force_active" "$VOT/$n/force_val" 2>/dev/null
     echo 0 > "$VOT/$n/force_active" 2>/dev/null
     echo "$v" > "$VOT/$n/force_val" 2>/dev/null
-    if [ "$v" = "1" ]; then
-        echo 1 > "$VOT/$n/force_active" 2>/dev/null
-    else
-        echo 0 > "$VOT/$n/force_active" 2>/dev/null
-    fi
+    echo "$expect_act" > "$VOT/$n/force_active" 2>/dev/null
     chmod 0444 "$VOT/$n/force_active" "$VOT/$n/force_val" 2>/dev/null
     read_val "$VOT/$n/force_val"
-    [ "$_rv" = "$v" ] || return 1
-    return 0
+    [ "$_rv" = "$v" ] || rc=1
+    read_val "$VOT/$n/force_active"
+    [ "$_rv" = "$expect_act" ] || rc=1
+    conf_lock_release
+    return $rc
 }
 
 mmi_restore() {
@@ -109,10 +210,13 @@ mmi_restore() {
 
 # Clear active module votables AND defensively clear legacy/stock handover votables
 # so neither in-place upgrades nor external overrides leave stock charging blocked.
+# Optional $1="keep_chg_disable": skip clearing CHG_DISABLE (preserve FAILSAFE latch).
 clear_all_forces() {
-    local v
+    local mode=${1:-} v _locked=0
     [ "$DRY_RUN" = "1" ] && return 0
+    conf_lock_acquire && _locked=1
     for v in $VOT_NODES $STOCK_HANDOVER_NODES; do
+        [ "$mode" = "keep_chg_disable" ] && [ "$v" = "CHG_DISABLE" ] && continue
         if [ -e "$VOT/$v/force_val" ] || [ -e "$VOT/$v/force_active" ]; then
             chmod 0644 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
             echo 0 > "$VOT/$v/force_active" 2>/dev/null
@@ -120,23 +224,28 @@ clear_all_forces() {
             chmod 0444 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
         fi
     done
+    [ "$_locked" = "1" ] && conf_lock_release
     mmi_restore || true
 }
 
 # Usage: sync_protocol_disables <ufcs_enable> [vooc_enable] [pps_enable]
 # Controls UFCS_DISABLE, VOOC_DISABLE, PPS_DISABLE (0 -> disable=1, else disable=0).
-# Never writes PPS_BOOT or non-existent PD_DISABLE/QC_DISABLE.
+# Serialized with conf_lock_acquire to prevent concurrent chmod 0644/0444 races.
 sync_protocol_disables() {
-    local ufcs_en=${1:-1} vooc_en=${2:-1} pps_en=${3:-1} pair node val
+    local ufcs_en=${1:-1} vooc_en=${2:-1} pps_en=${3:-1} pair node val rc=0
+    [ "$DRY_RUN" = "1" ] && return 0
+    conf_lock_acquire || return 1
     for pair in "UFCS_DISABLE:$ufcs_en" "VOOC_DISABLE:$vooc_en" "PPS_DISABLE:$pps_en"; do
         node=${pair%%:*}
         val=${pair#*:}
         if [ "$val" = "0" ]; then
-            set_disable_node "$node" 1 || true
+            set_disable_node "$node" 1 || rc=1
         else
-            set_disable_node "$node" 0 || true
+            set_disable_node "$node" 0 || rc=1
         fi
     done
+    conf_lock_release
+    return $rc
 }
 
 # Fail-closed guard: only prevents disabling all 3 fast-charge protocols simultaneously.
@@ -152,7 +261,7 @@ enforce_protocol_safety() {
 # Usage: proto_max_cap <chgtype> [cap_max] [pps_cap_max] -> sets $_proto_max_cap
 proto_max_cap() {
     local chgtype=$1 cap_max=${2:-$CAP_MAX} pps_cap_max=${3:-$PPS_CAP_MAX}
-    is_num "$cap_max" || cap_max=12500
+    is_num "$cap_max" || cap_max=13700
     is_num "$pps_cap_max" || pps_cap_max=5000
     _proto_max_cap=$cap_max
     case "$chgtype" in
@@ -167,9 +276,8 @@ proto_max_cap() {
 
 # Usage: cap_for_proto <chgtype> <adp_mw> <cpa_mw> [cap_max] [pps_cap_max]
 # Sets $_proto_max_cap, $_proto_pow, $_proto_cap; returns 0 if power>0 & cap>0 else 1.
-# Guardrail: for UFCS(15) when min(adp_mw, cpa_mw) <= 100000 mW (stock 100W DTBO),
-# caps $_cap <= 9100 mA to avoid triggering kernel IBAT_OVER_VOTER/IBUS_OVER_VOTER;
-# when > 100000 mW (150W DTBO/unlocked), allows up to min(CAP_MAX, UFCS_CAP_MAX) (13636 mA @ 150W).
+# Guardrail: for UFCS(15), dynamically clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
+# >100W: votes >9100 mA to avoid stale 100W DT caps) and hard-caps at UFCS_CAP_MAX (13700 mA).
 cap_for_proto() {
     local chgtype=$1 a=$2 c=$3 cap_max=${4:-$CAP_MAX} pps_cap_max=${5:-$PPS_CAP_MAX} p cap
     proto_max_cap "$chgtype" "$cap_max" "$pps_cap_max"
@@ -182,9 +290,8 @@ cap_for_proto() {
     cap_from_power "$p"
     cap=$_cap
     [ "$cap" -gt "$_proto_max_cap" ] && cap=$_proto_max_cap
-    # UFCS：以适配器自报能力为上限（v1.8.2）。ADAPTER_IMAX_VOTER 由内核按充电头 PDO 投票；
-    # 请求超过它会让 UFCS 栈直接掉协议（实测 100W 头设 9150 → 2 秒内 type 变 0），
-    # 所以必须"插什么头就多少"，而不是写死。最后再压一道 13700 绝对硬上限。
+    # UFCS：以适配器自报能力为上限（ADAPTER_IMAX_VOTER 由内核按充电头 PDO 投票）；
+    # 请求超过它会让 UFCS 栈直接掉协议，最后再压一道 13700 mA 硬上限。
     if [ "$chgtype" = "15" ]; then
         read_adapter_imax
         if [ "$p" -le 100000 ]; then
@@ -201,7 +308,6 @@ cap_for_proto() {
     [ "$cap" -gt 0 ]
 }
 
-# Power (mW) -> strictly monotonic 11V-bus current cap (mA) into global $_cap
 # 读 UFCS 适配器自报电流上限（ADAPTER_IMAX_VOTER 当前值）；零 fork，逐行读
 read_adapter_imax() {
     local l
@@ -216,6 +322,7 @@ read_adapter_imax() {
     return 0
 }
 
+# Power (mW) -> strictly monotonic 11V-bus current cap (mA) into global $_cap
 cap_from_power() {
     local mw=$1 w
     is_num "$mw" || { _cap=0; return 0; }
@@ -244,7 +351,7 @@ cap_from_power() {
     esac
 }
 
-# Parse battery_log_head + battery_log_content into global $_blog (17 pipe-separated fields)
+# Parse battery_log_head + battery_log_content into global $_blog (18 pipe-separated fields)
 read_battery_log() {
     _blog=""
     [ -f "$HEADFILE" ] && [ -f "$CONTENTFILE" ] || return 1
@@ -288,7 +395,7 @@ read_batt_temp() {
     IFS='|' read -r _f1 _f2 _f3 _f4 _batt_temp _rest <<EOF
 $_blog
 EOF
-    is_num "$_batt_temp" || { _batt_temp=""; return 1; }
+    is_int "$_batt_temp" || { _batt_temp=""; return 1; }
     return 0
 }
 
@@ -319,7 +426,7 @@ ht_hold_is_active() {
             t=""
         fi
     fi
-    if is_num "$t"; then
+    if is_int "$t"; then
         [ "$t" -ge "$max_t" ] && return 0
         ht_hold_exists && [ "$t" -gt "$res_t" ] && return 0
         return 1
@@ -348,7 +455,6 @@ conf_set_defaults() {
     HARD_RED=4570
     FAILSAFE=4575
     FULL_HOOK_ENABLE=0
-    FULL_HOOK_MV=4560
     FULL_HOOK_MAX_TEMP=500
     LADDER_HOOK_ENABLE=1
     LADDER_MV_MARGIN=10
@@ -374,11 +480,10 @@ conf_set_defaults() {
     VOTABLE_DIV=${DEFAULT_VOTABLE_DIV:-1}
 }
 
-# Assign one of the 40 supported cvchg.conf keys after type validation.
-# Sets _conf_is_curve=1 for curve overrides; on error sets _conf_err_code & _conf_err_detail.
+# Assign one of the 42 supported cvchg.conf keys after type validation.
+# On error sets _conf_err_code & _conf_err_detail.
 conf_set_var() {
     local k=$1 v=$2
-    _conf_is_curve=0
     _conf_err_code=""
     _conf_err_detail=""
     case "$k" in
@@ -389,13 +494,7 @@ conf_set_var() {
                 *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
             esac
             ;;
-        DERATE_FLOOR_MA)
-            is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
-            eval "$k=$v"
-            _conf_is_curve=1
-            return 0
-            ;;
-        ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|THERMAL_TARGET|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MV|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        THERMAL_TARGET|DERATE_FLOOR_MA|ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -409,7 +508,7 @@ conf_set_var() {
 }
 
 conf_parse_file() {
-    local f=$1 k v ov_tlo="" ov_tmid="" ov_thi="" ov_istar="" ov_floor=""
+    local f=$1 k v
     conf_set_defaults
     if [ -n "$f" ] && [ -f "$f" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
@@ -418,13 +517,12 @@ conf_parse_file() {
             [ -n "$k" ] || continue
             v=${v%%#*}
             trim_str "$v"; v=$_ts
-            case "$k" in
-                *) conf_set_var "$k" "$v" || true ;;
-            esac
+            conf_set_var "$k" "$v" || true
         done < "$f"
     fi
 
     [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ] && THERMAL_TARGET=450
+    if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then DERATE_FLOOR_MA=910; fi
 
     [ "$ENGAGE_MAX_TEMP" -gt 500 ] && ENGAGE_MAX_TEMP=500
     [ "$ENGAGE_MAX_TEMP" -lt 350 ] && ENGAGE_MAX_TEMP=500
@@ -454,14 +552,12 @@ conf_parse_file() {
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
     if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=$SETPOINT; fi
     if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=10; fi
-    # 0 = auto（关闭静态钳位，交由运行期塌陷闭环）；2000..5000 = 静态硬顶
-    if [ "$FULL_HOOK_MV" -lt 4400 ] || [ "$FULL_HOOK_MV" -gt 4600 ]; then FULL_HOOK_MV=4560; fi
     if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 500 ]; then FULL_HOOK_MAX_TEMP=500; fi
     if [ "$RAMP_COARSE_MA" -lt 0 ] || [ "$RAMP_COARSE_MA" -gt 2000 ]; then RAMP_COARSE_MA=500; fi
     if [ "$RAMP_COARSE_BELOW_PCT" -lt 0 ] || [ "$RAMP_COARSE_BELOW_PCT" -gt 100 ]; then RAMP_COARSE_BELOW_PCT=85; fi
 
-    # 跨键规则（必须在整份 conf 解析完之后执行，避免键序影响）
-    #  a) FV_MAX(框架满充点) 必须 >= 模块恒压目标，否则框架会在 SETPOINT 之下先判满（基线 bug）
+    # 跨键兜底规则（兼容手改 conf；WebUI 写入侧由 conf_validate_vars 显式报错拦截）
+    #  a) FV_MAX(框架满充点) 必须 >= 模块恒压目标，否则框架会在 SETPOINT 之下提前判满
     if [ "$FV_TARGET" -lt "$SETPOINT" ]; then FV_TARGET=$SETPOINT; fi
     #  b) 阶梯钩子关闭时三方 PPS 的 DT 末档(4500)仍在：目标压回 4480，避免撞 4500 掉压
     if [ "$LADDER_HOOK_ENABLE" != "1" ] && [ "$PPS_SETPOINT" -gt 4490 ]; then PPS_SETPOINT=4480; fi
@@ -484,7 +580,7 @@ conf_parse_file() {
     return 0
 }
 
-# Strictly validate loaded 40 config variables without mutating them.
+# Strictly validate loaded 42 config variables without mutating them.
 # Returns 0 on success; on failure returns 1 and sets $_conf_err_code / $_conf_err_detail.
 conf_validate_vars() {
     _conf_err_code=""
@@ -508,7 +604,15 @@ conf_validate_vars() {
     fi
     case "$TIMER_RESET_ENABLE" in
         0|1) ;;
-        *) _conf_err_code=invalid_value; _conf_err_detail=TIMER_RESET; return 1 ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=TIMER_RESET_ENABLE; return 1 ;;
+    esac
+    case "$FULL_HOOK_ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=FULL_HOOK_ENABLE; return 1 ;;
+    esac
+    case "$LADDER_HOOK_ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=LADDER_HOOK_ENABLE; return 1 ;;
     esac
 
     if ! is_num "$THERMAL_TARGET" || [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ]; then
@@ -521,6 +625,9 @@ conf_validate_vars() {
        [ "$ENGAGE_MAX_TEMP" -lt 350 ] || [ "$ENGAGE_MAX_TEMP" -gt 500 ] || \
        [ "$ENGAGE_RESUME_TEMP" -lt 300 ] || [ "$ENGAGE_RESUME_TEMP" -ge "$ENGAGE_MAX_TEMP" ]; then
         _conf_err_code=invalid_temp_bounds; _conf_err_detail=ENGAGE_TEMP; return 1
+    fi
+    if ! is_num "$FULL_HOOK_MAX_TEMP" || [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 500 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=FULL_HOOK_MAX_TEMP; return 1
     fi
 
     if ! is_num "$CAP_MAX" || [ "$CAP_MAX" -lt 500 ] || [ "$CAP_MAX" -gt 13700 ]; then
@@ -538,6 +645,9 @@ conf_validate_vars() {
     fi
     if ! is_num "$PPS_SETPOINT" || [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4590 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=PPS_SETPOINT; return 1
+    fi
+    if [ "$LADDER_HOOK_ENABLE" != "1" ] && [ "$PPS_SETPOINT" -gt 4490 ]; then
+        _conf_err_code=pps_sp_needs_ladder; _conf_err_detail=PPS_SETPOINT; return 1
     fi
     if ! is_num "$VOLT_MAX" || [ "$VOLT_MAX" -lt "$SETPOINT" ] || [ "$VOLT_MAX" -gt 4600 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=VOLT_MAX; return 1
@@ -566,6 +676,9 @@ conf_validate_vars() {
     if ! is_num "$FV_TARGET" || [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=FV_TARGET; return 1
     fi
+    if [ "$FV_TARGET" -lt "$SETPOINT" ]; then
+        _conf_err_code=fv_lt_setpoint; _conf_err_detail=FV_TARGET; return 1
+    fi
     if ! is_num "$TIMER_RESET_INTERVAL" || ! is_num "$TIMER_RESET_SOC" || ! is_num "$TIMER_RESET_MAX" || \
        ! is_num "$TIMER_RESET_PULSE_MS" || ! is_num "$TIMER_RESET_VBAT_MARGIN" || \
        [ "$TIMER_RESET_INTERVAL" -lt 30 ] || [ "$TIMER_RESET_INTERVAL" -gt 3600 ] || \
@@ -588,6 +701,12 @@ conf_validate_vars() {
        [ "$TERM_COUNT" -lt 1 ] || [ "$TERM_COUNT" -gt 10 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=TERM; return 1
     fi
+    if ! is_num "$RAMP_COARSE_MA" || [ "$RAMP_COARSE_MA" -lt 0 ] || [ "$RAMP_COARSE_MA" -gt 2000 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=RAMP_COARSE_MA; return 1
+    fi
+    if ! is_num "$RAMP_COARSE_BELOW_PCT" || [ "$RAMP_COARSE_BELOW_PCT" -lt 0 ] || [ "$RAMP_COARSE_BELOW_PCT" -gt 100 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=RAMP_COARSE_BELOW_PCT; return 1
+    fi
     if ! is_num "$GAUGE_RATE" || ! is_num "$VOTABLE_DIV" || \
        [ "$GAUGE_RATE" -lt 100 ] || [ "$GAUGE_RATE" -gt 1000 ] || \
        [ "$VOTABLE_DIV" -lt 1 ] || [ "$VOTABLE_DIV" -gt 10 ]; then
@@ -597,11 +716,12 @@ conf_validate_vars() {
 }
 
 # Atomic in-place updater for cvchg.conf: preserves comments, blank lines,
-# formatting, unknown keys, and untouched keys.
+# formatting, unknown keys, and untouched keys. Serialized via conf_lock_acquire.
 # Args: "KEY=VAL" sets active line; "!KEY=VAL" comments out line as "# KEY=VAL".
 conf_update_keys() {
     [ $# -gt 0 ] || return 0
-    local dst=${CONF:-$MODDIR/cvchg.conf} src tmp arg payload=""
+    local dst=${CONF:-$MODDIR/cvchg.conf} src tmp arg payload="" rc=0
+    conf_lock_acquire || return 1
     src=$dst
     tmp="$dst.tmp.$$"
     [ -f "$src" ] || src="/dev/null"
@@ -613,7 +733,7 @@ conf_update_keys() {
 " ;;
         esac
     done
-    _CONF_PATCH="$payload" awk '
+    if ! _CONF_PATCH="$payload" awk '
 function ltrim(s) {
     sub(/^[[:space:]]+/, "", s)
     return s
@@ -717,21 +837,29 @@ END {
         }
     }
 }
-' "$src" > "$tmp" || { rm -f "$tmp"; return 1; }
-    [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
-    chmod 0644 "$tmp" 2>/dev/null
-    mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
-    return 0
+' "$src" > "$tmp" || [ ! -s "$tmp" ]; then
+        rm -f "$tmp"
+        rc=1
+    else
+        chmod 0644 "$tmp" 2>/dev/null
+        if ! mv -f "$tmp" "$dst"; then
+            rm -f "$tmp"
+            rc=1
+        fi
+    fi
+    conf_lock_release
+    return $rc
 }
 
-# Write the canonical 40-key default cvchg.conf atomically to [file].
+# Write the canonical 42-key default cvchg.conf atomically to [file].
 conf_write_default() {
-    local dst=${1:-${CONF:-$MODDIR/cvchg.conf}} tmp
+    local dst=${1:-${CONF:-$MODDIR/cvchg.conf}} tmp rc=0
+    conf_lock_acquire || return 1
     tmp="$dst.tmp.$$"
-    cat <<'EOF' > "$tmp" || { rm -f "$tmp"; return 1; }
-# cvchg v1.4.2-timer 配置（service.sh 会把它作为 CONF 传给 cvchg.sh）
-# 说明：仅支持 UFCS(15) 与 PPS(8) 恒压/折线调流；SVOOC(14) 激活时仍旁路交还原厂固件控制。
-# 修改后通常 2~5s 热重载生效（通过 WebUI 保存也会自动通知或更新）；
+    if ! cat <<'EOF' > "$tmp"; then
+# cvchg 配置（service.sh 会将其作为 CONF 传给 cvchg.sh）
+# 说明：仅接管 UFCS(15) 与 PPS(8) 恒压/闭环温控调流；SVOOC(14) 激活时旁路交还原厂控制。
+# 修改后通常 1~2s 热重载生效（通过 WebUI 保存自动同步）；
 # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。
 
 THERMAL_TARGET=450
@@ -742,42 +870,51 @@ SOC_CV_ONLY=85
 VBAT_CV_ONLY=4560
 FAILSAFE_HOLD_TICKS=3
 
-# ---- 智能温控（闭环）：把充电中的电池温度稳定在 THERMAL_TARGET ----
-# 控制器实时读取 batt_temp 与温升速率，用"预测温度"提前收放电流，代替原来固定的降流折线。
-# THERMAL_TARGET=450  目标温度 0.1°C（450=45.0°C；范围 300~500）
-# DERATE_FLOOR_MA=910 温控允许的最低电流（下限保护）
+# ---- 智能温控（闭环）：将充电中的电池温度稳定在 THERMAL_TARGET ----
+# 按滑动窗口归一化温升速率计算预测温度，温和提前收放电流上限（不交出控制权）。
+# THERMAL_TARGET=450   # 目标温度（0.1°C；450=45.0°C；范围 300..500）
+# DERATE_FLOOR_MA=910  # 温控允许的最低电流上限（mA；范围 300..2000）
 
 # ---- 50°C 高温退回原厂（滞回窗口；单位 0.1°C）----
 # ENGAGE_MAX_TEMP=500
 # ENGAGE_RESUME_TEMP=480
 
 # ---- 协议电流上限 & 重接管（CAP_MAX 全局 500..13700；PPS<=PPS_CAP_MAX）----
-# UFCS 在原厂 100W DTBO（实测功率 <=100W）下自动限制 <=9100 mA；
-# 若已刷入 150W DTBO 或解锁驱动使实测功率 >100W，可按功率升至 min(CAP_MAX, 13700)（150W 约 13636 mA ≈ 电池端 124W）。
+# UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（100W 头约 9100 mA，150W 头可达 13636 mA）。
 # CAP_MAX=13700
 # PPS_CAP_MAX=5000
 # MAX_REENGAGE=3
 
-# ---- 恒压目标与过压保护（mV；PPS 专用目标 4480，Failsafe 维持 4575）----
+# ---- 恒压目标与过压保护（单芯 mV；2S 电池整包功率 = 2 * 单芯）----
 # SETPOINT=4560
-# PPS_SETPOINT=4560      # 三方 PPS 目标（LADDER_HOOK_ENABLE=0 时自动降为 4480）
+# PPS_SETPOINT=4560      # 三方 PPS 目标（开启 LADDER_HOOK_ENABLE=1 时可达 4560；关闭时须 <=4490）
 # VOLT_MAX=4565
 # WARN_ZONE=4500
 # STOP_ZONE=4530
 # HARD_RED=4570
 # FAILSAFE=4575
 # FAILSAFE_RECOVER_MV=4200
-# FV_TARGET=4560          # FV_MAX 写入值；自动对齐到 >= SETPOINT
-# LADDER_HOOK_ENABLE=1    # 1=改写三方 PPS/UFCS 阶梯末档 target_vbat（默认 1）
-# LADDER_MV_MARGIN=10     # 末档 = SETPOINT + margin（默认 4570mV）
+# FV_TARGET=4560         # FV_MAX 写入值（必须 >= SETPOINT）
+
+# ---- 内核钩子（需 cvchg.ko；仅 ENGAGE 接管期、非高温、非 failsafe 时置 1，其余态一律清 0）----
+# FULL_HOOK_ENABLE=0     # 1=接管期拦截内核 CHG_FULL_VOTER/CHG_FULL_COOL_VOTER 满充票
+# FULL_HOOK_MAX_TEMP=500 # 钩子温度安全阀（0.1°C；>=此值立即关钩子，范围 300..500）
+# LADDER_HOOK_ENABLE=1   # 1=接管期改写三方 PPS/UFCS 阶梯曲线末档 target_vbat
+# LADDER_MV_MARGIN=10    # 阶梯末档 = eff_setpoint + margin（默认 4570mV，钳在 4400..4590）
 
 # ---- Timer Reset 防 270min 超时断充（仅 UFCS 有效，禁止对 PPS 触发）----
+# 触发前先撤 UFCS_CURR 并临时置 VOOC_DISABLE=1（结束后恢复），防双协议头切 SVOOC。
 # TIMER_RESET_ENABLE=1
 # TIMER_RESET_INTERVAL=180
 # TIMER_RESET_SOC=80
 # TIMER_RESET_MAX=8
 # TIMER_RESET_PULSE_MS=2000
 # TIMER_RESET_VBAT_MARGIN=50
+
+# ---- 起始粗调爬升 ----
+# 目标电流低于 cap 的 RAMP_COARSE_BELOW_PCT% 且端压低于恒压目标 120mV 以上时，每拍步进 RAMP_COARSE_MA mA。
+# RAMP_COARSE_MA=500
+# RAMP_COARSE_BELOW_PCT=85
 
 # ---- 进阶控制参数（PID / 满充终止 / 底层频率）----
 # KP=2
@@ -789,21 +926,29 @@ FAILSAFE_HOLD_TICKS=3
 # GAUGE_RATE=1000
 # VOTABLE_DIV=1
 EOF
-    chmod 0644 "$tmp" 2>/dev/null
-    mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
-    return 0
+        rm -f "$tmp"
+        rc=1
+    else
+        chmod 0644 "$tmp" 2>/dev/null
+        if ! mv -f "$tmp" "$dst"; then
+            rm -f "$tmp"
+            rc=1
+        fi
+    fi
+    conf_lock_release
+    return $rc
 }
 
 # Usage: find_module_pids [moddir] -> sets SVC_PID ZW_PID WD_PID CW_PID (0 if absent)
 find_module_pids() {
     local md=${1:-$MODDIR} pvals
     SVC_PID=0; ZW_PID=0; WD_PID=0; CW_PID=0
-    pvals=$(ps -A -o pid,args 2>/dev/null | awk -v md="$md" '
+    pvals=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$md" '
         BEGIN { s=0; z=0; w=0; c=0 }
-        index($0, md "/service.sh")       && s==0 { s=$1 }
-        index($0, md "/bin/cvchg.sh")     && z==0 { z=$1 }
-        index($0, md "/bin/watchdog.sh")  && w==0 { w=$1 }
-        index($0, md "/bin/charger_wait") && c==0 { c=$1 }
+        index($0, md "/service.sh")                              && s==0 { s=$1 }
+        index($0, md "/bin/cvchg.sh")                            && z==0 { z=$1 }
+        index($0, md "/bin/watchdog.sh")                         && w==0 { w=$1 }
+        (index($0, md "/bin/charger_wait") || $2 == "charger_wait") && c==0 { c=$1 }
         END { printf "%s|%s|%s|%s\n", s, z, w, c }
     ')
     IFS='|' read -r SVC_PID ZW_PID WD_PID CW_PID <<EOF
@@ -820,9 +965,9 @@ EOF
 kill_module_procs() {
     local scope=${1:-all} md=${2:-$MODDIR} pids sig i=0
     for sig in TERM KILL; do
-        pids=$(ps -A -o pid,args 2>/dev/null | awk -v md="$md" -v sc="$scope" -v self="$$" '
+        pids=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$md" -v sc="$scope" -v self="$$" '
             $1 == self { next }
-            index($0, md "/bin/cvchg.sh") || index($0, md "/bin/charger_wait") { print $1; next }
+            index($0, md "/bin/cvchg.sh") || index($0, md "/bin/charger_wait") || $2 == "charger_wait" { print $1; next }
             sc == "all" && (index($0, md "/service.sh") || index($0, md "/bin/watchdog.sh")) { print $1 }
         ')
         [ -n "$pids" ] || return 0

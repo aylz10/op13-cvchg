@@ -1,19 +1,6 @@
 #!/system/bin/sh
-# fail-safe：服务起手清满充钩子
-P=/sys/module/cvchg/parameters/full_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-P=/sys/module/cvchg/parameters/ladder_hook; [ -w "$P" ] && echo 0 > "$P" 2>/dev/null
-
-# 按 conf 立即恢复钩子节点：上面两行是"清零兜底"，但如果用户上次把钩子开着，
-# 这里必须马上写回去，否则在没插充电器时 UI 会显示为关闭（与 conf 不一致）
-C=$MODDIR/cvchg.conf
-    [ -f "$C" ] || C=${_sdir:-/data/adb/modules/cvchg}/cvchg.conf
-if [ -f "$C" ]; then
-    _fh=$(grep -E '^FULL_HOOK_ENABLE=' "$C" | tail -1 | cut -d= -f2 | tr -d ' ')
-    _lh=$(grep -E '^LADDER_HOOK_ENABLE=' "$C" | tail -1 | cut -d= -f2 | tr -d ' ')
-    [ "$_fh" = "1" ] && [ -w /sys/module/cvchg/parameters/full_hook ] && echo 1 > /sys/module/cvchg/parameters/full_hook 2>/dev/null
-    [ "$_lh" = "1" ] && [ -w /sys/module/cvchg/parameters/ladder_hook ] && echo 1 > /sys/module/cvchg/parameters/ladder_hook 2>/dev/null
-fi
 # 开机自启服务（UFCS/PPS 多协议恒压 + >=50°C 交还原厂 + watchdog）
+# 内核钩子统一收口：仅由 cvchg.sh 在 ENGAGE 接管期置 1，本服务绝不开启钩子，空闲/异常退出均置 0。
 case "$0" in
     */*) _sdir=${0%/*} ;;
     *)   _sdir=. ;;
@@ -24,24 +11,103 @@ MODDIR=$(cd "$_sdir" 2>/dev/null && pwd)
 . "$MODDIR/lib/common.sh"
 
 LOGDIR=$MODDIR/logs
-KEEP_CSV=10
 KEEP_LOG=2
 mkdir -p "$LOGDIR" 2>/dev/null
 LOG=$LOGDIR/cvchg.log
+SVC_LOCKD=$LOGDIR/.service.lock
 
-if [ -f "$LOG" ]; then
-    i=$KEEP_LOG
-    while [ $i -ge 1 ]; do
-        prev=$((i - 1))
-        [ -f "$LOG.$prev" ] && mv -f "$LOG.$prev" "$LOG.$i"
-        i=$((i - 1))
+service_clear_hooks() {
+    if command -v clear_kernel_hooks >/dev/null 2>&1; then
+        clear_kernel_hooks
+    else
+        local p
+        for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook"; do
+            [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
+        done
+    fi
+}
+
+service_lock_acquire() {
+    local opid="" try=0 w=0
+    while [ $try -lt 3 ]; do
+        if mkdir "$SVC_LOCKD" 2>/dev/null; then
+            printf '%s\n' "$$" > "$SVC_LOCKD/pid" 2>/dev/null
+            sleep 0.2 2>/dev/null || true
+            read_val "$SVC_LOCKD/pid"
+            [ "$_rv" = "$$" ] && return 0
+            return 1
+        fi
+        opid=""
+        w=0
+        while [ $w -lt 4 ]; do
+            read_val "$SVC_LOCKD/pid"
+            opid=$_rv
+            [ -n "$opid" ] && break
+            sleep 0.2 2>/dev/null || sleep 1
+            w=$((w + 1))
+        done
+        if is_num "$opid" && [ "${#opid}" -le 9 ] && [ "$opid" -gt 1 ] && kill -0 "$opid" 2>/dev/null; then
+            if [ -r "/proc/$opid/cmdline" ]; then
+                case "$(tr '\0' ' ' < "/proc/$opid/cmdline" 2>/dev/null)" in
+                    *service.sh*) return 1 ;;
+                esac
+            else
+                return 1
+            fi
+        fi
+        mv "$SVC_LOCKD" "$SVC_LOCKD.stale.$$" 2>/dev/null && rm -rf "$SVC_LOCKD.stale.$$" 2>/dev/null
+        try=$((try + 1))
     done
-    mv -f "$LOG" "$LOG.1"
+    return 1
+}
+
+service_lock_release() {
+    local opid=""
+    read_val "$SVC_LOCKD/pid"
+    opid=$_rv
+    [ "$opid" = "$$" ] && rm -rf "$SVC_LOCKD" 2>/dev/null
+}
+
+if ! service_lock_acquire; then
+    echo "[$(log_ts)] service already running (lock held), exit" >> "$LOG"
+    exit 0
 fi
 
-echo "[$(log_ts)] service start MODDIR=$MODDIR" >> "$LOG"
+trap 'service_lock_release' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
-# runtime watchdog: if this service is SIGKILLed, kill children and clear all forces + mmi=1
+# 日志轮转：保留 3 份（cvchg.log + .1 + .2），清理历史遗留 .prev；CSV 不自动删除（由 WebUI 管理）
+LOG_MAX_BYTES=524288
+rotate_log() {
+    local idx prev
+    rm -f "$LOG.prev" 2>/dev/null
+    if [ -f "$LOG" ]; then
+        idx=$KEEP_LOG
+        while [ $idx -ge 2 ]; do
+            prev=$((idx - 1))
+            [ -f "$LOG.$prev" ] && mv -f "$LOG.$prev" "$LOG.$idx"
+            idx=$((idx - 1))
+        done
+        mv -f "$LOG" "$LOG.1"
+    fi
+}
+rotate_log_if_large() {
+    local sz=0
+    [ -f "$LOG" ] || return 0
+    sz=$(wc -c < "$LOG" 2>/dev/null)
+    trim_str "$sz"; sz=$_ts
+    if is_num "$sz" && [ "$sz" -ge "$LOG_MAX_BYTES" ]; then
+        rotate_log
+        echo "[$(log_ts)] log rotated (size=${sz}B >= ${LOG_MAX_BYTES}B, keep 3 copies)" >> "$LOG"
+    fi
+}
+rotate_log
+
+echo "[$(log_ts)] service start pid=$$ MODDIR=$MODDIR" >> "$LOG"
+
+# runtime watchdog: if this service is SIGKILLed, kill children and clear all forces + hooks + mmi=1
 LOG="$LOG" setsid sh "$MODDIR/bin/watchdog.sh" $$ "$MODDIR" >> "$LOG" 2>&1 &
 
 apply_protocol_modes() {
@@ -57,12 +123,13 @@ service_sync_lifecycle() {
     conf_parse_file "$MODDIR/cvchg.conf"
     read_batt_temp && _bt=$_batt_temp
     if ht_hold_is_active "$_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
-        if is_num "$_bt" && [ "$_bt" -ge "$ENGAGE_MAX_TEMP" ]; then
+        if is_int "$_bt" && [ "$_bt" -ge "$ENGAGE_MAX_TEMP" ]; then
             if ! ht_hold_exists; then
                 echo "[$(log_ts)] HIGH_TEMP_HOLD_SERVICE temp=$_bt >= $ENGAGE_MAX_TEMP -> stock" >> "$LOG"
             fi
             ht_hold_set
         fi
+        service_clear_hooks
         clear_all_forces
         return 1
     fi
@@ -75,13 +142,64 @@ service_sync_lifecycle() {
     return 0
 }
 
+is_failsafe_latched() {
+    local fa="" fv=""
+    read_val "$VOT/CHG_DISABLE/force_active"; fa=$_rv
+    read_val "$VOT/CHG_DISABLE/force_val"; fv=$_rv
+    [ "$fa" = "1" ] && [ "$fv" = "1" ]
+}
+
+service_clean_stale_cvchg_lock() {
+    local cpid=""
+    if command -v find_module_pids >/dev/null 2>&1; then
+        find_module_pids "$MODDIR"
+        if [ -n "$ZW_PID" ] && [ "$ZW_PID" != "0" ] && kill -0 "$ZW_PID" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    read_val "$LOGDIR/.cvchg.lock/pid"
+    cpid=$_rv
+    if is_num "$cpid" && [ "$cpid" -gt 1 ] && kill -0 "$cpid" 2>/dev/null; then
+        if [ -r "/proc/$cpid/cmdline" ]; then
+            case "$(tr '\0' ' ' < "/proc/$cpid/cmdline" 2>/dev/null)" in
+                *cvchg.sh*) return 0 ;;
+            esac
+        else
+            return 0
+        fi
+    fi
+    rm -rf "$LOGDIR/.cvchg.lock" 2>/dev/null
+}
+
+# 等待开机完成；仅开机早期（uptime < 60s）等待驱动稳定，手动重启秒起
 i=0
 while [ $i -lt 120 ]; do
     [ "$(getprop sys.boot_completed)" = "1" ] && break
     sleep 2
     i=$((i + 1))
 done
-sleep 25
+
+_up=""
+if [ -r /proc/uptime ]; then
+    read -r _up _ < /proc/uptime 2>/dev/null
+    _up=${_up%%.*}
+fi
+if is_num "$_up" && [ "${#_up}" -le 9 ] && [ "$_up" -lt 60 ]; then
+    _w=0
+    while [ $_w -lt 25 ]; do
+        [ -d "$VOT/UFCS_CURR" ] && [ -r /sys/class/power_supply/usb/online ] && break
+        sleep 1
+        _w=$((_w + 1))
+    done
+    sleep 5
+else
+    _w=0
+    while [ $_w -lt 10 ]; do
+        [ -d "$VOT/UFCS_CURR" ] && break
+        sleep 1
+        _w=$((_w + 1))
+    done
+fi
 
 if cvchg_loaded; then
     echo "[$(log_ts)] cvchg already loaded" >> "$LOG"
@@ -89,6 +207,9 @@ else
     insmod "$MODDIR/bin/cvchg.ko" >> "$LOG" 2>&1
     echo "[$(log_ts)] insmod cvchg rc=$?" >> "$LOG"
 fi
+
+# 启动阶段确保内核钩子归零（待 cvchg.sh 真正 ENGAGE 时再按配置开启）
+service_clear_hooks
 
 conf_parse_file "$MODDIR/cvchg.conf"
 _boot_bt=""
@@ -99,11 +220,11 @@ if ht_hold_is_active "$_boot_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
     echo "[$(log_ts)] HIGH_TEMP_BOOT_HOLD temp=${_boot_bt:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP" >> "$LOG"
 else
     ht_hold_clear
-    if [ -w "$CVCHG_PARAM_DIR/puc_stat" ]; then
+    if [ -r "$CVCHG_PARAM_DIR/puc_stat" ] && [ -w "$CVCHG_PARAM_DIR/full_hook" ] && [ -w "$CVCHG_PARAM_DIR/ladder_hook" ]; then
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
-        echo "[$(log_ts)] hooks: puc_stat=$_ps" >> "$LOG"
+        echo "[$(log_ts)] hooks ready: puc_stat=$_ps" >> "$LOG"
     else
-        echo "[$(log_ts)] ERROR: cvchg 参数目录不可写，钩子无法控制" >> "$LOG"
+        echo "[$(log_ts)] ERROR: cvchg 参数目录不可读写，钩子无法控制" >> "$LOG"
     fi
     clear_all_forces
     apply_protocol_modes
@@ -145,9 +266,33 @@ while true; do
     echo "[$(log_ts)] charger online -> start cvchg" >> "$LOG"
     sh "$MODDIR/bin/cvchg.sh" >> "$LOG" 2>&1
     rc=$?
-    service_sync_lifecycle 1 || true
+    service_clear_hooks
+    rm -f "$LOGDIR/.thermal"* "$LOGDIR/.state"* 2>/dev/null
     echo "[$(log_ts)] cvchg exited rc=$rc" >> "$LOG"
-    ls -1t "$LOGDIR"/cvchg-run-*.csv 2>/dev/null | tail -n +$((KEEP_CSV + 1)) | while IFS= read -r f; do rm -f "$f"; done
+
+    # 若 cvchg.sh 在 FAILSAFE 锁存（CHG_DISABLE=1）且 USB 仍在线时异常退出，
+    # 绝不误放 CHG_DISABLE，等待拔线或人工解除后再释放全部节点
+    read_val /sys/class/power_supply/usb/online
+    if [ "$_rv" = "1" ] && is_failsafe_latched; then
+        service_clean_stale_cvchg_lock
+        rm -f "$LOGDIR/.thermal"* "$LOGDIR/.state"* 2>/dev/null
+        service_clear_hooks
+        clear_all_forces keep_chg_disable
+        echo "[$(log_ts)] FAILSAFE_LATCH_PRESERVED rc=$rc -> keep CHG_DISABLE=1 until unplug" >> "$LOG"
+        while true; do
+            read_val /sys/class/power_supply/usb/online
+            [ "$_rv" != "1" ] && break
+            is_failsafe_latched || break
+            sleep 5
+        done
+        echo "[$(log_ts)] FAILSAFE_LATCH_ENDED -> release forces" >> "$LOG"
+        service_sync_lifecycle 1 || true
+        rotate_log_if_large
+        continue
+    fi
+
+    service_sync_lifecycle 1 || true
+    rotate_log_if_large
     read_val /sys/class/power_supply/usb/online
     [ "$_rv" = "1" ] && sleep 60
 done

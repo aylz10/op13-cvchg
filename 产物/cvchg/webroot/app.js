@@ -1,20 +1,21 @@
 /* cvchg MIUIX WebUI 前端控制逻辑 */
 (function () {
-  // 安全的 addEventListener：元素缺失只告警不抛错，
-  // 避免某个 id 改名后整个 bindEvents 后续绑定全部失效（UI 静默半死）
+  "use strict";
+
+  var DEFAULT_MODULE_DIR = "/data/adb/modules/cvchg";
+  var POLL_MS = 2500;
+  var OP_TIMEOUT_MS = 25000;
+  var CSV_NAME_RE = /^cvchg-run-[0-9]{1,20}\.csv(\.gz)?$/;
+
+  function $(id) { return document.getElementById(id); }
+
+  // 安全的 addEventListener：元素缺失只告警不抛错，避免单点缺失阻断后续事件绑定
   function onEl(id, ev, fn, opts) {
     var el = typeof id === "string" ? $(id) : id;
     if (!el) { console.warn("[bind] 缺少元素 #" + id + " ,已跳过 " + ev); return null; }
     el.addEventListener(ev, fn, opts);
     return el;
   }
-  "use strict";
-
-  var DEFAULT_MODULE_DIR = "/data/adb/modules/cvchg";
-  var POLL_MS = 2500;
-  var OP_TIMEOUT_MS = 25000;
-
-;
 
   var PROTO_MAP = {
     "0": "未接入",
@@ -31,11 +32,13 @@
     engaged:      { text: "控充接管", cls: "ok" },
     cv_only:      { text: "CV 只降不升", cls: "ok" },
     terminated:   { text: "满充待拔线", cls: "ok" },
+    done_full:    { text: "满充待拔线", cls: "ok" },
     waiting_plug: { text: "等待插电", cls: "" },
     boot_delay:   { text: "启动缓冲", cls: "warn" },
     hard_red:     { text: "红线降流", cls: "warn" },
     emerg:        { text: "急降保护", cls: "warn" },
     bus_drop:     { text: "掉 5V 释放", cls: "warn" },
+    drop_latched: { text: "掉 5V 熔断", cls: "warn" },
     high_temp:    { text: "高温交还原厂", cls: "warn" },
     unsupported:  { text: "协议旁路", cls: "offline" },
     no_cap:       { text: "功率未知旁路", cls: "offline" },
@@ -45,13 +48,17 @@
   };
 
   var ERR_MAP = {
-    cvchg_not_armed: "cvchg 内核模块未启用或未加载",
     cvchg_not_loaded: "cvchg 内核模块未加载",
-    invalid_curve: "温控曲线无效：需满足 20°C ≤ TLO < TMID < THI ≤ 50°C 且 地板 ≤ I* ≤ 13700",
     invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 50°C",
     invalid_value: "参数超出安全校验范围，请检查输入",
+    fv_lt_setpoint: "FV 节点上限 FV_TARGET 不能小于恒压目标 SETPOINT",
+    pps_sp_needs_ladder: "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤4490mV",
     write_failed: "写入配置或节点失败",
+    lock_busy: "配置文件正被占用，请稍后重试",
     not_found: "目标文件不存在",
+    invalid_filename: "无效的记录文件名",
+    csv_in_use: "当前记录正在写入中，请先停止充电接管后再删除",
+    delete_failed: "删除记录文件失败",
     mkdir_failed: "创建 Download 导出目录失败",
     copy_failed: "导出复制失败",
     no_ksu: "未检测到 KernelSU WebUI 环境",
@@ -61,7 +68,8 @@
     missing_common_sh: "缺少公共库 lib/common.sh，模块文件可能不完整",
     timeout: "命令执行超时，请稍后重试",
     all_protocols_disabled: "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS",
-    high_temp_hold: "当前处于高温退回原厂保护期（≥MAX_TEMP），禁止手动开启 lcf_enable"
+    use_set_conf: "请通过配置开关修改内核钩子，禁止直接启用内核节点",
+    controller_running: "充电中请先停止接管"
   };
 
   var CSV_SERIES_META = [
@@ -72,9 +80,72 @@
     { key: "vbat",    label: "电压", unit: "V",  color: "var(--mx-green)",   dec: 3 }
   ];
 
+  // Tab 2 全部表单字段统一定义：[confKey, inputId, label, scale, defaultVal, isHv]
+  var FORM_FIELDS = [
+    ["THERMAL_TARGET",          "inThermalTarget",    "目标平衡温度",             10, 450,   false],
+    ["DERATE_FLOOR_MA",         "inThermalFloor",     "温控最低电流",             1,  910,   false],
+    ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 500,   false],
+    ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 480,   false],
+    ["CAP_MAX",                 "inCapMax",           "CAP_MAX",                 1,  13700, false],
+    ["PPS_CAP_MAX",             "inPpsCapMax",        "PPS_CAP_MAX",             1,  5000,  false],
+    ["SOC_CV_ONLY",             "inSocCv",            "SOC_CV_ONLY",             1,  85,    false],
+    ["VBAT_CV_ONLY",            "inVbatCv",           "VBAT_CV_ONLY",            1,  4560,  false],
+    ["MAX_REENGAGE",            "inMaxReengage",      "MAX_REENGAGE",            1,  3,     false],
+    ["TIMER_RESET_INTERVAL",    "inTrInterval",       "TIMER_RESET_INTERVAL",    1,  180,   false],
+    ["TIMER_RESET_SOC",         "inTrSoc",            "TIMER_RESET_SOC",         1,  80,    false],
+    ["TIMER_RESET_MAX",         "inTrMax",            "TIMER_RESET_MAX",         1,  8,     false],
+    ["TIMER_RESET_PULSE_MS",    "inTrPulse",          "TIMER_RESET_PULSE_MS",    1,  2000,  false],
+    ["TIMER_RESET_VBAT_MARGIN", "inTrMargin",         "TIMER_RESET_VBAT_MARGIN", 1,  50,    false],
+    ["KP",                      "inKp",               "KP",                      1,  2,     false],
+    ["KI",                      "inKi",               "KI",                      1,  1,     false],
+    ["KD",                      "inKd",               "KD",                      1,  6,     false],
+    ["TERM_CURR",               "inTermCurr",         "TERM_CURR",               1,  1100,  false],
+    ["TERM_SOC",                "inTermSoc",          "TERM_SOC",                1,  100,   false],
+    ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 500,   false],
+    ["RAMP_COARSE_MA",          "inRampCoarse",       "RAMP_COARSE_MA",          1,  500,   false],
+    ["RAMP_COARSE_BELOW_PCT",   "inRampPct",          "RAMP_COARSE_BELOW_PCT",   1,  85,    false],
+    ["TERM_COUNT",              "inTermCount",        "TERM_COUNT",              1,  3,     false],
+    ["GAUGE_RATE",              "inGaugeRate",        "GAUGE_RATE",              1,  1000,  false],
+    ["VOTABLE_DIV",             "inVotableDiv",       "VOTABLE_DIV",             1,  1,     false],
+    ["SETPOINT",                "inSetpoint",         "SETPOINT",                1,  4560,  true],
+    ["PPS_SETPOINT",            "inPpsSetpoint",      "PPS_SETPOINT",            1,  4560,  true],
+    ["FV_TARGET",               "inFvTarget",         "FV_TARGET",               1,  4560,  true],
+    ["WARN_ZONE",               "inWarnZone",         "WARN_ZONE",               1,  4500,  true],
+    ["STOP_ZONE",               "inStopZone",         "STOP_ZONE",               1,  4530,  true],
+    ["VOLT_MAX",                "inVoltMax",          "VOLT_MAX",                1,  4565,  true],
+    ["HARD_RED",                "inHardRed",          "HARD_RED",                1,  4570,  true],
+    ["FAILSAFE",                "inFailsafe",         "FAILSAFE",                1,  4575,  true],
+    ["FAILSAFE_HOLD_TICKS",     "inFsHold",           "FAILSAFE_HOLD_TICKS",     1,  3,     true],
+    ["FAILSAFE_RECOVER_MV",     "inFsRecover",        "FAILSAFE_RECOVER_MV",     1,  4200,  true]
+  ];
+
+  var NOTE_EVENT_MAP = {
+    BUS_DROP:          "掉 5V 释放",
+    HARD_RED:          "硬红线降流",
+    EMERG:             "急降保护",
+    FAILSAFE:          "FAILSAFE 过压锁存",
+    FAILSAFE_HOLD:     "FAILSAFE 锁存保持",
+    CV_ONLY:           "进入 CV 只降不升",
+    TIMER_START:       "开始 Timer Reset",
+    TIMER_DONE:        "Timer Reset 完成",
+    TIMER_RESET:       "触发 Timer Reset",
+    PROTO_LOST:        "协议掉线重协商",
+    LADDER_DEAD:       "阶梯钩子停写",
+    LADDER_NOHOOK:     "阶梯钩子未注册",
+    DONE_FULL_RESUME:  "电量回落恢复接管",
+    REENGAGE:          "重新接管",
+    "RE-ENGAGE":       "重新接管",
+    HIGH_TEMP_RELEASE: "高温退回原厂",
+    HIGH_TEMP_HOLD:    "高温保持",
+    HIGH_TEMP_RESUME:  "高温恢复",
+    TERMINATE:         "满充终止",
+    ENGAGE:            "开始接管"
+  };
+
   var state = {
     tab: "overview",
     status: null,
+    formBaseline: null,
     dirty: false,
     hvUnlocked: false,
     logFilter: "all",
@@ -90,8 +161,11 @@
 
   var csvDetailPlot = null;
   var scrubX = 0, scrubPending = false;
-  function dSvgRect(svg) { try { return svg.getBoundingClientRect(); } catch (e) { return { left: 0, width: 0 }; } }
   var csvScrubbing = false;
+  var csvScrubEls = null;
+  var csvReadoutEls = null;
+  var csvSheetBusy = false;
+  var csvSheetTimer = null;
 
   var moduleDir = resolveModuleDir();
   var cbSeq = 0;
@@ -99,11 +173,13 @@
   var polling = false;
   var statusGen = 0;
   var mutationGen = 0;
+  var csvLoadGen = 0;
+  var mutationQueue = Promise.resolve();
   var modalCallback = null;
   var lastNoticeKey = null;
   var lastCsvListKey = null;
 
-  function $(id) { return document.getElementById(id); }
+  function dSvgRect(svg) { try { return svg.getBoundingClientRect(); } catch (e) { return { left: 0, width: 0 }; } }
 
   function hasKsu() {
     return !!(window.ksu && typeof window.ksu.exec === "function");
@@ -112,6 +188,10 @@
   function isSafeDir(dir) {
     return typeof dir === "string" && dir.length > 0 && dir.length <= 200 &&
       dir.charAt(0) === "/" && dir.indexOf("..") < 0 && /^\/[A-Za-z0-9_.\/-]+$/.test(dir);
+  }
+
+  function isValidCsvName(name) {
+    return typeof name === "string" && CSV_NAME_RE.test(name);
   }
 
   function resolveModuleDir() {
@@ -146,8 +226,10 @@
         done = true;
         clearTimeout(timer);
         try { delete window[name]; } catch (e) { window[name] = undefined; }
+        var numCode = (code === null || code === undefined || code === "") ? -1 : Number(code);
+        if (!isFinite(numCode)) numCode = -1;
         resolve({
-          code: Number(code) || 0,
+          code: numCode,
           out: out == null ? "" : String(out),
           err: err == null ? "" : String(err)
         });
@@ -188,9 +270,18 @@
     return "sh " + moduleDir + "/bin/webui.sh " + args;
   }
 
+  // 串行化所有写配置/节点/删除类操作，避免快速连点导致并发写竞争
+  function enqueueMutation(fn) {
+    var next = mutationQueue.then(fn, fn).then(undefined, function (err) {
+      console.error("[mutation]", err);
+    });
+    mutationQueue = next;
+    return next;
+  }
+
   function parseKV(text) {
     var out = {};
-    var bodySplit = String(text || "").split(/\r?\n---BEGIN---\r?\n/);
+    var bodySplit = String(text || "").split(/\r?\n---BEGIN---(?:\r?\n|$)/);
     var head = bodySplit[0];
     var lines = head.split(/\r?\n/);
     for (var i = 0; i < lines.length; i++) {
@@ -205,10 +296,18 @@
     return out;
   }
 
+  function isCmdOk(res, kv) {
+    return !!(res && res.code === 0 && kv && kv.RESULT === "ok");
+  }
+
   function num(v, fallback) {
     if (v === "" || v === null || v === undefined) return fallback !== undefined ? fallback : 0;
     var n = Number(v);
     return isFinite(n) ? n : (fallback !== undefined ? fallback : 0);
+  }
+
+  function valOr(v, fallback) {
+    return (v !== undefined && v !== null && v !== "") ? v : fallback;
   }
 
   function readNumInput(id, label, scale) {
@@ -220,17 +319,17 @@
       return null;
     }
     var n = Number(raw);
-    // 前端先按 min/max 拦截：后端是整包校验，一个越界键会让其余 34 个改动全部作废
-    var mn = el.min !== "" ? Number(el.min) : NaN;
-    var mx = el.max !== "" ? Number(el.max) : NaN;
-    if (isFinite(mn) && n < mn) { toast(label + " 不能小于 " + el.min); try { el.focus(); } catch (e) {} return null; }
-    if (isFinite(mx) && n > mx) { toast(label + " 不能大于 " + el.max); try { el.focus(); } catch (e) {} return null; }
     if (!isFinite(n)) {
       toast("数值格式无效: " + label);
       return null;
     }
+    // 前端先按 min/max 预校验，避免无效值下发后端
+    var mn = el.min !== "" ? Number(el.min) : NaN;
+    var mx = el.max !== "" ? Number(el.max) : NaN;
+    if (isFinite(mn) && n < mn) { toast(label + " 不能小于 " + el.min); try { el.focus(); } catch (e) {} return null; }
+    if (isFinite(mx) && n > mx) { toast(label + " 不能大于 " + el.max); try { el.focus(); } catch (e) {} return null; }
     var val = Math.round(n * (scale || 1));
-    if (!isFinite(val) || val < 0 || val > 1e12) {
+    if (!isFinite(val) || val < 0 || val > 1e9) {
       toast("数值超出允许范围: " + label);
       return null;
     }
@@ -252,40 +351,41 @@
     toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2800);
   }
 
+  function syncScrollLock() {
+    var bd = $("csvModalBackdrop");
+    var mb = $("modalBackdrop");
+    var shLayer = $("csvSheet");
+    var anyOpen = (bd && !bd.hidden) || (mb && !mb.hidden) || (shLayer && !shLayer.hidden);
+    document.documentElement.classList.toggle("modal-open", !!anyOpen);
+    document.body.classList.toggle("modal-open", !!anyOpen);
+  }
+
+  // touchmove guard：任一弹层打开时，起点落在弹层内容区外的拖动直接拦截，防止穿透滚动底层面板
+  document.addEventListener("touchmove", function (e) {
+    var bd = $("csvModalBackdrop");
+    var mb = $("modalBackdrop");
+    var shLayer = $("csvSheet");
+    var open = (bd && !bd.hidden) || (mb && !mb.hidden) || (shLayer && !shLayer.hidden);
+    if (!open) return;
+    var csvSheetEl = bd && !bd.hidden ? bd.querySelector(".csv-modal-sheet") : null;
+    var dlgEl = mb && !mb.hidden ? mb.querySelector(".miuix-dialog") : null;
+    var pickSheetEl = shLayer && !shLayer.hidden ? shLayer.querySelector(".mx-sheet") : null;
+    var t = e.target;
+    var inside = (csvSheetEl && csvSheetEl.contains(t)) ||
+      (dlgEl && dlgEl.contains(t)) ||
+      (pickSheetEl && pickSheetEl.contains(t));
+    if (!inside && e.cancelable) e.preventDefault();
+  }, { passive: false });
+
   function openModal(title, body, onConfirm) {
     $("modalTitle").textContent = title;
     $("modalBody").textContent = body;
-    // 乐观确认：立即关闭弹窗，命令在后台执行（否则二级界面按钮会"卡好几秒"）
-    modalCallback = function () {
-      closeModal();
-      try { if (onConfirm) onConfirm(); } catch (e) { console.error(e); }
-    };
+    modalCallback = onConfirm || null;
     $("modalBackdrop").hidden = false;
     syncScrollLock();
   }
 
-  /* [fix] 二级界面打开时锁住一级界面滚动（见 style.css 的 html.modal-open）*/
-function syncScrollLock() {
-    var anyOpen = !$("csvModalBackdrop").hidden || !$("modalBackdrop").hidden;
-    document.documentElement.classList.toggle("modal-open", anyOpen);
-    document.body.classList.toggle("modal-open", anyOpen);
-}
-
-  /* [fix] touchmove guard：弹窗打开时，起点在弹窗外（backdrop 空白处）的拖动直接吞掉，
-   * 双保险，避免 WebView 把事件当作 document 滚动（旧实现会带动一级界面）。*/
-  document.addEventListener("touchmove", function (e) {
-    var bd = document.getElementById("csvModalBackdrop");
-    var mb = document.getElementById("modalBackdrop");
-    var open = (bd && !bd.hidden) || (mb && !mb.hidden);
-    if (!open) return;
-    var sheet = document.querySelector(".csv-modal-sheet");
-    var dlg = document.querySelector("#modalBackdrop .miuix-dialog");
-    var t = e.target;
-    var inside = (sheet && sheet.contains(t)) || (dlg && dlg.contains(t));
-    if (!inside && e.cancelable) e.preventDefault();
-  }, { passive: false });
-
-function closeModal() {
+  function closeModal() {
     $("modalBackdrop").hidden = true;
     modalCallback = null;
     syncScrollLock();
@@ -299,8 +399,8 @@ function closeModal() {
   }
 
   function formatCmdError(res, kv, fallbackMsg) {
-    var code = (kv && kv.CODE) || (res && res.err) || "";
-    var base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : ""));
+    var code = (kv && (kv.CODE || kv.ERR)) || (res && res.err) || "";
+    var base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : (res && res.code !== 0 ? (" (exit=" + res.code + ")") : "")));
     if (kv && kv.DETAIL) return base + " (" + kv.DETAIL + ")";
     return base;
   }
@@ -333,6 +433,33 @@ function closeModal() {
     }
   }
 
+  function updateHookNodePill(pillId, cfgOn, kernelOn, hookLoaded, isHt) {
+    var el = $(pillId);
+    if (!el) return;
+    el.className = "node-pill";
+    if (!hookLoaded) {
+      el.classList.add("offline");
+      el.textContent = "模块未加载";
+    } else if (kernelOn) {
+      if (cfgOn) {
+        el.classList.add("ok");
+        el.textContent = "内核生效中";
+      } else {
+        el.classList.add("warn");
+        el.textContent = "待释放关闭";
+      }
+    } else if (cfgOn && isHt) {
+      el.classList.add("warn");
+      el.textContent = "高温已暂关";
+    } else if (cfgOn) {
+      el.classList.add("offline");
+      el.textContent = "待接管启用";
+    } else {
+      el.classList.add("offline");
+      el.textContent = "未启用";
+    }
+  }
+
   function addNotice(kind, text) {
     var host = $("notices");
     if (!host) return;
@@ -360,13 +487,14 @@ function closeModal() {
   // puc_stat = "calls patched kprobe_ok poisoned src desc_off skipped reason"
   function ladderStateText(d) {
     if (!d || d.HOOK_LOADED !== "1") return "模块未加载";
-    if (d.LADDER_HOOK !== "1") return "未开启";
     var p = ((d.PUC_STAT) || "").split(/\s+/);
     if (p.length >= 8) {
       if (p[3] === "1") return "已停写（校验失败，需重置）";
       if (p[2] === "0") return "未注册（锚点解析失败）";
     }
-    return "正常";
+    if (d.LADDER_HOOK === "1") return "内核生效中";
+    if (d.CFG_LADDER_HOOK_ENABLE !== "0") return "已配置（待接管启用）";
+    return "未启用";
   }
 
   function renderNotices(d) {
@@ -378,14 +506,16 @@ function closeModal() {
       d.HOOK_LOADED || "",
       d.LADDER_HOOK || "",
       d.FULL_HOOK || "",
+      d.CFG_FULL_HOOK_ENABLE || "",
+      d.CFG_LADDER_HOOK_ENABLE || "",
       d.CTL_PHASE || "",
       d.HT_HOLD || "",
+      d.ZW_PID || "",
       d.CFG_UFCS_ENABLE || "",
       d.CFG_VOOC_ENABLE || "",
       d.CFG_PPS_ENABLE || "",
       d.WIRED_ONLINE || "",
       d.CHARGE_TYPE || "",
-      d.CFG_PRESET_OVERRIDE || "",
       d.CFG_THERMAL_TARGET || "",
       d.CFG_ENGAGE_MAX_TEMP || "",
       d.CFG_ENGAGE_RESUME_TEMP || "",
@@ -403,17 +533,18 @@ function closeModal() {
     if (d.MOD_DISABLED === "1") {
       addNotice("warn", "模块在 KernelSU 中处于禁用状态。");
     }
-    if (!isHt && d.CFG_UFCS_ENABLE === "1") {
+    var fastProtoOn = d.CFG_UFCS_ENABLE === "1" || d.CFG_PPS_ENABLE === "1";
+    if (!isHt && fastProtoOn) {
       if (d.HOOK_LOADED !== "1") {
-        addNotice("warn", "内核辅助模块未加载，满充票拦截/阶梯改写均不可用（不影响关闭 UFCS）。");
-      } else if (d.FULL_HOOK !== "1") {
-        addNotice("warn", "满充票拦截未开启（full_hook=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
+        addNotice("warn", "内核辅助模块未加载，满充票拦截/阶梯改写均不可用。");
+      } else if (d.CFG_FULL_HOOK_ENABLE !== "1") {
+        addNotice("warn", "满充票拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
       }
     }
     if (isHt) {
       var mxT = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
       var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
-      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭 cvchg，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
+      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭内核钩子，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
     }
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
@@ -434,14 +565,12 @@ function closeModal() {
     }
   }
 
-  function valOr(v, fallback) {
-    return (v !== undefined && v !== null && v !== "") ? v : fallback;
-  }
-
   function renderStatus(d) {
     d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
     d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
+    d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
 
     state.status = d;
@@ -454,14 +583,29 @@ function closeModal() {
 
     renderNotices(d);
 
-    var pwrW = (num(d.PACK_MW, 0) / 1000).toFixed(1);
+    var rawIbat = num(d.IBAT_MA, 0);
+    var packMw = num(d.PACK_MW, 0);
+    var isDischarging = rawIbat > 0 && packMw > 0;
+    var pwrW = (isDischarging && packMw >= 50 ? "-" : "") + (packMw / 1000).toFixed(1);
     $("heroPower").textContent = pwrW;
-    $("heroKicker").textContent = d.WIRED_ONLINE === "1" ? "2S 实时包功率" : "未接入电源 · 电池待机";
+    $("heroKicker").textContent = d.WIRED_ONLINE === "1"
+      ? (isDischarging ? "2S 实时包功率 · 净放电" : "2S 实时包功率")
+      : (isDischarging ? "未接入电源 · 电池待机放电" : "未接入电源 · 电池待机");
 
     var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
     $("protoChip").textContent = "协议 " + protoName;
     $("socChip").textContent = "真实SOC " + (d.BATT_SOC || "—") + "%";
-    $("hookChip").textContent = d.FULL_HOOK === "1" ? ("满充票拦截 " + (fullBlocked(d) || 0)) : (isHt ? "钩子 高温退回" : "钩子 未生效");
+    if (d.FULL_HOOK === "1") {
+      $("hookChip").textContent = "满充票拦截 " + (fullBlocked(d) || 0);
+    } else if (isHt) {
+      $("hookChip").textContent = "钩子 高温退回";
+    } else if (d.LADDER_HOOK === "1") {
+      $("hookChip").textContent = "阶梯钩子 生效中";
+    } else if (d.CFG_FULL_HOOK_ENABLE === "1" || d.CFG_LADDER_HOOK_ENABLE === "1") {
+      $("hookChip").textContent = "钩子 待接管";
+    } else {
+      $("hookChip").textContent = "钩子 未启用";
+    }
 
     var uiSoc = Math.max(0, Math.min(100, num(d.UI_SOC, 0)));
     $("socRing").style.setProperty("--soc", String(uiSoc));
@@ -476,20 +620,23 @@ function closeModal() {
     $("vbusVal").textContent = d.VBUS_MV || "—";
     $("vbusUnit").textContent = "mV · " + adpW + "W";
 
-    var effCeil = (num(d.DYN_CAP, 0) > 0 && d.DYN_CEILING) ? d.DYN_CEILING : (d.CURVE_CEILING || "—");
+    var hasDynCeil = d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0;
+    var effCeil = hasDynCeil ? d.DYN_CEILING : "—";
     $("capVal").textContent = (d.DYN_CAP || "0") + " / " + effCeil;
     var trText = (d.TIMER_COUNT || "0") + "/" + valOr(d.CFG_TIMER_RESET_MAX, 8);
     $("targetVal").textContent = d.LAST_TARGET_MA || "0";
     $("targetUnit").textContent = "mA · TR " + trText;
 
     // 智能温控（闭环）状态
-    $("curveCeilBadge").textContent = "当前温限 " + effCeil + " mA";
-    if ($("thermalTemp")) $("thermalTemp").textContent = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
+    $("curveCeilBadge").textContent = hasDynCeil ? ("当前温限 " + effCeil + " mA") : "当前温限 —";
+    if ($("thermalTemp")) $("thermalTemp").textContent = bt;
     if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
-    if ($("thermalCeil")) $("thermalCeil").textContent = (d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0) ? d.DYN_CEILING : "—";
-    if ($("thermalPred")) $("thermalPred").textContent = (d.THERMAL_PRED && num(d.THERMAL_PRED, 0) > 0) ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
+    if ($("thermalCeil")) $("thermalCeil").textContent = effCeil;
+    var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
+    var hasThermalPred = d.THERMAL_PRED !== undefined && d.THERMAL_PRED !== "" && isFinite(Number(d.THERMAL_PRED)) && (thermalActive || num(d.THERMAL_PRED, 0) !== 0);
+    if ($("thermalPred")) $("thermalPred").textContent = hasThermalPred ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
 
-    // Overview Switches & Protocol Disable Node States
+    // Tab 2 协议与实验策略开关（即时生效）
     var ufcsOn = d.CFG_UFCS_ENABLE === "1";
     var voocOn = d.CFG_VOOC_ENABLE === "1";
     var ppsOn  = d.CFG_PPS_ENABLE === "1";
@@ -504,7 +651,20 @@ function closeModal() {
     updateProtoRowNodeState("voocNodePill", voocOn, d.VOOC_DIS_ACTIVE, d.VOOC_DIS_VAL, isHt);
     updateProtoRowNodeState("ppsNodePill",  ppsOn,  d.PPS_DIS_ACTIVE,  d.PPS_DIS_VAL,  isHt);
 
-    // Service Summary
+    // Tab 2 内核钩子开关：绑定配置意图 + 独立徽标显示内核实时状态
+    var hookLoaded = d.HOOK_LOADED === "1";
+    var cfgLadderOn = d.CFG_LADDER_HOOK_ENABLE === "1";
+    var cfgFullOn   = d.CFG_FULL_HOOK_ENABLE === "1";
+    setSwitch("ladderSwitch", cfgLadderOn);
+    setSwitch("fullHookSwitch", cfgFullOn);
+    $("ladderSwitch").disabled = !hookLoaded;
+    $("fullHookSwitch").disabled = !hookLoaded;
+    if ($("ladderResetBtn")) $("ladderResetBtn").disabled = !hookLoaded;
+    updateHookNodePill("ladderNodePill", cfgLadderOn, d.LADDER_HOOK === "1", hookLoaded, isHt);
+    updateHookNodePill("fullHookNodePill", cfgFullOn, d.FULL_HOOK === "1", hookLoaded, isHt);
+    if ($("ladderResetHint")) $("ladderResetHint").textContent = ladderStateText(d);
+
+    // Tab 1 服务状态 & 清节点按钮运行态禁用
     var svcUp = num(d.SVC_PID, 0) > 0;
     var zwUp = num(d.ZW_PID, 0) > 0;
     var cwUp = num(d.CW_PID, 0) > 0;
@@ -512,94 +672,130 @@ function closeModal() {
       (svcUp ? "守护运行中" : "守护未运行") + " · " +
       (zwUp ? "控制器接管线程活跃" : (cwUp ? "Netlink 等待插电" : "控制器空闲"));
 
-    // Diag Tab KPIs
-    $("pidSvc").textContent = num(d.SVC_PID, 0) > 0 ? d.SVC_PID : "未运行";
-    $("pidZw").textContent = num(d.ZW_PID, 0) > 0 ? d.ZW_PID : "未运行";
+    var clearBtn = $("clearNodesBtn");
+    var clearHint = $("clearNodesHint");
+    if (clearBtn) {
+      clearBtn.disabled = zwUp;
+      clearBtn.title = zwUp ? "充电中请先停止接管" : "";
+    }
+    if (clearHint) clearHint.hidden = !zwUp;
+
+    // Tab 3 诊断指标
+    $("pidSvc").textContent = svcUp ? d.SVC_PID : "未运行";
+    $("pidZw").textContent = zwUp ? d.ZW_PID : "未运行";
     $("pidWd").textContent = num(d.WD_PID, 0) > 0 ? d.WD_PID : "未运行";
-    $("pidCw").textContent = num(d.CW_PID, 0) > 0 ? d.CW_PID : "空闲";
+    $("pidCw").textContent = cwUp ? d.CW_PID : "空闲";
     $("pucPatched").textContent = d.PUC_PATCHED || "0";
     $("pucSkipped").textContent = d.PUC_SKIPPED || "0";
     $("ladderState").textContent = ladderStateText(d);
-    var soh = String(d.BATT_SOH || "").split("|")[0];
-    $("battSoh").textContent = soh && soh !== "0" ? soh + " %" : "—";
-    setSwitch("ladderSwitch", d.LADDER_HOOK === "1");
-    setSwitch("fullHookSwitch", d.FULL_HOOK === "1");
-    $("ladderSwitch").disabled = d.HOOK_LOADED !== "1";
-    $("fullHookSwitch").disabled = d.HOOK_LOADED !== "1";
-    if ($("ladderResetHint")) $("ladderResetHint").textContent = ladderStateText(d);
+    var soh = String(d.BATT_SOH || "").split("|")[0].trim();
+    var rm = num(d.BATT_RM, 0);
+    var fcc = num(d.BATT_FCC, 0);
+    var capText = fcc > 0 ? (rm > 0 ? (rm + "/" + fcc + "mAh") : (fcc + "mAh")) : "";
+    if (soh && soh !== "0") {
+      $("battSoh").textContent = capText ? (soh + "% · " + capText) : (soh + " %");
+    } else {
+      $("battSoh").textContent = capText || "—";
+    }
 
     if (state.tab === "overview" && !state.csvLoaded && !state.csvLoading) {
-      state.csvLoading = true;
-      loadDiag(true).then(function () {
-        state.csvLoaded = true;
-        state.csvLoading = false;
-      }, function () { state.csvLoading = false; });
+      triggerLoadDiag(true);
     }
 
-    if (!state.dirty) {
+    var activeEl = document.activeElement;
+    var editingTuning = !!(activeEl && activeEl.tagName === "INPUT" && $("tab-tuning") && $("tab-tuning").contains(activeEl));
+    if (!state.dirty && !editingTuning) {
       fillTuningForm(d);
-    } else {
-      syncCurveSectionUi(d, false);
     }
   }
 
-  function syncCurveSectionUi(d, updateValues) {
-    if ($("inThermalTarget") && (updateValues || !state.dirty)) {
-      $("inThermalTarget").value = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
-    }
-    if ($("inThermalFloor") && (updateValues || !state.dirty)) {
-      $("inThermalFloor").value = valOr(d.CFG_DERATE_FLOOR_MA, 910);
-    }
-  }
-
-  function fillHvFields(d) {
-    if (!d) return;
-    var warnZone = valOr(d.CFG_WARN_ZONE, 4500);
-    $("inSetpoint").value = valOr(d.CFG_SETPOINT, 4560);
-    $("inPpsSetpoint").value = valOr(d.CFG_PPS_SETPOINT, 4480);
-    $("inFvTarget").value = valOr(d.CFG_FV_TARGET, 4500);
-    $("inWarnZone").value = warnZone;
-    $("inStopZone").value = valOr(d.CFG_STOP_ZONE, 4530);
-    $("inVoltMax").value = valOr(d.CFG_VOLT_MAX, 4565);
-    $("inHardRed").value = valOr(d.CFG_HARD_RED, 4570);
-    $("inFailsafe").value = valOr(d.CFG_FAILSAFE, 4575);
-    $("inFsHold").value = valOr(d.CFG_FAILSAFE_HOLD_TICKS, 3);
-    syncFsRecoverMax(warnZone);
-    $("inFsRecover").value = valOr(d.CFG_FAILSAFE_RECOVER_MV, 4200);
+  function formatFieldValue(intVal, scale) {
+    return scale === 10 ? (intVal / 10).toFixed(1) : String(intVal);
   }
 
   function fillTuningForm(d) {
-    syncCurveSectionUi(d, true);
-
-    $("inEngageMaxTemp").value = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
-    $("inEngageResumeTemp").value = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
-
-    $("inCapMax").value = valOr(d.CFG_CAP_MAX, 13700);
-    $("inPpsCapMax").value = valOr(d.CFG_PPS_CAP_MAX, 5000);
-    $("inSocCv").value = valOr(d.CFG_SOC_CV_ONLY, 85);
-    $("inVbatCv").value = valOr(d.CFG_VBAT_CV_ONLY, 4560);
-    $("inMaxReengage").value = valOr(d.CFG_MAX_REENGAGE, 3);
-
-    $("inTrInterval").value = valOr(d.CFG_TIMER_RESET_INTERVAL, 180);
-    $("inTrSoc").value = valOr(d.CFG_TIMER_RESET_SOC, 80);
-    $("inTrMax").value = valOr(d.CFG_TIMER_RESET_MAX, 8);
-    $("inTrPulse").value = valOr(d.CFG_TIMER_RESET_PULSE_MS, 2000);
-    $("inTrMargin").value = valOr(d.CFG_TIMER_RESET_VBAT_MARGIN, 50);
-
-    $("inKp").value = valOr(d.CFG_KP, 2);
-    $("inKi").value = valOr(d.CFG_KI, 1);
-    $("inKd").value = valOr(d.CFG_KD, 6);
-    $("inTermCurr").value = valOr(d.CFG_TERM_CURR, 1100);
-    $("inFullHookTemp").value = valOr(d.CFG_FULL_HOOK_MAX_TEMP, 500);
-    $("inRampCoarse").value = valOr(d.CFG_RAMP_COARSE_MA, 500);
-    $("inRampPct").value = valOr(d.CFG_RAMP_COARSE_BELOW_PCT, 85);
-    $("inTermSoc").value = valOr(d.CFG_TERM_SOC, 100);
-    $("inTermCount").value = valOr(d.CFG_TERM_COUNT, 3);
-    $("inGaugeRate").value = valOr(d.CFG_GAUGE_RATE, 1000);
-    $("inVotableDiv").value = valOr(d.CFG_VOTABLE_DIV, 1);
-
-    fillHvFields(d);
+    var baseline = {};
+    for (var i = 0; i < FORM_FIELDS.length; i++) {
+      var f = FORM_FIELDS[i];
+      var confKey = f[0], inputId = f[1], scale = f[3], defVal = f[4];
+      var intVal = Math.round(num(d["CFG_" + confKey], defVal));
+      baseline[confKey] = intVal;
+      var el = $(inputId);
+      if (el) el.value = formatFieldValue(intVal, scale);
+    }
+    state.formBaseline = baseline;
+    syncFsRecoverMax(baseline.WARN_ZONE);
     setDirty(false);
+  }
+
+  function restoreAllFieldsFromBaseline() {
+    var base = state.formBaseline;
+    if (!base) return;
+    for (var i = 0; i < FORM_FIELDS.length; i++) {
+      var f = FORM_FIELDS[i];
+      var el = $(f[1]);
+      if (el && base[f[0]] !== undefined) {
+        el.value = formatFieldValue(base[f[0]], f[3]);
+      }
+    }
+    syncFsRecoverMax(base.WARN_ZONE);
+  }
+
+  function syncBaselineFromPairs(pairs) {
+    if (!pairs || !pairs.length) return;
+    var kvMap = {};
+    for (var i = 0; i < pairs.length; i++) {
+      var eq = pairs[i].indexOf("=");
+      if (eq > 0) kvMap[pairs[i].slice(0, eq)] = pairs[i].slice(eq + 1);
+    }
+    if (state.status) {
+      for (var k in kvMap) {
+        if (kvMap.hasOwnProperty(k)) state.status["CFG_" + k] = kvMap[k];
+      }
+    }
+    if (!state.formBaseline) return;
+    for (var j = 0; j < FORM_FIELDS.length; j++) {
+      var f = FORM_FIELDS[j];
+      var confKey = f[0];
+      if (kvMap.hasOwnProperty(confKey)) {
+        state.formBaseline[confKey] = Math.round(num(kvMap[confKey], f[4]));
+      }
+    }
+    if (kvMap.hasOwnProperty("WARN_ZONE")) {
+      syncFsRecoverMax(state.formBaseline.WARN_ZONE);
+    }
+  }
+
+  function restoreHvFieldsFromBaseline() {
+    var base = state.formBaseline;
+    if (!base) return;
+    for (var i = 0; i < FORM_FIELDS.length; i++) {
+      var f = FORM_FIELDS[i];
+      if (!f[5]) continue;
+      var el = $(f[1]);
+      if (el && base[f[0]] !== undefined) {
+        el.value = formatFieldValue(base[f[0]], f[3]);
+      }
+    }
+    syncFsRecoverMax(base.WARN_ZONE);
+  }
+
+  function isFormDirty() {
+    var base = state.formBaseline;
+    if (!base) return false;
+    for (var i = 0; i < FORM_FIELDS.length; i++) {
+      var f = FORM_FIELDS[i];
+      if (f[5] && !state.hvUnlocked) continue;
+      var el = $(f[1]);
+      if (!el) continue;
+      var raw = String(el.value || "").trim();
+      if (!raw) return true;
+      var n = Number(raw);
+      if (!isFinite(n)) return true;
+      var curInt = Math.round(n * f[3]);
+      if (curInt !== base[f[0]]) return true;
+    }
+    return false;
   }
 
   function setDirty(on) {
@@ -620,7 +816,7 @@ function closeModal() {
       var res = await execAsync(sh("status"));
       if (myStatusGen !== statusGen || startMutGen !== mutationGen) return;
       var kv = parseKV(res.out);
-      if (kv.RESULT === "ok") {
+      if (isCmdOk(res, kv)) {
         renderStatus(kv);
       } else {
         $("phasePill").className = "status-pill offline";
@@ -637,9 +833,19 @@ function closeModal() {
     if (!opts.quiet) setBusy(true);
     mutationGen++;
     try {
-      var res = await execAsync(sh("set_conf " + pairs.join(" ")));
+      var quotedPairs = [];
+      for (var pi = 0; pi < pairs.length; pi++) {
+        if (!/^[A-Z][A-Z0-9_]*=[0-9]+$/.test(pairs[pi])) {
+          toast("无效的参数格式: " + pairs[pi]);
+          if (opts.onRollback) opts.onRollback();
+          return false;
+        }
+        quotedPairs.push("'" + pairs[pi] + "'");
+      }
+      var res = await execAsync(sh("set_conf " + quotedPairs.join(" ")));
       var kv = parseKV(res.out);
-      if (kv.RESULT === "ok") {
+      if (isCmdOk(res, kv)) {
+        syncBaselineFromPairs(pairs);
         if (kv.DEFERRED_HIGH_TEMP === "1") {
           toast("配置已保存；当前处于高温退回原厂状态，降温恢复后自动生效");
         } else if (kv.REPLUG_REQUIRED === "1") {
@@ -647,11 +853,12 @@ function closeModal() {
         } else {
           toast("配置已应用并生效");
         }
-        if (!opts.keepDirty) setDirty(false);
+        if (!opts.keepDirty) setDirty(isFormDirty());
         await loadStatus(true);
         return true;
       } else {
         toast(formatCmdError(res, kv, "保存失败"));
+        if (opts.onRollback) opts.onRollback();
         if (opts.revertOnFail) await loadStatus(true);
         return false;
       }
@@ -715,15 +922,45 @@ function closeModal() {
     }
   }
 
-  function renderCsvSelectFromLinesRaw(lines) {
-    var csvLines = [];
-    for (var i = 0; i < lines.length; i++) {
-      if (lines[i].indexOf("CSV=") === 0) csvLines.push(lines[i]);
+  function resetCsvUiEmpty(msg) {
+    csvLoadGen++;
+    state.csvDetail = null;
+    state.csvPoints = [];
+    var statsHost = $("csvStats");
+    if (statsHost) {
+      statsHost.textContent = "";
+      var placeholders = ["点数 —", "峰值功率 —", "峰值温度 —", "Reset —"];
+      for (var i = 0; i < placeholders.length; i++) {
+        var sp = document.createElement("span");
+        sp.textContent = placeholders[i];
+        statsHost.appendChild(sp);
+      }
     }
-    var key = csvLines.join("\n");
+    if ($("csvSvg")) {
+      var textEl = document.createElementNS("http://www.w3.org/2000/svg", "text");
+      textEl.setAttribute("x", "170");
+      textEl.setAttribute("y", "78");
+      textEl.setAttribute("text-anchor", "middle");
+      textEl.setAttribute("fill", "var(--mx-text-muted)");
+      textEl.setAttribute("font-size", "12");
+      textEl.textContent = msg || "暂无充电会话记录";
+      $("csvSvg").textContent = "";
+      $("csvSvg").appendChild(textEl);
+    }
+  }
+
+  function updateCsvActionButtons(hasCsv) {
+    if ($("exportCsvBtn")) $("exportCsvBtn").disabled = !hasCsv;
+    if ($("deleteCsvBtn")) $("deleteCsvBtn").disabled = !hasCsv;
+  }
+
+  function renderCsvSelectFromLinesRaw(csvLines, key) {
     var sel = $("csvSelect");
     var prevVal = sel.value;
-    if (key === lastCsvListKey && sel.options.length > 0) return prevVal;
+    if (key === lastCsvListKey && sel.options.length > 0) {
+      updateCsvActionButtons(!!prevVal);
+      return prevVal;
+    }
     lastCsvListKey = key;
 
     sel.textContent = "";
@@ -740,26 +977,28 @@ function closeModal() {
           if (sel.options[k].value === prevVal) { sel.value = prevVal; break; }
         }
       }
+      updateCsvActionButtons(true);
       return sel.value;
     }
     var emptyOpt = document.createElement("option");
     emptyOpt.value = "";
     emptyOpt.textContent = "暂无充电 CSV 记录";
     sel.appendChild(emptyOpt);
-    state.csvDetail = null;
-    $("csvSvg").innerHTML = "";
+    updateCsvActionButtons(false);
+    resetCsvUiEmpty();
     return "";
   }
 
-  // 把 CSV 列表同步到新的底部弹层；返回当前选中文件名
-  function syncCsvSheet(lines, current) {
+  function syncCsvSheet(csvLines, current) {
     var list = [], i;
-    for (i = 0; i < lines.length; i++) if (lines[i].indexOf("CSV=") === 0) list.push(lines[i].slice(4).split("|"));
+    for (i = 0; i < csvLines.length; i++) list.push(csvLines[i].slice(4).split("|"));
     var box = $("csvOptions");
     if (box) {
       box.textContent = "";
       for (i = 0; i < list.length; i++) {
         var nm = list[i][0], rows = list[i][1] || 0;
+        var rowWrap = document.createElement("div");
+        rowWrap.className = "mx-opt-row";
         var btn = document.createElement("button");
         btn.type = "button";
         btn.className = "mx-opt";
@@ -780,7 +1019,25 @@ function closeModal() {
           closeCsvSheet();
           loadCsvData(v);
         });
-        box.appendChild(btn);
+        var delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "mx-opt__del";
+        delBtn.setAttribute("data-del", nm);
+        delBtn.setAttribute("aria-label", "删除 " + nm);
+        delBtn.setAttribute("title", "删除此记录");
+        delBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+          '<polyline points="3 6 5 6 21 6"></polyline>' +
+          '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>' +
+          '<path d="M10 11v6"></path><path d="M14 11v6"></path>' +
+          '<path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>';
+        delBtn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var targetFile = this.getAttribute("data-del");
+          requestDeleteCsv(targetFile);
+        });
+        rowWrap.appendChild(btn);
+        rowWrap.appendChild(delBtn);
+        box.appendChild(rowWrap);
       }
     }
     var lbl = $("csvSelectValue");
@@ -789,7 +1046,7 @@ function closeModal() {
     if (sm) {
       var cur = null;
       for (i = 0; i < list.length; i++) if (list[i][0] === current) cur = list[i];
-      sm.textContent = cur ? (cur[1] || 0) + " 行 · 共 " + list.length + " 份会话" : "选择要绘制的 CSV 记录";
+      sm.textContent = cur ? (cur[1] || 0) + " 行 · 共 " + list.length + " 份会话" : "暂无充电会话记录";
     }
     return current || "";
   }
@@ -799,28 +1056,25 @@ function closeModal() {
     var cur = sel ? sel.value : "";
     var box = $("csvOptions");
     if (!box) return;
-    var opts = box.children;
+    var opts = box.querySelectorAll(".mx-opt");
     for (var i = 0; i < opts.length; i++) {
       opts[i].setAttribute("aria-selected", opts[i].getAttribute("data-v") === cur ? "true" : "false");
     }
     if ($("csvSelectValue")) $("csvSelectValue").textContent = cur || "—";
   }
 
-  var csvSheetBusy = false;
-  var csvSheetTimer = null;
   function openCsvSheet() {
     if (csvSheetBusy) return;
     var layer = $("csvSheet");
     if (!layer || !$("csvOptions").children.length) { toast("暂无充电会话记录"); return; }
     var sheet = layer.querySelector(".mx-sheet");
     if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }
-    // 复位上一次残留的动画态：快速"开→关"后，32ms 兜底仍可能把 is-open/is-in 补回来
     layer.classList.remove("is-open");
     sheet.classList.remove("is-in", "is-out");
     markCsvSelected();
     layer.hidden = false;
     $("csvSelectTrigger").setAttribute("aria-expanded", "true");
-    document.documentElement.classList.add("modal-open");
+    syncScrollLock();
     var started = false;
     function startAnim() {
       if (started) return;
@@ -831,13 +1085,14 @@ function closeModal() {
       if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "center" });
     }
     requestAnimationFrame(function () { requestAnimationFrame(startAnim); });
-    csvSheetTimer = setTimeout(startAnim, 32);   // 兜底：页面在后台时 rAF 不触发，避免弹层永远停在屏幕外
+    csvSheetTimer = setTimeout(startAnim, 32);
   }
+
   function closeCsvSheet() {
     var layer = $("csvSheet");
     if (!layer || layer.hidden || csvSheetBusy) return;
     csvSheetBusy = true;
-    if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }   // 防止待触发的 startAnim 把 is-open/is-in 又加回去
+    if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }
     var sheet = layer.querySelector(".mx-sheet");
     sheet.classList.remove("is-in");
     sheet.classList.add("is-out");
@@ -845,27 +1100,38 @@ function closeModal() {
     setTimeout(function () {
       layer.hidden = true;
       sheet.classList.remove("is-out");
-      document.documentElement.classList.remove("modal-open");
       if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "false");
       csvSheetBusy = false;
+      syncScrollLock();
     }, 270);
   }
 
   function renderCsvSelectFromLines(lines) {
-    var v = renderCsvSelectFromLinesRaw(lines);
-    syncCsvSheet(lines, v);
+    var csvLines = [];
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].indexOf("CSV=") === 0) csvLines.push(lines[i]);
+    }
+    var key = csvLines.join("\n");
+    var sel = $("csvSelect");
+    var unchanged = (key === lastCsvListKey && sel && sel.options.length > 0);
+    var v = renderCsvSelectFromLinesRaw(csvLines, key);
+    if (!unchanged) {
+      syncCsvSheet(csvLines, v);
+    } else {
+      markCsvSelected();
+    }
     return v;
   }
 
   async function loadDiag(includeCsvChart) {
     var res = await execAsync(sh("diag"));
     var kv = parseKV(res.out);
-    if (kv.RESULT !== "ok") {
+    if (!isCmdOk(res, kv)) {
       if (hasKsu()) toast(formatCmdError(res, kv, "加载诊断信息失败"));
-      return;
+      return false;
     }
     var raw = String(res.out || "");
-    var split = raw.split(/\r?\n---BEGIN---\r?\n/);
+    var split = raw.split(/\r?\n---BEGIN---(?:\r?\n|$)/);
     var headLines = split[0].split(/\r?\n/);
     renderNodesFromLines(headLines);
     var firstCsv = renderCsvSelectFromLines(headLines);
@@ -874,12 +1140,24 @@ function closeModal() {
     if (includeCsvChart && firstCsv) {
       await loadCsvData(firstCsv);
     }
+    return true;
+  }
+
+  function triggerLoadDiag(includeCsvChart) {
+    if (state.csvLoading) return;
+    state.csvLoading = true;
+    loadDiag(includeCsvChart).then(function (ok) {
+      if (ok && includeCsvChart) state.csvLoaded = true;
+      state.csvLoading = false;
+    }, function () {
+      state.csvLoading = false;
+    });
   }
 
   async function loadNodes() {
     var res = await execAsync(sh("nodes"));
     var kv = parseKV(res.out);
-    if (kv.RESULT !== "ok") {
+    if (!isCmdOk(res, kv)) {
       if (hasKsu()) toast(formatCmdError(res, kv, "读取节点失败"));
       return false;
     }
@@ -890,7 +1168,7 @@ function closeModal() {
   async function loadLogs() {
     var res = await execAsync(sh("logs 120"));
     var kv = parseKV(res.out);
-    if (kv.RESULT !== "ok") {
+    if (!isCmdOk(res, kv)) {
       if (hasKsu()) toast(formatCmdError(res, kv, "读取日志失败"));
       return false;
     }
@@ -945,8 +1223,6 @@ function closeModal() {
     var out = [];
     for (var i = 0; i < rows.length; i++) {
       var c = rows[i].split(",");
-      // 跳过表头/init 行/空行：SOC 与 VBAT 必须是纯数字且电压 > 0，
-      // 否则会生成一个"电流 0、功率 0、温度 0"的假点（既污染极值标注也会让曲线末端掉到 0）
       var s0 = String(c[0] || "").trim(), s1 = String(c[1] || "").trim(), s2 = String(c[2] || "").trim();
       if (!/^[0-9]+(\.[0-9]+)?$/.test(s0) || !/^[0-9]+$/.test(s1) || !/^[0-9]+$/.test(s2)) continue;
       if (Number(s2) <= 0) continue;
@@ -1021,52 +1297,13 @@ function closeModal() {
     grid.appendChild(createKvCell("等效容量与事件", fccVal, "保护 " + valOr(kv.PROTECT_HITS, 0) + " · TR " + valOr(kv.TIMER_DONE, 0) + " · CV " + cvText + (badRows > 0 ? " · 坏行 " + badRows + " 已跳过" : "")));
   }
 
-  function abbrVal(v, meta) {
-    var unit = meta.unit || "";
-    if (unit === "mA" && Math.abs(v) >= 1000) return (v / 1000).toFixed(2) + "A";
-    if (Math.abs(v) >= 10000) return (v / 1000).toFixed(1) + "k" + unit;
-    return v.toFixed(meta.dec === 3 ? 2 : (meta.dec === 1 ? 1 : 0)) + unit;
-  }
-
   function niceCeil(v, steps) {
     for (var i = 0; i < steps.length; i++) { if (v <= steps[i]) return steps[i]; }
     var m = steps[steps.length - 1];
     return Math.ceil(v / m) * m;
   }
 
-  // 多量纲显示策略（参考 BatteryRecorder 的做法，但修正它的问题）：
-  //   左轴 = 功率(包)   —— 唯一"真轴"，也是会话主指标
-  //   右轴 = 电流(包)   —— 语义**永久固定**，不再"谁先开谁占右"
-  //   温度 / SOC / 电压 —— 归一化曲线，固定物理域，无刻度、只标极值
-  // 这样 W÷V 反推电流的错误（BR 的 ×2 坑）也不会发生：口径在浮层与轴标题里写明。
-;
-
-  // 归一化曲线的显示域：跟随本次会话数据（留 8% 余量），保证最小跨度
-  // 降采样：时间桶内保留 首/最小/最大/末 四个真实采样点（保尖峰，绝不插值）
-  function downsampleIdx(points, key, target) {
-    var n = points.length;
-    if (n <= target) { var all = []; for (var q = 0; q < n; q++) all.push(q); return all; }
-    var buckets = Math.max(1, Math.floor(target / 4));
-    var size = Math.ceil(n / buckets);
-    var out = [], seen = {};
-    for (var b = 0; b < n; b += size) {
-      var e = Math.min(n - 1, b + size - 1);
-      var iMin = b, iMax = b;
-      for (var i2 = b; i2 <= e; i2++) {
-        var v2 = getSeriesVal(points[i2], key);
-        if (v2 < getSeriesVal(points[iMin], key)) iMin = i2;
-        if (v2 > getSeriesVal(points[iMax], key)) iMax = i2;
-      }
-      var cand = [b, iMin, iMax, e].sort(function (x, y) { return x - y; });
-      for (var c = 0; c < cand.length; c++) {
-        if (!seen[cand[c]]) { seen[cand[c]] = 1; out.push(cand[c]); }
-      }
-    }
-    return out;
-  }
-
-  // 覆盖层元素一次性创建，拖动时只改属性（不重建 DOM）
-  var csvScrubEls = null;
+  // 多量纲策略：左轴为 2S 包功率(W)；其余指标归一化显示（电流 0~峰值档、温度 20℃ 档、SOC 0~100%、单芯电压 2.8~5.0V）
   function buildScrubOverlay(svg) {
     var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("id", "csvScrubGroup");
@@ -1092,7 +1329,6 @@ function closeModal() {
     csvScrubEls = { g: g, line: line, dots: dots };
   }
 
-  var csvReadoutEls = null;
   function syncSeriesChipsUi() {
     var bar = $("csvSeriesBar");
     if (!bar) return;
@@ -1135,8 +1371,7 @@ function closeModal() {
     csvReadoutEls = { box: box, timeEl: timeEl, noteEl: noteEl, vals: vals };
   }
 
-  // 温度轴：按 20℃ 档位吸附（BatteryRecorder 的 computeTempAxisRange 思路），
-  // 避免"37.9→41.7℃"这种 4℃ 变化被拉满整个高度
+  // 温度轴按 20℃ 档位吸附，避免小幅温升被拉满整个高度
   function tempBucketDomain(points) {
     var lo = Infinity, hi = -Infinity;
     for (var i = 0; i < points.length; i++) {
@@ -1172,17 +1407,20 @@ function closeModal() {
     var W = 360, H = 198, padL = 21, padR = 10, padT = 27, padB = 20;
     var plotW = W - padL - padR, plotH = H - padT - padB;
 
-    var maxP = 0;
-    for (var k = 0; k < points.length; k++) if (points[k].power > maxP) maxP = points[k].power;
+    var maxP = 0, maxI = 0;
+    for (var k = 0; k < points.length; k++) {
+      if (points[k].power > maxP) maxP = points[k].power;
+      if (points[k].ibat > maxI) maxI = points[k].ibat;
+    }
     maxP = Math.max(maxP, num(kv.PEAK_W, 0));
-    // 覆盖到 200W（本机峰值 124W），4 等分后每格都是整数
     var axP = niceCeil(maxP * 1.06, [20, 30, 40, 60, 80, 100, 120, 140, 160, 200]);
-    // 与 BatteryRecorder 一致：SOC 固定 0~100、单芯电压固定 2.8~5.0V、
-    // 温度按 20℃ 档位、电流按自身 min~max（BR 不显示电流，这条是我们自己的取舍）
-    var domains = { temp: tempBucketDomain(points), soc: { lo: 0, hi: 100 }, vbat: { lo: 2.8, hi: 5.0 }, current: { lo: 0, hi: niceCeil(Math.max(1000, (function () {
-      var mx = 0; for (var ci2 = 0; ci2 < points.length; ci2++) if (points[ci2].ibat > mx) mx = points[ci2].ibat;
-      return mx * 1.05;
-    })()), [2000, 4000, 6000, 8000, 10000, 12000, 14000]) } };
+    // SOC 固定 0~100%、单芯电压固定 2.8~5.0V、温度按 20℃ 档位、电流 0~niceCeil(峰值)
+    var domains = {
+      temp: tempBucketDomain(points),
+      soc: { lo: 0, hi: 100 },
+      vbat: { lo: 2.8, hi: 5.0 },
+      current: { lo: 0, hi: niceCeil(Math.max(1000, maxI * 1.05), [2000, 4000, 6000, 8000, 10000, 12000, 14000]) }
+    };
 
     var t0 = points[0].ts, t1 = points[points.length - 1].ts;
     var useTs = points.length > 1 && t1 > t0 && t0 > 0;
@@ -1199,7 +1437,7 @@ function closeModal() {
         if (mm.key === "power") { val = pt.power; ry = val / axP; }
         else { var d = domains[mm.key] || { lo: 0, hi: 1 }; val = getSeriesVal(pt, mm.key); ry = (val - d.lo) / (d.hi - d.lo || 1); }
         ry = Math.max(0, Math.min(1, ry));
-        // 功率用整轴；其余系列归一化后在绘图区 90% 高度内展开（顶部留白，避免与轴标题打架）
+        // 功率用整轴；其余系列在绘图区上方 92% 高度内展开（底部留 8% 缓冲）
         var yy2 = (mm.key === "power") ? (H - padB - ry * plotH) : (padT + (1 - ry) * plotH * 0.92);
         ysArr[mm.key].push(yy2);
       }
@@ -1219,16 +1457,17 @@ function closeModal() {
       html.push('<text x="2" y="9" text-anchor="start" fill="var(--mx-text-muted)" font-size="9" font-weight="600">功率 W</text>');
     }
 
-    // 降采样后绘制（保尖峰），但命中/读数仍用全量真实点
+    // 后端已按极值+事件保真降采样（<=160 点），前端直接全量绘制
     for (var ci = 0; ci < active.length; ci++) {
       var m2 = active[ci];
-      var idxs = downsampleIdx(points, m2.key, 600);
       var buf = [];
-      for (var ii = 0; ii < idxs.length; ii++) buf.push(px[idxs[ii]].toFixed(1) + "," + ysArr[m2.key][idxs[ii]].toFixed(1));
+      for (var ii = 0; ii < points.length; ii++) {
+        buf.push(px[ii].toFixed(1) + "," + ysArr[m2.key][ii].toFixed(1));
+      }
       html.push('<polyline fill="none" stroke="' + m2.color + '" stroke-width="' + (m2.key === "power" ? 1.6 : 1.1) + '" stroke-linejoin="round" stroke-linecap="round" points="' + buf.join(" ") + '"/>');
     }
 
-    // 各系列最高/最低点标注（同侧按系列序号错行，避免堆在一起）
+    // 各系列最高/最低点标注（带简易碰撞检测顺移，避免文字重叠）
     var placed = [];
     for (var ti = 0; ti < active.length; ti++) {
       var mm2 = active[ti];
@@ -1249,7 +1488,6 @@ function closeModal() {
           : v.toFixed(3) + "V";
         html.push('<circle cx="' + px[idx2].toFixed(1) + '" cy="' + yy.toFixed(1) + '" r="2.4" fill="' + mm2.color + '"/>');
         var tx = Math.max(padL + 20, Math.min(W - padR - 18, px[idx2]));
-        // 先贴着点放；只有和已放置的标签撞车时才顺移，尽量别离开曲线
         var topL = padT + 4, botL = H - padB + 2;
         var ty = isMax ? (yy - 5) : (yy + 9);
         for (var attempt = 0; attempt < 4; attempt++) {
@@ -1326,12 +1564,24 @@ function closeModal() {
   }
 
   function friendlyNote(note) {
-    var s = "";
-    var mAdj = /adj=(-?\d+)/.exec(note || "");
-    var mErr = /err=(-?\d+)/.exec(note || "");
-    if (mAdj) s += "每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%";
-    if (mErr) s += (s ? " · " : "") + "电压误差 " + mErr[1] + " mV";
-    return s;
+    var raw = String(note || "").trim();
+    if (!raw) return "";
+    var out = [];
+    if (NOTE_EVENT_MAP[raw]) {
+      return NOTE_EVENT_MAP[raw];
+    }
+    for (var k in NOTE_EVENT_MAP) {
+      if (NOTE_EVENT_MAP.hasOwnProperty(k) && raw.indexOf(k) === 0 && (raw.length === k.length || /[\s:(]/.test(raw.charAt(k.length)))) {
+        out.push(NOTE_EVENT_MAP[k]);
+        break;
+      }
+    }
+    var mAdj = /adj=(-?\d+)/.exec(raw);
+    var mErr = /err=(-?\d+)/.exec(raw);
+    if (mAdj) out.push("每拍调整 " + (Number(mAdj[1]) > 0 ? "+" : "") + mAdj[1] + "%");
+    if (mErr) out.push("电压误差 " + mErr[1] + " mV");
+    if (out.length) return out.join(" · ");
+    return raw;
   }
 
   function renderCsvDetailReadout() {
@@ -1416,10 +1666,20 @@ function closeModal() {
   }
 
   async function loadCsvData(filename) {
-    if (!filename) return;
-    var res = await execAsync(sh("csv_read " + filename));
+    if (!filename) return false;
+    if (!isValidCsvName(filename)) {
+      toast("无效的记录文件名");
+      return false;
+    }
+    var myGen = ++csvLoadGen;
+    var res = await execAsync(sh("csv_read '" + filename + "'"));
+    if (myGen !== csvLoadGen) return false;
     var kv = parseKV(res.out);
-    if (kv.RESULT !== "ok") return;
+    if (!isCmdOk(res, kv)) {
+      resetCsvUiEmpty("读取充电记录失败");
+      toast(formatCmdError(res, kv, "读取充电记录失败"));
+      return false;
+    }
 
     var protoLabel = PROTO_MAP[kv.PROTO] || (kv.PROTO || "—");
     var statsHost = $("csvStats");
@@ -1445,6 +1705,56 @@ function closeModal() {
     if (modal && !modal.hidden) {
       openCsvModal();
     }
+    return true;
+  }
+
+  function requestDeleteCsv(filename) {
+    if (state.busy) return;
+    if (!filename || !isValidCsvName(filename)) {
+      toast("暂无可删除的 CSV 记录");
+      return;
+    }
+    openModal("删除充电记录", "确认永久删除 " + filename + "？此操作不可撤销。", function () {
+      enqueueMutation(async function () {
+        setBusy(true);
+        try {
+          var res = await execAsync(sh("csv_delete '" + filename + "'"));
+          var kv = parseKV(res.out);
+          if (!isCmdOk(res, kv)) {
+            toast(formatCmdError(res, kv, "删除记录失败"));
+            return;
+          }
+          var sel = $("csvSelect");
+          var curSelected = (sel && sel.value) || (state.csvDetail ? state.csvDetail.file : "");
+          var isCurrent = (filename === curSelected) || !!(state.csvDetail && state.csvDetail.file === filename);
+          lastCsvListKey = null;
+          if (isCurrent) {
+            closeCsvModal();
+            closeCsvSheet();
+            if (sel) sel.value = "";
+            resetCsvUiEmpty();
+            updateCsvActionButtons(false);
+            if ($("csvSelectValue")) $("csvSelectValue").textContent = "—";
+            if ($("csvSelectSummary")) $("csvSelectSummary").textContent = "暂无充电会话记录";
+            await loadDiag(true);
+          } else {
+            var ok = await loadDiag(false);
+            if (ok) {
+              var nowSel = sel ? sel.value : "";
+              if (!nowSel) {
+                closeCsvModal();
+                closeCsvSheet();
+              } else if (nowSel !== curSelected) {
+                await loadCsvData(nowSel);
+              }
+            }
+          }
+          toast("已删除记录: " + filename);
+        } finally {
+          setBusy(false);
+        }
+      });
+    });
   }
 
   function renderCsvChart(points) {
@@ -1485,7 +1795,32 @@ function closeModal() {
 
   var TAB_NAMES = ["overview", "tuning", "diag"];
   var TAB_ORDER = { overview: 0, tuning: 1, diag: 2 };
-  var curIdx = 0, baseX = 0, slideTimer = 0;
+  var curIdx = 0, baseX = 0, slideTimer = 0, slideListener = null;
+
+  function clearSlideWait() {
+    if (slideTimer) { clearTimeout(slideTimer); slideTimer = 0; }
+    if (slideListener) {
+      var track = $("mxTrack");
+      if (track) track.removeEventListener("transitionend", slideListener);
+      slideListener = null;
+    }
+  }
+
+  function afterSlide(fn) {
+    clearSlideWait();
+    var track = $("mxTrack");
+    var done = false;
+    function run(e) {
+      if (e && e.target !== track) return;
+      if (done) return;
+      done = true;
+      clearSlideWait();
+      fn();
+    }
+    slideListener = run;
+    if (track) track.addEventListener("transitionend", run);
+    slideTimer = setTimeout(function () { run(); }, 460);
+  }
 
   function applyTab(i) {
     i = Math.max(0, Math.min(TAB_NAMES.length - 1, i));
@@ -1508,22 +1843,23 @@ function closeModal() {
       navs[j].classList.toggle("active", navs[j].getAttribute("data-tab") === tab);
     }
     state.tab = tab;
-    // 图表重绘推迟到滑轨过渡结束：跨页时面板宽度变化会触发 SVG 重新测量+重绘，
-    // 与 400ms 的 transform 过渡抢主线程，就是"跨页切图表缩小时的掉帧"
-    function afterSlide(fn) {
-      if (slideTimer) clearTimeout(slideTimer);
-      var done = false;
-      function run() { if (done) return; done = true; if (track) track.removeEventListener("transitionend", run); fn(); }
-      if (track) track.addEventListener("transitionend", run);
-      slideTimer = setTimeout(run, 460);
-    }
-    if (tab === "overview" && state.csvLoaded) {
-      afterSlide(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} });
-    }
-    if (tab === "diag") {
-      var needChart = !state.csvLoaded;
-      state.csvLoaded = true;
-      afterSlide(function () { loadDiag(needChart); });
+    clearSlideWait();
+    if (tab === "overview") {
+      if (state.csvLoaded) {
+        afterSlide(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} });
+      } else {
+        afterSlide(function () { triggerLoadDiag(true); });
+      }
+    } else if (tab === "diag") {
+      afterSlide(function () {
+        if (state.tab !== "diag") return;
+        if (state.csvLoaded) {
+          loadNodes();
+          loadLogs();
+        } else {
+          triggerLoadDiag(true);
+        }
+      });
     }
   }
 
@@ -1532,7 +1868,6 @@ function closeModal() {
     applyTab(TAB_ORDER[tab]);
   }
 
-  // 跟手滑轨画布
   function recalcBase() {
     var track = $("mxTrack"), wrapEl = $("mxSwipe");
     if (!track || !wrapEl) return;
@@ -1545,8 +1880,6 @@ function closeModal() {
     var wrap = $("mxSwipe"), track = $("mxTrack");
     if (!wrap || !track) return;
     var N = TAB_NAMES.length, sx = 0, sy = 0, dx = 0, axis = null, dragging = false, raf2 = 0;
-    // 直接写 transform（不要经 CSS 变量：变量变化会 invalidate 整棵子树，
-    // 等于每次拖动都让三个面板全部样式重算 —— 这就是卡顿感来源）
     function paint() { raf2 = 0; track.style.transform = "translate3d(" + (baseX + dx) + "px,0,0)"; }
     function sched() { if (!raf2) raf2 = requestAnimationFrame(paint); }
     wrap.addEventListener("touchstart", function (e) {
@@ -1560,20 +1893,23 @@ function closeModal() {
     }, { passive: true });
     wrap.addEventListener("touchmove", function (e) {
       if (!dragging || e.touches.length !== 1) return;
+      if (axis === "v") return;
       var mx = e.touches[0].clientX - sx, my = e.touches[0].clientY - sy;
       if (axis === null) {
-        var amx = Math.abs(mx);
-        if (amx === 0 || amx < Math.abs(my)) return;   // 纵向优先：交给原生滚动
+        var amx = Math.abs(mx), amy = Math.abs(my);
+        if (amy > 6 && amy > amx) { axis = "v"; return; }
+        if (amx <= 6 || amx <= amy) return;
         axis = "h";
       }
       if (e.cancelable) e.preventDefault();
       var d = mx;
-      if ((curIdx === 0 && d > 0) || (curIdx === N - 1 && d < 0)) d /= 3;   // 边缘阻尼
+      if ((curIdx === 0 && d > 0) || (curIdx === N - 1 && d < 0)) d /= 3;
       dx = d; sched();
     }, { passive: false });
     function end() {
       if (!dragging) return;
       dragging = false; axis = null;
+      if (raf2) { cancelAnimationFrame(raf2); raf2 = 0; }
       track.classList.remove("is-dragging");
       var w = wrap.clientWidth || 0;
       var th = w ? Math.min(w * 0.22, 96) : 64;
@@ -1582,13 +1918,13 @@ function closeModal() {
       else if (dx > th && curIdx > 0) next = curIdx - 1;
       dx = 0;
       track.style.transform = "translate3d(" + baseX + "px,0,0)";
-      applyTab(next);
+      if (next !== curIdx) applyTab(next);
     }
     wrap.addEventListener("touchend", end, { passive: true });
     wrap.addEventListener("touchcancel", end, { passive: true });
   }
 
-  // 部分 Android WebView 对非 <a> 元素的 :active 不即时生效，补 is-pressed
+  // Android WebView 对非 <a> 元素的 :active 不即时生效，补 is-pressed
   (function bindNavPress() {
     var items = document.querySelectorAll(".nav-item");
     for (var i = 0; i < items.length; i++) {
@@ -1603,7 +1939,6 @@ function closeModal() {
     }
   })();
 
-  // 首次触摸时尝试进入全屏（隐藏状态栏/任务栏）；WebView 不支持则静默失败
   function tryFullscreen() {
     try {
       if (document.fullscreenElement) return;
@@ -1615,9 +1950,7 @@ function closeModal() {
   }
 
   function initTheme() {
-    // 与「一加13解容」一致：默认完全跟随系统（不持久化），只有本次会话手动切过才覆盖
-    // 这样系统切换深色时页面会自动跟随，不会因为上次点过按钮而"卡"在某个主题
-    // 三态循环：跟随系统 -> 浅色 -> 深色 -> 跟随系统
+    // 默认跟随系统，三态循环：跟随系统 -> 浅色 -> 深色 -> 跟随系统
     onEl("themeBtn", "click", function () {
       var cur = document.documentElement.getAttribute("data-theme") || "auto";
       var next = cur === "auto" ? "light" : (cur === "light" ? "dark" : "auto");
@@ -1632,19 +1965,16 @@ function closeModal() {
   }
 
   function bindEvents() {
-    // 面板级事件委托：任何输入变动都标记 dirty（避免个别输入没绑上监听时保存栏不出现）
-  (function bindDirtyDelegation() {
-    var panel = $("tab-tuning");
-    if (!panel) return;
-    panel.addEventListener("input", function () { if (!state.dirty) setDirty(true); }, true);
-    panel.addEventListener("change", function () { if (!state.dirty) setDirty(true); }, true);
-    // 开关/分段按钮是 <button>，改状态时不触发 input/change，要单独兜
-    panel.addEventListener("click", function (e) {
-      var t = e.target;
-    }, true);
-  })();
+    // Tab 2 表单输入级事件委托：实时与 formBaseline 比对更新 dirty 状态
+    (function bindDirtyDelegation() {
+      var panel = $("tab-tuning");
+      if (!panel) return;
+      function syncDirty() { setDirty(isFormDirty()); }
+      panel.addEventListener("input", syncDirty, true);
+      panel.addEventListener("change", syncDirty, true);
+    })();
 
-  // Bottom nav
+    // 底部导航
     var navs = document.querySelectorAll(".nav-item");
     for (var i = 0; i < navs.length; i++) {
       navs[i].addEventListener("click", function () {
@@ -1652,139 +1982,244 @@ function closeModal() {
       });
     }
 
-    onEl("refreshBtn", "click", async function () {
+    onEl("refreshBtn", "click", function () {
       if (state.busy) return;
       loadStatus(true);
-      if (state.tab === "diag") { loadDiag(true); }
+      if (state.tab === "diag") loadDiag(true);
       toast("已刷新");
     });
 
+    // Tab 2 协议开关（串行化 + 乐观更新 + 失败本地回滚，与表单 dirty 隔离）
     function handleProtoSwitchClick(cfgKey, switchId) {
-      if (!state.status) return;
-      var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
-      var curV = state.status.CFG_VOOC_ENABLE === "0" ? "0" : "1";
-      var curP = state.status.CFG_PPS_ENABLE === "0" ? "0" : "1";
-      var curVal = state.status[cfgKey] === "0" ? "0" : "1";
-      var next = curVal === "1" ? "0" : "1";
+      enqueueMutation(async function () {
+        if (!state.status) return;
+        var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
+        var curV = state.status.CFG_VOOC_ENABLE === "0" ? "0" : "1";
+        var curP = state.status.CFG_PPS_ENABLE === "0" ? "0" : "1";
+        var prevVal = state.status[cfgKey] === "0" ? "0" : "1";
+        var next = prevVal === "1" ? "0" : "1";
 
-      var nextU = cfgKey === "CFG_UFCS_ENABLE" ? next : curU;
-      var nextV = cfgKey === "CFG_VOOC_ENABLE" ? next : curV;
-      var nextP = cfgKey === "CFG_PPS_ENABLE" ? next : curP;
+        var nextU = cfgKey === "CFG_UFCS_ENABLE" ? next : curU;
+        var nextV = cfgKey === "CFG_VOOC_ENABLE" ? next : curV;
+        var nextP = cfgKey === "CFG_PPS_ENABLE" ? next : curP;
 
-      if (nextU === "0" && nextV === "0" && nextP === "0") {
-        setSwitch(switchId, curVal === "1");
-        toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
-        return;
-      }
+        if (nextU === "0" && nextV === "0" && nextP === "0") {
+          setSwitch(switchId, prevVal === "1");
+          toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
+          return;
+        }
 
-      setSwitch(switchId, next === "1");
-      state.status[cfgKey] = next;
-      var confKey = cfgKey.replace(/^CFG_/, "");
-      applyConfPairs([confKey + "=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
+        setSwitch(switchId, next === "1");
+        state.status[cfgKey] = next;
+        var confKey = cfgKey.replace(/^CFG_/, "");
+        await applyConfPairs([confKey + "=" + next], {
+          quiet: true,
+          revertOnFail: true,
+          keepDirty: true,
+          onRollback: function () {
+            if (state.status) state.status[cfgKey] = prevVal;
+            setSwitch(switchId, prevVal === "1");
+          }
+        });
+      });
     }
 
-    // Overview Switches (optimistic UI, isolated from Tab 2 dirty state)
-    onEl("ufcsSwitch", "click", function () {
-      handleProtoSwitchClick("CFG_UFCS_ENABLE", "ufcsSwitch");
-    });
-
-    onEl("voocSwitch", "click", function () {
-      handleProtoSwitchClick("CFG_VOOC_ENABLE", "voocSwitch");
-    });
-
-    onEl("ppsSwitch", "click", function () {
-      handleProtoSwitchClick("CFG_PPS_ENABLE", "ppsSwitch");
-    });
+    onEl("ufcsSwitch", "click", function () { handleProtoSwitchClick("CFG_UFCS_ENABLE", "ufcsSwitch"); });
+    onEl("voocSwitch", "click", function () { handleProtoSwitchClick("CFG_VOOC_ENABLE", "voocSwitch"); });
+    onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("CFG_PPS_ENABLE", "ppsSwitch"); });
 
     onEl("timerResetSwitch", "click", function () {
-      if (!state.status) return;
-      var next = state.status.CFG_TIMER_RESET_ENABLE === "1" ? "0" : "1";
-      setSwitch("timerResetSwitch", next === "1");
-      state.status.CFG_TIMER_RESET_ENABLE = next;
-      applyConfPairs(["TIMER_RESET_ENABLE=" + next], { quiet: true, revertOnFail: true, keepDirty: true });
+      enqueueMutation(async function () {
+        if (!state.status) return;
+        var prevVal = state.status.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
+        var next = prevVal === "1" ? "0" : "1";
+        setSwitch("timerResetSwitch", next === "1");
+        state.status.CFG_TIMER_RESET_ENABLE = next;
+        await applyConfPairs(["TIMER_RESET_ENABLE=" + next], {
+          quiet: true,
+          revertOnFail: true,
+          keepDirty: true,
+          onRollback: function () {
+            if (state.status) state.status.CFG_TIMER_RESET_ENABLE = prevVal;
+            setSwitch("timerResetSwitch", prevVal === "1");
+          }
+        });
+      });
     });
 
-    // Service actions
-    onEl("restartSvcBtn", "click", function () {
-      openModal("重启控制服务", "将停止当前控制器并清理全部强控节点后拉起 service.sh（开机缓冲约 25 秒）。是否继续？", async function () {
+    // Tab 2 内核钩子配置开关：写 cvchg.conf，由运行中的 cvchg.sh 热同步，不直接裸写内核节点
+    function enqueueHookToggle(switchId, cfgKey, confKey, extraPairs) {
+      return enqueueMutation(async function () {
+        if (!state.status || state.status.HOOK_LOADED !== "1") return;
+        var prevVal = state.status[cfgKey] === "1" ? "1" : "0";
+        var nextVal = prevVal === "1" ? "0" : "1";
+        var pairs = [confKey + "=" + nextVal];
+        if (extraPairs && extraPairs.length) pairs = pairs.concat(extraPairs);
+        setSwitch(switchId, nextVal === "1");
+        state.status[cfgKey] = nextVal;
+        await applyConfPairs(pairs, {
+          quiet: true,
+          revertOnFail: true,
+          keepDirty: true,
+          onRollback: function () {
+            if (state.status) state.status[cfgKey] = prevVal;
+            setSwitch(switchId, prevVal === "1");
+          }
+        });
+      });
+    }
+    onEl("ladderSwitch", "click", function () {
+      if (!state.status || state.status.HOOK_LOADED !== "1") return;
+      var curOn = state.status.CFG_LADDER_HOOK_ENABLE === "1";
+      var curPpsSp = num(state.status.CFG_PPS_SETPOINT, 4560);
+      if (curOn && curPpsSp > 4490) {
+        openModal(
+          "关闭阶梯末档改写",
+          "当前 PPS_SETPOINT 为 " + curPpsSp + "mV（>4490mV）。关闭阶梯钩子将同步把 PPS_SETPOINT 降至 4480mV 以避开三方 PPS 4500mV 掉压门限，是否继续？",
+          function () {
+            enqueueMutation(async function () {
+              if (!state.status || state.status.HOOK_LOADED !== "1") return;
+              var prevVal = state.status.CFG_LADDER_HOOK_ENABLE === "1" ? "1" : "0";
+              if (prevVal === "0") return;
+              setSwitch("ladderSwitch", false);
+              state.status.CFG_LADDER_HOOK_ENABLE = "0";
+              var ok = await applyConfPairs(["LADDER_HOOK_ENABLE=0", "PPS_SETPOINT=4480"], {
+                quiet: true,
+                revertOnFail: true,
+                keepDirty: true,
+                onRollback: function () {
+                  if (state.status) state.status.CFG_LADDER_HOOK_ENABLE = prevVal;
+                  setSwitch("ladderSwitch", prevVal === "1");
+                }
+              });
+              if (ok) {
+                if (state.formBaseline) state.formBaseline.PPS_SETPOINT = 4480;
+                if (state.status) state.status.CFG_PPS_SETPOINT = "4480";
+                if ($("inPpsSetpoint")) $("inPpsSetpoint").value = "4480";
+                setDirty(isFormDirty());
+              }
+            });
+          }
+        );
+        return;
+      }
+      enqueueHookToggle("ladderSwitch", "CFG_LADDER_HOOK_ENABLE", "LADDER_HOOK_ENABLE");
+    });
+    onEl("fullHookSwitch", "click", function () {
+      enqueueHookToggle("fullHookSwitch", "CFG_FULL_HOOK_ENABLE", "FULL_HOOK_ENABLE");
+    });
+
+    onEl("ladderResetBtn", "click", function () {
+      if (state.busy) return;
+      enqueueMutation(async function () {
         setBusy(true);
         mutationGen++;
         try {
-          var res = await execAsync(sh("restart_service"));
+          var res = await execAsync(sh("set_hook reset 1"));
           var kv = parseKV(res.out);
-          if (kv.RESULT !== "ok") {
-            toast(formatCmdError(res, kv, "重启控制服务失败"));
+          if (!isCmdOk(res, kv)) {
+            toast(formatCmdError(res, kv, "重置阶梯钩子失败"));
+            await loadStatus(true);
             return;
           }
-          toast("服务已重启，约 25 秒后重新接入监听");
-          setTimeout(function () { loadStatus(true); }, 1500);
+          toast("已清除停写标记，拔插充电器后生效");
+          await loadStatus(true);
         } finally { setBusy(false); }
+      });
+    });
+
+    // Tab 1 服务与安全运维按钮
+    onEl("restartSvcBtn", "click", function () {
+      if (state.busy) return;
+      openModal("重启控制服务", "将停止当前控制器并清理全部强控节点与内核钩子后重新拉起 service.sh（已启动系统将立即重连监听）。是否继续？", function () {
+        enqueueMutation(async function () {
+          setBusy(true);
+          mutationGen++;
+          try {
+            var res = await execAsync(sh("restart_service"));
+            var kv = parseKV(res.out);
+            if (!isCmdOk(res, kv)) {
+              toast(formatCmdError(res, kv, "重启控制服务失败"));
+              return;
+            }
+            toast("服务已重启，正在重新接入监听");
+            setTimeout(function () { loadStatus(true); }, 1500);
+          } finally { setBusy(false); }
+        });
       });
     });
 
     onEl("stopClearBtn", "click", function () {
-      openModal("停用控充并释放节点", "将停止所有后台服务、清零全部强控 votable 节点并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", async function () {
-        setBusy(true);
-        mutationGen++;
-        try {
-          var res = await execAsync(sh("stop_and_clear"));
-          var kv = parseKV(res.out);
-          if (kv.RESULT !== "ok") {
-            toast(formatCmdError(res, kv, "停用控充失败"));
+      if (state.busy) return;
+      openModal("停用控充并释放节点", "将停止所有后台服务、清零全部强控 votable 节点与内核钩子并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", function () {
+        enqueueMutation(async function () {
+          setBusy(true);
+          mutationGen++;
+          try {
+            var res = await execAsync(sh("stop_and_clear"));
+            var kv = parseKV(res.out);
+            if (!isCmdOk(res, kv)) {
+              toast(formatCmdError(res, kv, "停用控充失败"));
+              await loadStatus(true);
+              return;
+            }
+            toast("已停用控充并释放全部强控节点");
             await loadStatus(true);
-            return;
-          }
-          toast("已停用控充并释放全部强控节点");
-          await loadStatus(true);
-        } finally { setBusy(false); }
+          } finally { setBusy(false); }
+        });
       });
     });
 
     onEl("clearNodesBtn", "click", function () {
-      openModal("仅清强控节点 / MMI", "会清空 FV_MAX/CHG_DISABLE 等强制写入节点并释放控制（不停止服务），确定继续？", async function () {
-        setBusy(true);
-        mutationGen++;
-        try {
-          var res = await execAsync(sh("clear_forces"));
-          var kv = parseKV(res.out);
-          toast(kv.RESULT === "ok" ? "已清空强控节点" : formatCmdError(res, kv, "清理失败"));
-        } finally {
-          setBusy(false);
-          await loadStatus(true);
-        }
+      if (state.busy) return;
+      if (state.status && num(state.status.ZW_PID, 0) > 0) {
+        toast("充电中请先停止接管");
+        return;
+      }
+      openModal("仅清强控节点 / MMI", "会清空 FV_MAX/CHG_DISABLE 等强制写入节点并释放控制（仅在非充电接管期可用），确定继续？", function () {
+        enqueueMutation(async function () {
+          setBusy(true);
+          mutationGen++;
+          try {
+            var res = await execAsync(sh("clear_forces"));
+            var kv = parseKV(res.out);
+            toast(isCmdOk(res, kv) ? "已清空强控节点" : formatCmdError(res, kv, "清理失败"));
+          } finally {
+            setBusy(false);
+            await loadStatus(true);
+          }
+        });
       });
     });
 
     onEl("resetConfBtn", "click", function () {
-      openModal("恢复默认配置", "将把 cvchg.conf 重置为默认参数（balanced + UFCS/VOOC/PPS 全开）。确认重置？", async function () {
-        setBusy(true);
-        mutationGen++;
-        try {
-          var res = await execAsync(sh("reset_conf"));
-          var kv = parseKV(res.out);
-          if (kv.RESULT !== "ok") {
-            toast(formatCmdError(res, kv, "恢复默认配置失败"));
+      if (state.busy) return;
+      openModal("恢复默认配置", "将把 cvchg.conf 重置为默认参数（智能温控 45.0°C + UFCS/VOOC/PPS 全开）。确认重置？", function () {
+        enqueueMutation(async function () {
+          setBusy(true);
+          mutationGen++;
+          try {
+            var res = await execAsync(sh("reset_conf"));
+            var kv = parseKV(res.out);
+            if (!isCmdOk(res, kv)) {
+              toast(formatCmdError(res, kv, "恢复默认配置失败"));
+              await loadStatus(true);
+              return;
+            }
+            setDirty(false);
+            if (kv.DEFERRED_HIGH_TEMP === "1") {
+              toast("已恢复默认配置；当前处于高温退回原厂状态，降温恢复后自动生效");
+            } else if (kv.REPLUG_REQUIRED === "1") {
+              toast("已恢复默认配置，请物理重新拔插充电器使其生效");
+            } else {
+              toast("已恢复默认配置");
+            }
             await loadStatus(true);
-            return;
-          }
-          state.dirty = false;
-          if (kv.DEFERRED_HIGH_TEMP === "1") {
-            toast("已恢复默认配置；当前处于高温退回原厂状态，降温恢复后自动生效");
-          } else if (kv.REPLUG_REQUIRED === "1") {
-            toast("已恢复默认配置，请物理重新拔插充电器使其生效");
-          } else {
-            toast("已恢复默认配置");
-          }
-          await loadStatus(true);
-        } finally { setBusy(false); }
+          } finally { setBusy(false); }
+        });
       });
     });
 
-    // Tuning inputs dirty detection
-    var inputs = document.querySelectorAll("#tab-tuning input");
-    for (var k = 0; k < inputs.length; k++) {
-      inputs[k].addEventListener("input", function () { setDirty(true); });
-    }
     onEl("inWarnZone", "input", function () {
       var w = Number(String(this.value || "").trim());
       if (isFinite(w) && w >= 4200 && w <= 4580) {
@@ -1793,84 +2228,93 @@ function closeModal() {
     });
 
     onEl("discardBtn", "click", function () {
+      restoreAllFieldsFromBaseline();
       setDirty(false);
-      // 开关类改动是即时生效的，不能拿缓存 status 回填（会显示成"撤销了但后端没变"），
-      // 直接从后端重新拉一次真实值
+      // 开关类改动即时生效，同步回填本地基线后再异步拉取后端真实状态校验
       loadStatus(true);
       toast("已撤销未保存修改（开关类改动已即时生效，不受撤销影响）");
     });
 
+    // Tab 2 增量保存：先做完整前端范围与跨键预校验，再仅提交相对 formBaseline 变更的键
     onEl("saveConfBtn", "click", function () {
-      if (!state.status) return;
-      var d = state.status;
-      var spec = [
-        ["ENGAGE_MAX_TEMP", "inEngageMaxTemp", "退回阈值 MAX_TEMP", 10],
-        ["ENGAGE_RESUME_TEMP", "inEngageResumeTemp", "恢复阈值 RESUME_TEMP", 10],
-        ["CAP_MAX", "inCapMax", "CAP_MAX", 1],
-        ["DERATE_FLOOR_MA", "inThermalFloor", "温控最低电流", 1],
-        ["PPS_CAP_MAX", "inPpsCapMax", "PPS_CAP_MAX", 1],
-        ["SOC_CV_ONLY", "inSocCv", "SOC_CV_ONLY", 1],
-        ["VBAT_CV_ONLY", "inVbatCv", "VBAT_CV_ONLY", 1],
-        ["MAX_REENGAGE", "inMaxReengage", "MAX_REENGAGE", 1],
-        ["TIMER_RESET_INTERVAL", "inTrInterval", "TIMER_RESET_INTERVAL", 1],
-        ["TIMER_RESET_SOC", "inTrSoc", "TIMER_RESET_SOC", 1],
-        ["TIMER_RESET_MAX", "inTrMax", "TIMER_RESET_MAX", 1],
-        ["TIMER_RESET_PULSE_MS", "inTrPulse", "TIMER_RESET_PULSE_MS", 1],
-        ["TIMER_RESET_VBAT_MARGIN", "inTrMargin", "TIMER_RESET_VBAT_MARGIN", 1],
-        ["KP", "inKp", "KP", 1],
-        ["KI", "inKi", "KI", 1],
-        ["KD", "inKd", "KD", 1],
-        ["TERM_CURR", "inTermCurr", "TERM_CURR", 1],
-        ["TERM_SOC", "inTermSoc", "TERM_SOC", 1],
-        ["TERM_COUNT", "inTermCount", "TERM_COUNT", 1],
-        ["GAUGE_RATE", "inGaugeRate", "GAUGE_RATE", 1],
-        ["VOTABLE_DIV", "inVotableDiv", "VOTABLE_DIV", 1],
-        ["FULL_HOOK_MAX_TEMP", "inFullHookTemp", "FULL_HOOK_MAX_TEMP", 1],
-        ["RAMP_COARSE_MA", "inRampCoarse", "RAMP_COARSE_MA", 1],
-        ["RAMP_COARSE_BELOW_PCT", "inRampPct", "RAMP_COARSE_BELOW_PCT", 1]
-      ];
-      spec.push(["THERMAL_TARGET", "inThermalTarget", "目标温度", 10]);
-      if (state.hvUnlocked) {
-        spec.push(
-          ["SETPOINT", "inSetpoint", "SETPOINT", 1],
-          ["PPS_SETPOINT", "inPpsSetpoint", "PPS_SETPOINT", 1],
-          ["FV_TARGET", "inFvTarget", "FV_TARGET", 1],
-          ["WARN_ZONE", "inWarnZone", "WARN_ZONE", 1],
-          ["STOP_ZONE", "inStopZone", "STOP_ZONE", 1],
-          ["VOLT_MAX", "inVoltMax", "VOLT_MAX", 1],
-          ["HARD_RED", "inHardRed", "HARD_RED", 1],
-          ["FAILSAFE", "inFailsafe", "FAILSAFE", 1],
-          ["FAILSAFE_HOLD_TICKS", "inFsHold", "FAILSAFE_HOLD_TICKS", 1],
-          ["FAILSAFE_RECOVER_MV", "inFsRecover", "FAILSAFE_RECOVER_MV", 1]
-        );
-      }
-      var pairs = [];
+      if (!state.status || state.busy) return;
+      var base = state.formBaseline || {};
       var vals = {};
-      for (var sIdx = 0; sIdx < spec.length; sIdx++) {
-        var row = spec[sIdx];
-        var val = readNumInput(row[1], row[2], row[3]);
+      var pairs = [];
+
+      for (var sIdx = 0; sIdx < FORM_FIELDS.length; sIdx++) {
+        var f = FORM_FIELDS[sIdx];
+        var key = f[0], inputId = f[1], label = f[2], scale = f[3], defVal = f[4], isHv = f[5];
+        if (isHv && !state.hvUnlocked) {
+          vals[key] = base[key] !== undefined ? base[key] : defVal;
+          continue;
+        }
+        var val = readNumInput(inputId, label, scale);
         if (val === null) return;
-        vals[row[0]] = val;
-        pairs.push(row[0] + "=" + val);
+        vals[key] = val;
+        if (base[key] === undefined || val !== base[key]) {
+          pairs.push(key + "=" + val);
+        }
       }
-      if (state.hvUnlocked && vals.FAILSAFE_RECOVER_MV > vals.WARN_ZONE) {
+
+      // 完整跨键预校验（与 common.sh:conf_validate_vars 一致）
+      if (vals.ENGAGE_RESUME_TEMP >= vals.ENGAGE_MAX_TEMP) {
+        toast("恢复阈值 RESUME_TEMP 必须小于退回阈值 MAX_TEMP");
+        return;
+      }
+      if (vals.WARN_ZONE >= vals.STOP_ZONE) {
+        toast("慢升区 WARN_ZONE (" + vals.WARN_ZONE + "mV) 必须小于停升区 STOP_ZONE (" + vals.STOP_ZONE + "mV)");
+        return;
+      }
+      if (vals.STOP_ZONE >= vals.SETPOINT) {
+        toast("停升区 STOP_ZONE (" + vals.STOP_ZONE + "mV) 必须小于目标 SETPOINT (" + vals.SETPOINT + "mV)");
+        return;
+      }
+      if (vals.SETPOINT >= vals.HARD_RED) {
+        toast("目标 SETPOINT (" + vals.SETPOINT + "mV) 必须小于硬红线 HARD_RED (" + vals.HARD_RED + "mV)");
+        return;
+      }
+      if (vals.HARD_RED >= vals.FAILSAFE) {
+        toast("硬红线 HARD_RED (" + vals.HARD_RED + "mV) 必须小于锁存线 FAILSAFE (" + vals.FAILSAFE + "mV)");
+        return;
+      }
+      if (vals.VOLT_MAX < vals.SETPOINT) {
+        toast("急降阈值 VOLT_MAX (" + vals.VOLT_MAX + "mV) 不能小于目标 SETPOINT (" + vals.SETPOINT + "mV)");
+        return;
+      }
+      if (vals.FV_TARGET < vals.SETPOINT) {
+        toast("FV 节点上限 FV_TARGET (" + vals.FV_TARGET + "mV) 不能小于目标 SETPOINT (" + vals.SETPOINT + "mV)");
+        return;
+      }
+      if (vals.FAILSAFE_RECOVER_MV > vals.WARN_ZONE) {
         toast("解锁电压 FAILSAFE_RECOVER_MV (" + vals.FAILSAFE_RECOVER_MV + "mV) 不能大于慢升区 WARN_ZONE (" + vals.WARN_ZONE + "mV)");
         return;
       }
-      applyConfPairs(pairs);
+      if (state.status.CFG_LADDER_HOOK_ENABLE === "0" && vals.PPS_SETPOINT > 4490) {
+        toast("阶梯钩子关闭时 PPS_SETPOINT (" + vals.PPS_SETPOINT + "mV) 不能大于 4490mV");
+        return;
+      }
+
+      if (pairs.length === 0) {
+        setDirty(false);
+        toast("没有需要保存的改动");
+        return;
+      }
+
+      enqueueMutation(function () { return applyConfPairs(pairs); });
     });
 
-    // High-voltage unlock switch
+    // 高压区解锁开关：关锁时仅还原高压字段回 formBaseline，保留非高压未保存改动
     onEl("unlockHvSwitch", "click", function () {
       if (state.hvUnlocked) {
         state.hvUnlocked = false;
         setSwitch("unlockHvSwitch", false);
         var hvInputs = $("hvFields").querySelectorAll("input");
         for (var i = 0; i < hvInputs.length; i++) hvInputs[i].disabled = true;
-        // 关锁时放弃未保存改动：清 dirty 后从设备重新读取，避免"值已还原但保存栏还在"
-        setDirty(false);
-        loadStatus(true);
-        toast("已锁定高压参数，未保存的高压改动已放弃");
+        restoreHvFieldsFromBaseline();
+        var stillDirty = isFormDirty();
+        setDirty(stillDirty);
+        toast(stillDirty ? "已锁定高压参数并放弃高压改动（其他未保存改动已保留）" : "已锁定高压参数，未保存的高压改动已放弃");
         return;
       }
       openModal("解锁高压保护参数", "修改 SETPOINT / PPS_SETPOINT / HARD_RED / FAILSAFE 直接影响电芯过压保护边界，建议保持默认基线。确认解锁编辑？", function () {
@@ -1881,56 +2325,7 @@ function closeModal() {
       });
     });
 
-    // Diag Tab events
-    function hookToggle(btnId, field, node, label) {
-      onEl(btnId, "click", async function () {
-        if (!state.status) return;
-        var on = state.status[field] === "1";
-        var next = on ? "0" : "1";
-        setBusy(true);
-        mutationGen++;
-        try {
-          var res = await execAsync(sh("set_hook " + node + " " + next));
-          var kv = parseKV(res.out);
-          if (kv.RESULT === "ok") {
-            // 同步写入 conf：service.sh 启动时会清零内核节点，
-            // 只有 conf 里的 *_ENABLE=1 才能让控制器重新打开，否则重启后静默失效
-            var confKey = node === "ladder" ? "LADDER_HOOK_ENABLE" : "FULL_HOOK_ENABLE";
-            await execAsync(sh("set_conf " + confKey + "=" + next));
-          }
-          if (kv.RESULT !== "ok") {
-            toast(formatCmdError(res, kv, (on ? "关闭" : "开启") + label + " 失败"));
-            await loadStatus(true);
-            return;
-          }
-          toast((on ? "已关闭 " : "已开启 ") + label);
-          await loadStatus(true);
-        } finally { setBusy(false); }
-      });
-    }
-    hookToggle("ladderSwitch", "LADDER_HOOK", "ladder", "阶梯末档改写");
-    hookToggle("fullHookSwitch", "FULL_HOOK", "full", "满充票拦截");
-
-    onEl("ladderResetBtn", "click", async function () {
-      setBusy(true);
-      mutationGen++;
-      try {
-        var res = await execAsync(sh("set_hook reset 1"));
-        var kv = parseKV(res.out);
-        if (kv.RESULT !== "ok") {
-          toast(formatCmdError(res, kv, "重置阶梯钩子失败"));
-          await loadStatus(true);
-          return;
-        }
-        toast("已清除停写标记，拔插充电器后生效");
-        await loadStatus(true);
-      } finally { setBusy(false); }
-    });
-
-    onEl("reloadNodesBtn", "click", async function () {
-      if (await loadNodes()) toast("节点已刷新");
-    });
-
+    // Tab 1 CSV 选择、详情分析、导出与删除
     onEl("csvSelect", "change", function () {
       loadCsvData(this.value);
     });
@@ -1950,6 +2345,13 @@ function closeModal() {
       }
     });
     onEl("csvModalClose", "click", closeCsvModal);
+    onEl("csvModalDelete", "click", function () {
+      var fn = state.csvDetail ? state.csvDetail.file : $("csvSelect").value;
+      requestDeleteCsv(fn);
+    });
+    onEl("deleteCsvBtn", "click", function () {
+      requestDeleteCsv($("csvSelect").value);
+    });
     onEl("csvModalBackdrop", "click", function (e) {
       if (e.target === $("csvModalBackdrop")) closeCsvModal();
     });
@@ -2007,10 +2409,10 @@ function closeModal() {
 
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
-        // 统一分层关闭：sheet -> CSV 详情 -> 普通弹窗
+        // 按 z-index 从顶到底依次关闭：确认弹窗 -> 会话选择器 -> CSV 详情弹窗
+        if (!$("modalBackdrop").hidden) { closeModal(); return; }
         if ($("csvSheet") && !$("csvSheet").hidden) { closeCsvSheet(); return; }
         if (!$("csvModalBackdrop").hidden) closeCsvModal();
-        else if (!$("modalBackdrop").hidden) closeModal();
       }
     });
 
@@ -2018,12 +2420,18 @@ function closeModal() {
       if (state.busy) return;
       var bn = $("csvSelect").value;
       if (!bn) { toast("暂无可导出的 CSV"); return; }
+      if (!isValidCsvName(bn)) { toast("无效的记录文件名"); return; }
       setBusy(true);
       try {
-        var res = await execAsync(sh("export csv " + bn));
+        var res = await execAsync(sh("export csv '" + bn + "'"));
         var kv = parseKV(res.out);
-        toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
+        toast(isCmdOk(res, kv) ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
       } finally { setBusy(false); }
+    });
+
+    // Tab 3 诊断与日志事件
+    onEl("reloadNodesBtn", "click", async function () {
+      if (await loadNodes()) toast("节点已刷新");
     });
 
     onEl("reloadLogBtn", "click", async function () {
@@ -2036,7 +2444,7 @@ function closeModal() {
       try {
         var res2 = await execAsync(sh("export log"));
         var kv2 = parseKV(res2.out);
-        toast(kv2.RESULT === "ok" ? ("已导出: " + kv2.PATH) : formatCmdError(res2, kv2, "导出失败"));
+        toast(isCmdOk(res2, kv2) ? ("已导出: " + kv2.PATH) : formatCmdError(res2, kv2, "导出失败"));
       } finally { setBusy(false); }
     });
 
@@ -2050,7 +2458,7 @@ function closeModal() {
       });
     }
 
-    // Modal
+    // 确认弹窗事件（仅由 confirm 处理器调用一次 closeModal）
     onEl("modalCancel", "click", closeModal);
     onEl("modalBackdrop", "click", function (e) {
       if (e.target === $("modalBackdrop")) closeModal();
@@ -2058,7 +2466,9 @@ function closeModal() {
     onEl("modalConfirm", "click", function () {
       var cb = modalCallback;
       closeModal();
-      if (cb) cb();
+      if (cb) {
+        try { cb(); } catch (e) { console.error(e); }
+      }
     });
   }
 
@@ -2066,74 +2476,12 @@ function closeModal() {
     document.removeEventListener("pointerdown", once);
     tryFullscreen();
   }, { passive: true });
-  // 弹性回弹（自绘，参数取自 hybrid_mount：上限 96px / 阻力 0.5）
-  function bindElasticBounce() {
-    var app = $("app");
-    if (!app) return;
-    var MAX = 96, RES = 0.5;
-    var startY = 0, dragging = false, off = 0, raf = 0, pending = 0;
-    function apply() { raf = 0; app.style.transform = pending ? "translate3d(0," + pending.toFixed(1) + "px,0)" : ""; }
-    function sched(v) { pending = v; if (!raf) raf = requestAnimationFrame(apply); }
-    function atTop() { return app.scrollTop <= 0; }
-    function atBottom() { return app.scrollTop + app.clientHeight >= app.scrollHeight - 1; }
-    app.addEventListener("touchstart", function (e) {
-      if (e.touches.length !== 1 || (!atTop() && !atBottom())) { dragging = false; return; }
-      startY = e.touches[0].clientY; dragging = true; off = 0;
-      app.style.transition = "none";
-    }, { passive: true });
-    app.addEventListener("touchmove", function (e) {
-      if (!dragging || e.touches.length !== 1) return;
-      var dy = e.touches[0].clientY - startY;
-      if (dy > 0 && atTop()) off = Math.min(dy * RES, MAX);
-      else if (dy < 0 && atBottom()) off = Math.max(dy * RES, -MAX);
-      else off = 0;
-      sched(off);
-    }, { passive: true });
-    function end() {
-      if (!dragging) return;
-      dragging = false;
-      app.style.transition = "transform .394s var(--mx-spring-bounce)";
-      off = 0; sched(0);
-      setTimeout(function () { app.style.transition = ""; }, 420);
-    }
-    app.addEventListener("touchend", end, { passive: true });
-    app.addEventListener("touchcancel", end, { passive: true });
-  }
-
-  // 首屏门控：等 inset 注入 + 首次数据 + 字体，再淡入，避免"加载后整页下移"
-  function whenInsets(maxWaitMs) {
-    return new Promise(function (resolve) {
-      var t0 = Date.now();
-      (function tick() {
-        var cs = getComputedStyle(document.documentElement);
-        var top = cs.getPropertyValue("--window-inset-top").trim();
-        var bot = cs.getPropertyValue("--window-inset-bottom").trim();
-        if (top || bot || Date.now() - t0 > maxWaitMs) return resolve();
-        requestAnimationFrame(tick);
-      })();
-    });
-  }
-  var bootDone = false;
-  function markReady() {
-    if (bootDone) return;
-    bootDone = true;
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () { document.documentElement.classList.remove("mx-boot"); });
-    });
-  }
 
   initTheme();
   bindEvents();
-  // bindElasticBounce();  // 已停用：自绘触顶/触底回弹手感不对，等 agent-16 给出官方做法
   bindSwipe();
-  Promise.all([
-    whenInsets(120),
-    loadStatus(true).catch(function () {}),
-    (document.fonts && document.fonts.ready) || Promise.resolve()
-  ]).then(markReady);
-  setTimeout(markReady, 900);
-  document.addEventListener("pointerdown", markReady, { passive: true });
+  loadStatus(true).catch(function () {});
   setInterval(function () {
-    if (!document.hidden && state.tab === "overview") loadStatus(false);
+    if (!document.hidden) loadStatus(false);
   }, POLL_MS);
 })();
