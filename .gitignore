@@ -14,7 +14,7 @@
 !/数据/adapter-capture-20261017/**
 
 # build dirs / caches
-/脚本/_build_*/
+/build/
 /脚本/__pycache__/
 **/__pycache__/
 *.pyc

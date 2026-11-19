@@ -43,7 +43,7 @@ done
 
 [ -n "$SRC_FILE" ] || SRC_FILE=cvchg.c
 MODNAME="$(basename "$SRC_FILE" .c)"
-BUILD="$HERE/_build_$MODNAME"
+BUILD="$REPO_ROOT/build/_build_$MODNAME"
 
 if [ "$DO_BUILD" = "1" ]; then
     [ -d "$KT" ] || { echo "找不到内核树: $KT" >&2; exit 2; }
