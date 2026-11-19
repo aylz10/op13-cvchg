@@ -1,9 +1,5 @@
 # git baseline for 充电加速 (source / reports / small artifacts)
 # Large data, work dirs, external material — kept in the archive instead.
-/_work_*/
-/分区镜像/
-/恒压模块开发版3.1.6.1/
-/op13-电池工具包6.8.3(支持C16)(1)/
 /OTA提取/
 /归档/
 /.archive*/
@@ -20,9 +16,10 @@
 *.pyc
 
 # large binary evidence (kept in the archive)
-/产物/B-dtbo/
-/产物/D-真机指令字校验/*.ko
-/产物/device-ko/*.ko
 
 # OS
 .DS_Store
+
+# 设备提取物与社区参考资料：本地保留、不入库（镜像本机都有）
+/社区技术路线参考/
+/.dedup-trash/
