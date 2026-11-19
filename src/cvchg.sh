@@ -753,7 +753,9 @@ while true; do
         continue
     fi
     now=$(now_ms)
-    if [ "$engaged" = "1" ] && [ "$now" -lt "$renegotiate_until_ms" ]; then
+    # 差值比较（绝对值比较在 now 为负时会恒真/恒假）：0 表示窗口未开启
+    if [ "$engaged" = "1" ] && [ "$renegotiate_until_ms" -ne 0 ] \
+       && [ $(( renegotiate_until_ms - now )) -gt 0 ]; then
         case "$g_chgtype" in
             8|15)
                 if [ "$cap_valid" != "1" ]; then
@@ -991,7 +993,7 @@ t_prev=0
     drop_now=0
     # 防抖：UFCS/PPS 重协商都会短暂经过 5V 基态（实测单采样、1-2s 自愈），
     # 单拍判定会误判成"退出"，曾导致 3 次误判后永久放弃接管。
-    if [ "$now" -ge "$renegotiate_until_ms" ]; then
+    if [ "$renegotiate_until_ms" -eq 0 ] || [ $(( renegotiate_until_ms - now )) -le 0 ]; then
         _drop_lo=0
         if [ "$g_chgtype" = "8" ]; then
             [ "$g_vbus_mv" -lt 5500 ] && _drop_lo=1
