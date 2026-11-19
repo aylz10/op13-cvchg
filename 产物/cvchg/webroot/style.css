@@ -1363,3 +1363,12 @@ body.modal-open::-webkit-scrollbar {
 /* 长文件名/长 token 不撑破容器 */
 #csvModalSub, .csv-modal-sub, .node-name { overflow-wrap: anywhere; min-width: 0; }
 .node-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 主题按钮图标：亮色显示太阳、暗色显示月亮 */
+#themeBtn .ico-moon { display: none; }
+html[data-theme="dark"] #themeBtn .ico-sun { display: none; }
+html[data-theme="dark"] #themeBtn .ico-moon { display: block; }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) #themeBtn .ico-sun { display: none; }
+  html:not([data-theme="light"]) #themeBtn .ico-moon { display: block; }
+}

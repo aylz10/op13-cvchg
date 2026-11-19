@@ -1652,7 +1652,8 @@ function closeModal() {
       });
     }
 
-    onEl("refreshBtn", "click", function () {
+    onEl("refreshBtn", "click", async function () {
+      if (state.busy) return;
       loadStatus(true);
       if (state.tab === "diag") { loadDiag(true); }
       toast("已刷新");
@@ -1940,9 +1941,6 @@ function closeModal() {
     onEl("csvSheet", "click", function (e) {
       if (e.target.hasAttribute("data-close")) closeCsvSheet();
     });
-    document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && !$("csvSheet").hidden) closeCsvSheet();
-    });
 
     onEl("csvChartTrigger", "click", openCsvModal);
     onEl("csvChartTrigger", "keydown", function (e) {
@@ -2009,17 +2007,23 @@ function closeModal() {
 
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
+        // 统一分层关闭：sheet -> CSV 详情 -> 普通弹窗
+        if ($("csvSheet") && !$("csvSheet").hidden) { closeCsvSheet(); return; }
         if (!$("csvModalBackdrop").hidden) closeCsvModal();
         else if (!$("modalBackdrop").hidden) closeModal();
       }
     });
 
     onEl("exportCsvBtn", "click", async function () {
+      if (state.busy) return;
       var bn = $("csvSelect").value;
       if (!bn) { toast("暂无可导出的 CSV"); return; }
-      var res = await execAsync(sh("export csv " + bn));
-      var kv = parseKV(res.out);
-      toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
+      setBusy(true);
+      try {
+        var res = await execAsync(sh("export csv " + bn));
+        var kv = parseKV(res.out);
+        toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
+      } finally { setBusy(false); }
     });
 
     onEl("reloadLogBtn", "click", async function () {
@@ -2027,9 +2031,13 @@ function closeModal() {
     });
 
     onEl("exportLogBtn", "click", async function () {
-      var res = await execAsync(sh("export log"));
-      var kv = parseKV(res.out);
-      toast(kv.RESULT === "ok" ? ("已导出: " + kv.PATH) : formatCmdError(res, kv, "导出失败"));
+      if (state.busy) return;
+      setBusy(true);
+      try {
+        var res2 = await execAsync(sh("export log"));
+        var kv2 = parseKV(res2.out);
+        toast(kv2.RESULT === "ok" ? ("已导出: " + kv2.PATH) : formatCmdError(res2, kv2, "导出失败"));
+      } finally { setBusy(false); }
     });
 
     var fBtns = $("logFilters").querySelectorAll(".chip-btn");
