@@ -11,10 +11,10 @@
  *     故用「puc2_strategy_register 锚点自定位 + 指纹校验」在加载时动态解析，而非硬编码。
  *
  *  B) 满充票拦截 kprobe（vote）
- *     仅针对 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE 三条 votable，
- *     将 CHG_FULL_VOTER 与 CHG_FULL_COOL_VOTER 的入参 en(x2) 置 0（撤票），
- *     阻止内核"低电流误判满充"导致 PPS/UFCS 在 4560mV 前退出，
- *     同时绝不误伤 CHG_DISABLE / VOOC_DISABLE 等其它 votable。
+ *     仅针对 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW 四条 votable，
+ *     将 CHG_FULL_VOTER（en->0）及 CHG_FULL_COOL_VOTER / CHG_FULL_WARM_VOTER（en->0, val->0）
+ *     撤票，阻止内核"低电流误判满充"以及 44.5℃ WARM 区间 4130mV 满充锁死导致 PPS/UFCS 退 5V，
+ *     同时绝不误伤 CHG_DISABLE / VOOC_DISABLE 及 BATT_TEMP/BTB_TEMP/IBAT_OVER 等安全 voter。
  *
  * 历史：v1.6.x 之前的 LCF kretprobe（__lcf_strategy_get_data）已于 v1.7.0 移除 ——
  * 实测 full_hook 完全覆盖其作用（LCF 关闭 + full_hook 开启，3%→100% 零掉压）。
@@ -72,13 +72,17 @@ static void puc_restore_all(void);
  *
  * 注入点：vote(votable, client_name, en, val)（oplus_chg_v2 的 LOCAL 符号，kallsyms 可见）
  *   双重白名单过滤：
- *     1) votable->name 严格限定为 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE；
+ *     1) votable->name 严格限定为 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW；
  *     2) client 为 CHG_FULL_VOTER 时，将入参 en(x2) 置 0（撤票）；
- *        client 为 CHG_FULL_COOL_VOTER 时，将入参 en(x2) 置 0 且清 val(x3)=0；
- *        真机实测确认 PPS_NOT_ALLOW 为 type=Min，清 en=0 撤票可避免保留 en=1,val=0 时经 Min 聚合屏蔽
- *        BTB_TEMP_OVER / BATT_TEMP 等同 votable 安全票。
+ *        client 为 CHG_FULL_COOL_VOTER 或 CHG_FULL_WARM_VOTER 时，将入参 en(x2) 置 0 且清 val(x3)=0；
+ *        真机实测确认 PPS_NOT_ALLOW 与 UFCS_NOT_ALLOW 均为 type=Min，清 en=0 撤票可避免保留
+ *        en=1,val=0 时经 Min 聚合屏蔽 BTB_TEMP_OVER / BATT_TEMP 等同 votable 安全票。
+ *   ⇒ 注意：刻意不拦截 UFCS_DISABLE 的 SWITCH_TEMP_RANGE（反汇编证实其切入时已将状态置 0x13 且
+ *     将温区索引清 0，强拦会卡死在 0x13 每 500ms 重复下发 4000mA PDO + msleep(200)；放行后
+ *     oplus_ufcs_switch_check_work 会在 ~2s 内自清并重入，而 CHG_FULL_WARM_VOTER 已拦截，
+ *     配合 puc_pre 抬高 strategy_temp_warm 末档 4130->4570mV 即可跨 44.5℃ 稳跑 9V）。
  *   ⇒ 其余 votable（CHG_DISABLE / VOOC_DISABLE 等）及同 votable 内其余安全 voter
- *     （IBAT_OVER/BATT_TEMP/BTB_TEMP/CP_OFFLINE/NO_DATA/TIMEOUT/CHG_FULL_WARM_VOTER…）全部保持原样。
+ *     （IBAT_OVER/BATT_TEMP/BTB_TEMP/CP_OFFLINE/NO_DATA/TIMEOUT…）全部保持原样。
  *
  * fail-safe：
  *   - 默认 full_hook=0，仅由用户态 cvchg.sh 在 ENGAGE 接管期显式置 1；
@@ -88,7 +92,7 @@ static void puc_restore_all(void);
  * ==========================================================================*/
 static bool full_hook;
 module_param(full_hook, bool, 0644);
-MODULE_PARM_DESC(full_hook, "1 = suppress CHG_FULL_VOTER / CHG_FULL_COOL_VOTER on PPS/UFCS votables (default 0)");
+MODULE_PARM_DESC(full_hook, "1 = suppress CHG_FULL / CHG_FULL_COOL / CHG_FULL_WARM on PPS/UFCS votables (default 0)");
 
 static bool full_debug;
 module_param(full_debug, bool, 0644);
@@ -126,7 +130,7 @@ static int puc_rd(void *dst, const void *src, size_t n);
 static unsigned long puc_rd_u64(const void *src);
 static u32 puc_rd_u32(const void *src);
 
-/* 严格校验 votable->name，仅放行 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE */
+/* 严格校验 votable->name，仅放行 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW */
 static bool vote_target_votable(unsigned long votable)
 {
 	unsigned long name_ptr;
@@ -139,7 +143,8 @@ static bool vote_target_votable(unsigned long votable)
 		return false;
 	return kname_eq((const char *)name_ptr, "PPS_DISABLE", 12) ||
 	       kname_eq((const char *)name_ptr, "PPS_NOT_ALLOW", 14) ||
-	       kname_eq((const char *)name_ptr, "UFCS_DISABLE", 13);
+	       kname_eq((const char *)name_ptr, "UFCS_DISABLE", 13) ||
+	       kname_eq((const char *)name_ptr, "UFCS_NOT_ALLOW", 15);
 }
 
 #ifdef CVCHG_ENABLE_UFCS_PROBE
@@ -222,6 +227,17 @@ static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 			atomic_inc(&full_blocked);
 			if (READ_ONCE(full_debug))
 				pr_info("cvchg: block CHG_FULL_COOL_VOTER (en->0 val->0)\n");
+		}
+		return 0;
+	}
+
+	if (kname_eq(client, "CHG_FULL_WARM_VOTER", 20)) {
+		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
+			regs->regs[2] = 0;			/* en = 0（明确撤票，防 44.5℃ 锁死 UFCS_NOT_ALLOW）*/
+			regs->regs[3] = 0;			/* val = 0（同步清值）*/
+			atomic_inc(&full_blocked);
+			if (READ_ONCE(full_debug))
+				pr_info("cvchg: block CHG_FULL_WARM_VOTER (en->0 val->0)\n");
 		}
 	}
 	return 0;

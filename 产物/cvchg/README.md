@@ -26,7 +26,7 @@
    - **满充自动复充**：触发 `TERMINATE`（`done_full=1`）后若未拔线且电量跌至 `< TERM_SOC - 5`（默认 `< 95%`），自动解除终止状态恢复接管。
 
 4. **内核辅助 `cvchg.ko`**
-   - **`vote` kprobe（`full_hook`）**：严格按 `votable->name` 白名单过滤，仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` 下的 `CHG_FULL_VOTER`（`en=0`）与 `CHG_FULL_COOL_VOTER`（`en=0, val=0`）。
+   - **`vote` kprobe（`full_hook`）**：严格按 `votable->name` 白名单过滤，仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`），防止 44.5°C `WARM` 区间 4130 mV 满充锁死 UFCS。
    - **`puc_strategy_get_data` kprobe（`ladder_hook`）**：通过 `puc2_strategy_register` 自动锚点定位函数与结构偏移，先校验整表再改写末档 `target_vbat`，关钩子或卸载时恢复原值；校验或表满 fail-closed 停写（状态见 `puc_stat`）。
    - **统一生命周期**：两个钩子**仅在 `cvchg.sh` 接管期、非高温、非 `FAILSAFE` 且协议为 UFCS/PPS 时由主控开启并热同步**；待机、拔线、切协议、高温、停服、卸载一律清 `0`。WebUI 开关绑定配置意图，旁侧徽标展示内核实时激活态。
 

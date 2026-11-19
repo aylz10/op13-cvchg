@@ -698,8 +698,13 @@ thermal_step() {
         [ "$dt_ms" -gt 5000 ] && dt_ms=5000
         margin=$(( target - pred ))
         if [ "$margin" -gt "$dead" ]; then
-            rate_ma_s=$(( margin * k_up ))
-            [ "$rate_ma_s" -gt "$up_max_s" ] && rate_ma_s=$up_max_s
+            if [ "$span_ms" -ge 15000 ]; then
+                rate_ma_s=$(( margin * k_up ))
+                [ "$rate_ma_s" -gt "$up_max_s" ] && rate_ma_s=$up_max_s
+            else
+                # 滑窗预热期（<15s，如 RE-ENGAGE / TIMER_RESET 后）尚未观测到真实温升斜率：禁止反向升流
+                rate_ma_s=0
+            fi
         elif [ "$margin" -lt $(( 0 - dead )) ]; then
             rate_ma_s=$(( margin * k_dn ))
             [ "$rate_ma_s" -lt $(( 0 - dn_max_s )) ] && rate_ma_s=$(( 0 - dn_max_s ))
@@ -914,7 +919,11 @@ timer_reset() {
     last_timer_reset_ms=$now_end
     # 重置温控滑动窗口基准，避免断充冷却负温差砸穿温控
     thermal_reset_window "$g_temp" "$now_end"
-    log "TIMER_RESET done pulse=${pulse_arg}s poll=${poll}s renego=$renego_ok count=$timer_reset_count vbus=$g_vbus_mv type=$g_chgtype"
+    local _ramp_tag=""
+    if [ "$renego_ok" = "1" ] && [ "$g_vbus_mv" -lt 8000 ]; then
+        _ramp_tag=" (ramping)"
+    fi
+    log "TIMER_RESET done pulse=${pulse_arg}s poll=${poll}s renego=$renego_ok count=$timer_reset_count vbus=$g_vbus_mv ibat=$g_ibat_ma type=$g_chgtype$_ramp_tag"
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,TIMER_DONE"
     return 0
 }
