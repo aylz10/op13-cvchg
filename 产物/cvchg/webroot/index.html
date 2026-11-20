@@ -13,7 +13,7 @@
     body { margin: 0; height: 100%; overflow: hidden; }
   </style>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=37">
+  <link rel="stylesheet" href="style.css?v=39">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -117,7 +117,7 @@
         <div class="card-head">
           <div>
             <h2>智能温控（闭环）</h2>
-            <p id="curveSummary">实时预测温升并动态限流，把电池温度稳定在目标值</p>
+            <p id="curveSummary">临界阻尼速度型 PI + 稳态死区与 Anti-Windup，平滑稳在目标温度</p>
           </div>
           <span class="badge" id="curveCeilBadge">当前上限 —</span>
         </div>
@@ -249,8 +249,8 @@
 
         <div class="miuix-row">
           <div class="row-text">
-            <b>Timer Reset 周期伪插拔</b>
-            <span id="timerResetHint">仅 UFCS 生效（不对 PPS 触发）：周期短脉冲防止 270min 超时断充</span>
+            <b>Timer Reset 按需伪插拔</b>
+            <span id="timerResetHint">仅 UFCS 生效：检测到适配器真实降档（且满足温控/电流收益门槛）才短脉冲复位，另含 180min 超时兜底</span>
           </div>
           <button class="miuix-switch" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
         </div>
@@ -260,7 +260,7 @@
         <div class="card-head">
           <div>
             <h2>智能温控目标</h2>
-            <p>闭环控制：实时读取温升速率与预测温度，自动收放电流把电池温度稳定在此值</p>
+            <p>临界阻尼速度型 PI 闭环：匹配 I²R 电流缩放与稳态死区，允许小幅超调后自然回落稳在目标温</p>
           </div>
         </div>
         <div class="form-grid">
@@ -307,7 +307,7 @@
               <b>阶梯末档改写 (ladder_hook)</b>
               <small class="node-pill" id="ladderNodePill">—</small>
             </div>
-            <span>把三方 PPS/UFCS 曲线末档从 4500mV 抬到 4570mV，避免策略提前 curve exit 掉 5V</span>
+            <span>将 PPS/UFCS 阶梯末档抬高至 目标电压 + LADDER_MV_MARGIN（默认 4570mV），避免 4500mV 提前退出掉 5V</span>
           </div>
           <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
         </div>
@@ -317,9 +317,18 @@
               <b>满充票拦截 (full_hook)</b>
               <small class="node-pill" id="fullHookNodePill">—</small>
             </div>
-            <span>拦下内核"低电流误判满充"，把满充判定推迟到 4560mV；温度超过 FULL_HOOK_MAX_TEMP 自动关闭</span>
+            <span>仅对 UFCS/PPS 拦截 CHG_FULL / COOL / WARM 满充票（不触碰过温/CHG_DISABLE），防止提前误判满充；超 FULL_HOOK_MAX_TEMP 自动关闭</span>
           </div>
           <button class="miuix-switch" id="fullHookSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <div class="row-title-line">
+              <b>WARM 温区扩展 (warm_hook · 自动)</b>
+              <small class="node-pill" id="warmNodePill">—</small>
+            </div>
+            <span id="warmHookHint">插电控充期自动把 UFCS/PPS 原厂 WARM 门槛从 44.0°C 抬至 50.0°C（保留 51.0°C+ 原厂过温强杀），消除 44.5°C 掉 5V；高温/拔线/切 SVOOC 自动原子恢复</span>
+          </div>
         </div>
         <div class="miuix-row compact">
           <div class="row-text">
@@ -364,13 +373,13 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
-            <h2>Timer Reset 实验参数</h2>
-            <p>仅 UFCS 且低于目标电压余量时触发（不对 PPS 触发，含重协商宽限防误判）</p>
+            <h2>Timer Reset 按需复位参数</h2>
+            <p>仅 UFCS 在高流非温控态检测到适配器降档时按需触发（不对 PPS 触发，含重协商宽限防误判）</p>
           </div>
         </div>
         <div class="form-grid">
           <label class="field">
-            <span>触发间隔 (s, 30–3600)</span>
+            <span>冷却间隔 (s, 30–3600)</span>
             <input id="inTrInterval" type="number" step="10" min="30" max="3600">
           </label>
           <label class="field">
@@ -424,6 +433,10 @@
           <label class="field">
             <span>满充票温度阀 FULL_HOOK_MAX_TEMP (°C, 30–50)</span>
             <input id="inFullHookTemp" type="number" step="0.5" min="30" max="50">
+          </label>
+          <label class="field">
+            <span>阶梯抬压余量 LADDER_MV_MARGIN (mV, 0–40)</span>
+            <input id="inLadderMargin" type="number" step="5" min="0" max="40">
           </label>
           <label class="field">
             <span>粗调步长 RAMP_COARSE_MA (mA/拍，0=关)</span>
@@ -514,12 +527,12 @@
         <div class="kv-grid">
           <div class="kv-cell"><span>service.sh PID</span><b id="pidSvc">—</b></div>
           <div class="kv-cell"><span>cvchg.sh PID</span><b id="pidZw">—</b></div>
-          <div class="kv-cell"><span>watchdog PID</span><b id="pidWd">—</b></div>
           <div class="kv-cell"><span>charger_wait PID</span><b id="pidCw">—</b></div>
-          <div class="kv-cell"><span>末档改写次数</span><b id="pucPatched">—</b></div>
-          <div class="kv-cell"><span>跳过曲线次数</span><b id="pucSkipped">—</b></div>
-          <div class="kv-cell"><span>阶梯钩子状态</span><b id="ladderState">—</b></div>
           <div class="kv-cell"><span>电池 SOH / 容量</span><b id="battSoh">—</b></div>
+          <div class="kv-cell"><span>WARM 温区 (44→50°C)</span><b id="warmState">—</b></div>
+          <div class="kv-cell"><span>满充票拦截 (full)</span><b id="fullHookState">—</b></div>
+          <div class="kv-cell"><span>阶梯钩子 (ladder)</span><b id="ladderState">—</b></div>
+          <div class="kv-cell"><span>掉 5V / 重接管</span><b id="dropState">—</b></div>
         </div>
       </section>
 
@@ -674,6 +687,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=43"></script>
+  <script src="app.js?v=45"></script>
 </body>
 </html>

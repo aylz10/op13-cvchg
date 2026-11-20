@@ -158,44 +158,49 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: calc(12px + var(--top-inset)) 18px 12px;
+  gap: 8px;
+  padding: calc(12px + var(--top-inset)) 14px 12px;
   flex: none;
 }
 
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 9px;
+  flex: 1 1 auto;
   min-width: 0;
 }
 
 .app-icon {
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
   flex: none;
   color: var(--mx-primary);
   display: grid;
   place-items: center;
 }
 .app-icon svg {
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
 }
 
 .title-wrap {
   min-width: 0;
+  flex: 1 1 auto;
 }
 .title-wrap h1 {
   margin: 0;
-  font-size: 20px;
+  font-size: 17.5px;
   font-weight: 700;
   letter-spacing: -0.2px;
-  line-height: 1.2;
+  line-height: 1.22;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .subtitle {
-  margin: 3px 0 0;
-  font-size: 12px;
+  margin: 2px 0 0;
+  font-size: 11.5px;
   color: var(--mx-text-sec);
   white-space: nowrap;
   overflow: hidden;
@@ -206,13 +211,13 @@ html, body {
 .topbar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex: none;
 }
 
 .icon-btn {
-  width: 34px;
-  height: 34px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   border: 1px solid var(--mx-border);
   background: var(--mx-surface);
@@ -224,20 +229,24 @@ html, body {
   transition: transform 0.14s ease, background 0.14s ease;
 }
 .icon-btn:active { transform: scale(0.92); background: var(--mx-surface-2); }
-.icon-btn svg { width: 17px; height: 17px; }
+.icon-btn svg { width: 16px; height: 16px; }
 
 .status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 11px;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   background: var(--mx-primary-tint);
   color: var(--mx-primary-text);
   white-space: nowrap;
+}
+@media (max-width: 380px) {
+  .title-wrap h1 { font-size: 16.5px; }
+  .status-pill { padding: 0 8px; font-size: 11px; }
 }
 .status-pill .pulse {
   width: 7px;
@@ -749,6 +758,8 @@ html, body {
   background: var(--mx-surface-2);
   border-radius: 13px;
   padding: 9px 12px;
+  min-width: 0;
+  overflow: hidden;
 }
 .kv-cell span {
   display: block;
@@ -759,7 +770,22 @@ html, body {
   display: block;
   margin-top: 2px;
   font-size: 13.5px;
+  line-height: 1.32;
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.kv-cell b .kv-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.28;
+  color: var(--mx-text-sec);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .nodes-list {

@@ -91,6 +91,7 @@ do_clear_kernel_hooks() {
     fi
     [ -w "$CVCHG_PARAM_DIR/full_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/full_hook" 2>/dev/null || true
     [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/ladder_hook" 2>/dev/null || true
+    [ -w "$CVCHG_PARAM_DIR/warm_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/warm_hook" 2>/dev/null || true
     return 0
 }
 
@@ -153,7 +154,7 @@ read_log_phase_flags() {
     [ -f "$LOGFILE" ] || return 0
     local flags
     flags=$(awk '
-        /start cvchg|cvchg [^ ]* start|STARTUP_CLEANUP|STOP_AND_CLEAR|watchdog cleanup done/ { t=0; ht=0 }
+        /start cvchg|cvchg [^ ]* start|STARTUP_CLEANUP|STOP_AND_CLEAR/ { t=0; ht=0 }
         /HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD/ { ht=1 }
         /HIGH_TEMP_RESUME|ENGAGE / { ht=0 }
         /DONE_FULL_RESUME/ { t=0 }
@@ -195,22 +196,21 @@ ht_hold_status() {
 }
 
 cmd_status() {
-    local mod_ver="" mod_vcode="" mod_dis=0 k v sk sv
-    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
-    local hook_ld=0 puc_stat="" full_stat="" hook_full=0 hook_ladder=0 puc_patched=0 puc_skipped=0
+    local mod_ver="" mod_dis=0 k v sk sv
+    local SVC_PID=0 ZW_PID=0 CW_PID=0
+    local hook_ld=0 puc_stat="" full_stat="" warm_stat="" hook_full=0 hook_ladder=0 hook_warm=0 puc_patched=0 puc_skipped=0
     local vbat_mv=0 ibat_ma=0 ui_soc=0 batt_soc=0 batt_temp=0 shell_temp=0 blog_ok=0
-    local online=0 chgtype=0 vbus_mv=0 ibus_ma=0 fv_mv=0 fcc_ma=0 icl_ma=0 mmi_chg=1 batt_rm=0 batt_fcc=0 batt_soh=0 _aid=""
-    local adp_pw=0 cpa_pw=0 dyn_cap=0 dyn_ceil="" mmi_node="NA" pack_mw=0 ibat_abs=0
-    local th_t="" th_pred="" th_ith="" th_tgt="" _th_rest=""
+    local online=0 chgtype=0 vbus_mv=0 _ibus=0 _fv=0 _fcc=0 _icl=0 _mmi=1 batt_rm=0 batt_fcc=0 batt_soh=0 _aid=""
+    local adp_pw=0 cpa_pw=0 dyn_cap=0 dyn_ceil="" pack_mw=0 ibat_abs=0
+    local th_t="" th_pred="" th_ith="" _th_rest=""
     local st_loaded=0 st_phase="" st_engaged=0 st_cv_only=0 st_target_ma="" st_ceiling_ma="" st_thermal_pred="" st_timer_count="" st_drop_count=0
-    local ufcs_dis_act=0 ufcs_dis_val=0 vooc_dis_act=0 vooc_dis_val=0 pps_dis_act=0 pps_dis_val=0 chg_dis_act=0 chg_dis_val=0
+    local ufcs_dis_act=0 ufcs_dis_val=0 vooc_dis_act=0 vooc_dis_val=0 pps_dis_act=0 pps_dis_val=0
     local latest_csv="" csv_info="" last_target=0 last_note="" timer_count=0 ctl_phase="idle" term_active=0 ht_active=0 ht_hold=0
 
     if [ -f "$PROP" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
             case "$k" in
                 version) mod_ver=$v ;;
-                versionCode) mod_vcode=$v ;;
             esac
         done < "$PROP"
     fi
@@ -223,28 +223,29 @@ cmd_status() {
     case "$hook_full" in Y|y|1) hook_full=1 ;; *) hook_full=0 ;; esac
     read_val "$CVCHG_PARAM_DIR/ladder_hook"; hook_ladder=${_rv:-N}
     case "$hook_ladder" in Y|y|1) hook_ladder=1 ;; *) hook_ladder=0 ;; esac
+    read_val "$CVCHG_PARAM_DIR/warm_hook"; hook_warm=${_rv:-N}
+    case "$hook_warm" in Y|y|1) hook_warm=1 ;; *) hook_warm=0 ;; esac
     read_val "$CVCHG_PARAM_DIR/puc_stat"; puc_stat=$_rv
     read_val "$CVCHG_PARAM_DIR/full_stat"; full_stat=$_rv
+    read_val "$CVCHG_PARAM_DIR/warm_stat"; warm_stat=$_rv
     if [ -n "$puc_stat" ]; then
         parse_puc_stat "$puc_stat"
     fi
 
     if read_battery_log; then
         blog_ok=1
-        IFS='|' read -r vbat_mv ibat_ma ui_soc batt_soc batt_temp shell_temp online chgtype vbus_mv ibus_ma fv_mv fcc_ma icl_ma mmi_chg batt_rm batt_fcc batt_soh _aid <<EOF
+        IFS='|' read -r vbat_mv ibat_ma ui_soc batt_soc batt_temp shell_temp online chgtype vbus_mv _ibus _fv _fcc _icl _mmi batt_rm batt_fcc batt_soh _aid <<EOF
 $_blog
 EOF
     fi
 
     read_num_val "$ADP"; adp_pw=$_rv
     read_num_val "$CPA"; cpa_pw=$_rv
-    read_val "$MMI"; mmi_node=${_rv:-NA}
 
     conf_parse_file "$CONF"
 
     cap_for_proto "$chgtype" "$adp_pw" "$cpa_pw" "$CAP_MAX" "$PPS_CAP_MAX" || true
     dyn_cap=${_proto_cap:-0}
-    th_tgt=${THERMAL_TARGET:-450}
 
     # 仅在 cvchg.sh 运行中读取运行时状态文件（logs/.state 与 logs/.thermal），避免展示陈旧数据与全量扫描日志/CSV
     if [ "$ZW_PID" != "0" ]; then
@@ -294,13 +295,10 @@ EOF
     read_val "$VOT/VOOC_DISABLE/force_val"; vooc_dis_val=${_rv:-0}
     read_val "$VOT/PPS_DISABLE/force_active"; pps_dis_act=${_rv:-0}
     read_val "$VOT/PPS_DISABLE/force_val"; pps_dis_val=${_rv:-0}
-    read_val "$VOT/CHG_DISABLE/force_active"; chg_dis_act=${_rv:-0}
-    read_val "$VOT/CHG_DISABLE/force_val"; chg_dis_val=${_rv:-0}
-
-    latest_csv=$(list_csv_files 1 plain)
 
     # 仅在 cvchg.sh 运行中且尚未写出 .state 时，回退扫描最新 CSV 与日志
     if [ "$ZW_PID" != "0" ] && [ "$st_loaded" = "0" ]; then
+        latest_csv=$(list_csv_files 1 plain)
         if [ -n "$latest_csv" ] && [ -f "$latest_csv" ]; then
             csv_info=$(awk -F, '
                 BEGIN { t="0"; n=""; c=0 }
@@ -395,26 +393,24 @@ EOF
     fi
 
     echo 'RESULT=ok'
-    echo "MOD_DIR=$MODDIR"
     echo "MOD_VERSION=${mod_ver:-unknown}"
-    echo "MOD_VCODE=${mod_vcode:-0}"
     echo "MOD_DISABLED=$mod_dis"
     echo "SVC_PID=$SVC_PID"
     echo "ZW_PID=$ZW_PID"
-    echo "WD_PID=$WD_PID"
     echo "CW_PID=$CW_PID"
     echo "CTL_PHASE=$ctl_phase"
     echo "HT_HOLD=$ht_hold"
     echo "HOOK_LOADED=$hook_ld"
     echo "FULL_HOOK=$hook_full"
     echo "LADDER_HOOK=$hook_ladder"
+    echo "WARM_HOOK=$hook_warm"
     echo "PUC_STAT=${puc_stat:-}"
     echo "FULL_STAT=${full_stat:-}"
+    echo "WARM_STAT=${warm_stat:-}"
     echo "PUC_PATCHED=$puc_patched"
     echo "PUC_SKIPPED=$puc_skipped"
     echo "VBAT_MV=$vbat_mv"
     echo "IBAT_MA=$ibat_ma"
-    echo "IBAT_ABS=$ibat_abs"
     echo "PACK_MW=$pack_mw"
     echo "UI_SOC=$ui_soc"
     echo "BATT_SOC=$batt_soc"
@@ -423,32 +419,20 @@ EOF
     echo "WIRED_ONLINE=$online"
     echo "CHARGE_TYPE=$chgtype"
     echo "VBUS_MV=$vbus_mv"
-    echo "IBUS_MA=$ibus_ma"
-    echo "FV_MV=$fv_mv"
-    echo "FCC_MA=$fcc_ma"
-    echo "ICL_MA=$icl_ma"
-    echo "MMI_CHG=$mmi_chg"
-    echo "MMI_NODE=$mmi_node"
     echo "BATT_RM=$batt_rm"
     echo "BATT_FCC=$batt_fcc"
     echo "BATT_SOH=$batt_soh"
     echo "ADAPTER_POWER=$adp_pw"
-    echo "CPA_POWER=$cpa_pw"
     echo "DYN_CAP=$dyn_cap"
     echo "DYN_CEILING=$dyn_ceil"
     echo "THERMAL_PRED=${th_pred:-}"
-    echo "THERMAL_TGT=${th_tgt:-}"
     echo "UFCS_DIS_ACTIVE=$ufcs_dis_act"
     echo "UFCS_DIS_VAL=$ufcs_dis_val"
     echo "VOOC_DIS_ACTIVE=$vooc_dis_act"
     echo "VOOC_DIS_VAL=$vooc_dis_val"
     echo "PPS_DIS_ACTIVE=$pps_dis_act"
     echo "PPS_DIS_VAL=$pps_dis_val"
-    echo "CHG_DIS_ACTIVE=$chg_dis_act"
-    echo "CHG_DIS_VAL=$chg_dis_val"
-    echo "LAST_CSV=${latest_csv##*/}"
     echo "LAST_TARGET_MA=${last_target:-0}"
-    echo "LAST_NOTE=$last_note"
     echo "TIMER_COUNT=${timer_count:-0}"
     echo "DROP_COUNT=${st_drop_count:-0}"
 
@@ -687,7 +671,7 @@ cmd_set_conf() {
     conf_parse_file "$CONF"
     local old_ufcs=$UFCS_ENABLE old_vooc=$VOOC_ENABLE old_pps=$PPS_ENABLE
     local replug=0 deferred_ht=0 term_active=0 ht_active=0 ht_hold=0
-    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    local SVC_PID=0 ZW_PID=0 CW_PID=0
     local arg k v
 
     for arg in "$@"; do
@@ -748,7 +732,7 @@ cmd_set_conf() {
 cmd_reset_conf() {
     webui_lock_acquire || { printf 'RESULT=err\nCODE=lock_busy\nERR=lock_busy\n'; return 1; }
     local old_ufcs=1 old_vooc=1 old_pps=1 replug=0 deferred_ht=0 term_active=0 ht_active=0
-    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    local SVC_PID=0 ZW_PID=0 CW_PID=0
     if [ -f "$CONF" ]; then
         conf_parse_file "$CONF"
         old_ufcs=$UFCS_ENABLE
@@ -798,7 +782,7 @@ cmd_stop_and_clear() {
 }
 
 cmd_clear_forces() {
-    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    local SVC_PID=0 ZW_PID=0 CW_PID=0
     find_module_pids "$MODDIR"
     if [ "$ZW_PID" != "0" ]; then
         printf 'RESULT=err\nCODE=controller_running\nERR=controller_running\n'
@@ -820,7 +804,7 @@ cmd_restart_service() {
 cmd_set_hook() {
     local param=$1 val=$2 node
     case "$param" in
-        full|ladder)
+        full|ladder|warm)
             case "$val" in 0|1) : ;; *) printf 'RESULT=err\nCODE=invalid_value\nERR=invalid_value\n'; return 1 ;; esac
             ;;
         reset)
@@ -832,8 +816,8 @@ cmd_set_hook() {
         printf 'RESULT=err\nCODE=cvchg_not_loaded\nERR=cvchg_not_loaded\n'
         return 1
     fi
-    if [ "$param" = "full" ] || [ "$param" = "ladder" ]; then
-        # 钩子统一由 cvchg.sh 在 ENGAGE 接管期按配置启用：禁止外部直接写 1（允许写 0 紧急关闭）
+    if [ "$param" = "full" ] || [ "$param" = "ladder" ] || [ "$param" = "warm" ]; then
+        # 钩子统一由 cvchg.sh 按生命周期自动启用：禁止外部直接写 1（允许写 0 紧急关闭）
         if [ "$val" = "1" ]; then
             printf 'RESULT=err\nCODE=use_set_conf\nERR=use_set_conf\n'
             return 1
@@ -842,6 +826,7 @@ cmd_set_hook() {
     case "$param" in
         full)   node=full_hook ;;
         ladder) node=ladder_hook ;;
+        warm)   node=warm_hook ;;
         reset)  node=ladder_reset ;;
     esac
     echo "$val" > "$CVCHG_PARAM_DIR/$node" 2>/dev/null || {
@@ -1008,7 +993,7 @@ cmd_csv_read() {
 
 cmd_csv_delete() {
     local bn=$1 active_csv="" sk sv
-    local SVC_PID=0 ZW_PID=0 WD_PID=0 CW_PID=0
+    local SVC_PID=0 ZW_PID=0 CW_PID=0
     validate_csv_name "$bn" || { printf 'RESULT=err\nCODE=invalid_filename\nERR=invalid_filename\n'; return 1; }
     [ -f "$LOGDIR/$bn" ] || { printf 'RESULT=err\nCODE=not_found\nERR=not_found\n'; return 1; }
 

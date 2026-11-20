@@ -282,7 +282,6 @@ if [ "$DO_PACK" = "1" ]; then
         "$MODPKG/post-fs-data.sh" \
         "$MODPKG/uninstall.sh" \
         "$MODPKG/customize.sh" \
-        "$MODPKG/bin/watchdog.sh" \
         "$MODPKG/bin/cvchg.sh" \
         "$MODPKG/bin/webui.sh"; do
         [ -f "$shf" ] || { echo "门禁缺失: $shf 不存在，拒绝打包" >&2; exit 1; }

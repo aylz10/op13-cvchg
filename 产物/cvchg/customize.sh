@@ -3,13 +3,13 @@ SKIPUNZIP=0
 _ver=$(awk -F= '$1=="version"{print $2; exit}' "$MODPATH/module.prop" 2>/dev/null | tr -d '\r ')
 [ -n "$_ver" ] || _ver="cvchg"
 ui_print "- 恒压充电模块 ${_ver} 非 SVOOC 多协议恒压 (一加13 PJZ110)"
-ui_print "- 内核模块: bin/cvchg.ko (kprobe: 阶梯末档改写 + PPS/UFCS 满充票拦截)"
+ui_print "- 内核模块: bin/cvchg.ko (阶梯末档改写 + 满充票拦截 + WARM 44→50°C 运行期改写)"
 ui_print "- 控制器  : bin/cvchg.sh (UFCS 4560mV / PPS 4560mV; SVOOC 交还原厂)"
 ui_print "- 协议开关: UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE (9 活动 + 3 交接节点; WebUI 调参)"
 ui_print "- 功率护栏: 100W DTBO 自动封顶 9100mA; 150W DTBO(CPA>100W) 支持至 13700mA(~124W)"
-ui_print "- 智能温控: 滑动窗预测闭环温控; >=50°C 交还原厂并 <=48°C 滞回恢复"
-ui_print "- 内核钩子: 仅 ENGAGE 接管期按配置启用，未插电/高温/释放自动置 0"
-ui_print "- 回滚    : WebUI 停止接管 或 echo 0 > /sys/module/cvchg/parameters/{full_hook,ladder_hook}"
+ui_print "- 智能温控: 临界阻尼速度型 PI + 死区/Anti-Windup; >=50°C 交还原厂并 <=48°C 滞回恢复"
+ui_print "- 内核钩子: 接管期自动启用，未插电/高温/切 SVOOC/释放自动原子恢复 0"
+ui_print "- 回滚    : WebUI 停止接管 或 echo 0 > /sys/module/cvchg/parameters/{full_hook,ladder_hook,warm_hook}"
 
 _modpath_norm=${MODPATH%/}
 if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ]; then

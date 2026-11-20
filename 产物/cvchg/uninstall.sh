@@ -11,7 +11,7 @@ un_clear_hooks() {
         clear_kernel_hooks
     else
         local p
-        for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook; do
+        for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook /sys/module/cvchg/parameters/warm_hook; do
             [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
         done
     fi
@@ -38,7 +38,6 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
     ht_hold_clear
 else
     pids=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$MODDIR" '
-        index($0, md "/bin/watchdog.sh") ||
         index($0, md "/service.sh") ||
         index($0, md "/bin/charger_wait") || $2 == "charger_wait" ||
         index($0, md "/bin/cvchg.sh") { print $1 }

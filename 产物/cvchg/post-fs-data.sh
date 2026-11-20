@@ -27,7 +27,7 @@ else
             chmod 0444 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null
         fi
     done
-    for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook; do
+    for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook /sys/module/cvchg/parameters/warm_hook; do
         [ -e "$p" ] && echo 0 > "$p" 2>/dev/null
     done
     MMI=/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable

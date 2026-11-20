@@ -141,7 +141,7 @@ cvchg_loaded() {
 cvchg_armed() {
     # LCF kretprobe 已于 v1.7.0 移除；现在"armed"= 模块已加载且钩子参数可写
     cvchg_loaded || return 1
-    [ -w "$CVCHG_PARAM_DIR/full_hook" ] || [ -w "$CVCHG_PARAM_DIR/ladder_hook" ]
+    [ -w "$CVCHG_PARAM_DIR/full_hook" ] || [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] || [ -w "$CVCHG_PARAM_DIR/warm_hook" ]
 }
 
 cv_set() {
@@ -160,11 +160,11 @@ cv_set() {
     return 0
 }
 
-# Unconditionally disable kernel full_hook & ladder_hook when parameter nodes exist.
+# Unconditionally disable kernel full_hook, ladder_hook & warm_hook when parameter nodes exist.
 clear_kernel_hooks() {
     local p
     [ "$DRY_RUN" = "1" ] && return 0
-    for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook"; do
+    for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook" "$CVCHG_PARAM_DIR/warm_hook"; do
         [ -e "$p" ] && echo 0 > "$p" 2>/dev/null || true
     done
     return 0
@@ -939,24 +939,22 @@ EOF
     return $rc
 }
 
-# Usage: find_module_pids [moddir] -> sets SVC_PID ZW_PID WD_PID CW_PID (0 if absent)
+# Usage: find_module_pids [moddir] -> sets SVC_PID ZW_PID CW_PID (0 if absent)
 find_module_pids() {
     local md=${1:-$MODDIR} pvals
-    SVC_PID=0; ZW_PID=0; WD_PID=0; CW_PID=0
+    SVC_PID=0; ZW_PID=0; CW_PID=0
     pvals=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$md" '
-        BEGIN { s=0; z=0; w=0; c=0 }
+        BEGIN { s=0; z=0; c=0 }
         index($0, md "/service.sh")                              && s==0 { s=$1 }
         index($0, md "/bin/cvchg.sh")                            && z==0 { z=$1 }
-        index($0, md "/bin/watchdog.sh")                         && w==0 { w=$1 }
         (index($0, md "/bin/charger_wait") || $2 == "charger_wait") && c==0 { c=$1 }
-        END { printf "%s|%s|%s|%s\n", s, z, w, c }
+        END { printf "%s|%s|%s\n", s, z, c }
     ')
-    IFS='|' read -r SVC_PID ZW_PID WD_PID CW_PID <<EOF
+    IFS='|' read -r SVC_PID ZW_PID CW_PID <<EOF
 $pvals
 EOF
     is_num "$SVC_PID" || SVC_PID=0
     is_num "$ZW_PID" || ZW_PID=0
-    is_num "$WD_PID" || WD_PID=0
     is_num "$CW_PID" || CW_PID=0
 }
 
@@ -968,7 +966,7 @@ kill_module_procs() {
         pids=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$md" -v sc="$scope" -v self="$$" '
             $1 == self { next }
             index($0, md "/bin/cvchg.sh") || index($0, md "/bin/charger_wait") || $2 == "charger_wait" { print $1; next }
-            sc == "all" && (index($0, md "/service.sh") || index($0, md "/bin/watchdog.sh")) { print $1 }
+            sc == "all" && index($0, md "/service.sh") { print $1 }
         ')
         [ -n "$pids" ] || return 0
         kill -"$sig" $pids 2>/dev/null
@@ -979,7 +977,7 @@ kill_module_procs() {
             if [ "$scope" = "children" ]; then
                 [ "$ZW_PID" = "0" ] && [ "$CW_PID" = "0" ] && return 0
             else
-                [ "$SVC_PID" = "0" ] && [ "$ZW_PID" = "0" ] && [ "$WD_PID" = "0" ] && [ "$CW_PID" = "0" ] && return 0
+                [ "$SVC_PID" = "0" ] && [ "$ZW_PID" = "0" ] && [ "$CW_PID" = "0" ] && return 0
             fi
             i=$((i + 1))
             sleep 0.2 2>/dev/null || sleep 1

@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.23.0-auditfix
-versionCode=84
+version=v1.24.0
+versionCode=85
 author=枫落1911
-description=v1.23.0-auditfix：全仓审计修复——重构滑动窗预测温控、修复 TIMER_RESET 双协议重协商与 22s 挂票、拆除 RE-ENGAGE 温控重置炸弹与熔断恢复死代码；cvchg.ko 关中断+Acquire/Release 自旋锁与 votable 白名单撤票；内核钩子统一收口至接管期；WebUI 增量保存、运行期禁用清节点、CSV 永久保留+手动删除、覆盖升级保留 logs/。
+description=v1.24.0：cvchg.ko 新增跨 C15~C17 运行期 WARM 温区改写（warm_hook，UFCS/PPS 44.0→50.0℃ 可逆还原，保留 51℃+ 原厂保护，根治 44.5℃ SWITCH_TEMP_RANGE 与 43℃ BATT_TEMP_VOTER 锁 5V）；温控升级为临界阻尼速度型 PI + 宽死区 + Anti-Windup；TIMER_RESET 升级为按需适配器降档检测 + 温控/电流收益准入；移除 watchdog.sh 实现未充电 100% 零轮询并全面对齐 WebUI。
 updateJson=

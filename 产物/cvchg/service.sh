@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# 开机自启服务（UFCS/PPS 多协议恒压 + >=50°C 交还原厂 + watchdog）
+# 开机自启服务（UFCS/PPS 多协议恒压 + >=50°C 交还原厂 + 零轮询插电监听）
 # 内核钩子统一收口：仅由 cvchg.sh 在 ENGAGE 接管期置 1，本服务绝不开启钩子，空闲/异常退出均置 0。
 case "$0" in
     */*) _sdir=${0%/*} ;;
@@ -21,7 +21,7 @@ service_clear_hooks() {
         clear_kernel_hooks
     else
         local p
-        for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook"; do
+        for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook" "$CVCHG_PARAM_DIR/warm_hook"; do
             [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
         done
     fi
@@ -106,9 +106,6 @@ rotate_log_if_large() {
 rotate_log
 
 echo "[$(log_ts)] service start pid=$$ MODDIR=$MODDIR" >> "$LOG"
-
-# runtime watchdog: if this service is SIGKILLed, kill children and clear all forces + hooks + mmi=1
-LOG="$LOG" setsid sh "$MODDIR/bin/watchdog.sh" $$ "$MODDIR" >> "$LOG" 2>&1 &
 
 apply_protocol_modes() {
     conf_parse_file "$MODDIR/cvchg.conf"
@@ -222,7 +219,8 @@ else
     ht_hold_clear
     if [ -r "$CVCHG_PARAM_DIR/puc_stat" ] && [ -w "$CVCHG_PARAM_DIR/full_hook" ] && [ -w "$CVCHG_PARAM_DIR/ladder_hook" ]; then
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
-        echo "[$(log_ts)] hooks ready: puc_stat=$_ps" >> "$LOG"
+        read_val "$CVCHG_PARAM_DIR/warm_stat"; _ws=$_rv
+        echo "[$(log_ts)] hooks ready: puc_stat=$_ps warm_stat=${_ws:-NA}" >> "$LOG"
     else
         echo "[$(log_ts)] ERROR: cvchg 参数目录不可读写，钩子无法控制" >> "$LOG"
     fi

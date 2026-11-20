@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# cvchg.sh v1.23.0 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
+# cvchg.sh v1.24.0 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
 #   - 接管协议：UFCS(15) / PPS(8) 恒压控流 + 滑动窗口闭环温控；SVOOC(14) 旁路交还原厂。
 #   - 控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
 #   - 清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
@@ -87,6 +87,8 @@ drop_lo_since_ms=0
 _gate_log_ms=0
 last_timer_reset_ms=0
 timer_reset_count=0
+adapter_peak_ibat=0
+throttle_hits=0
 renegotiate_until_ms=0
 vooc_temp_disabled=0
 cap_current=0
@@ -111,6 +113,7 @@ high_temp_hold=0
 high_temp_logged=0
 full_hook_on=0
 ladder_hook_on=0
+warm_hook_on=0
 ladder_dead=0
 ladder_fail_logged=0
 ladder_health_ms=0
@@ -361,15 +364,22 @@ ladder_health() {
         ladder_dead=1
     fi
 }
-# 统一收口内核钩子（full_hook / ladder_hook / ladder_vbat）与热重载同步：
-# 仅 ENGAGE 接管期、非高温、非 failsafe、协议 8/15 且温度 < FULL_HOOK_MAX_TEMP 时置 1；
-# 其余任意状态均无条件核对内核参数文件并写 0（不依赖内存布尔 full_hook_on/ladder_hook_on）。
+# 统一收口内核钩子（full_hook / ladder_hook / ladder_vbat / warm_hook）与热重载同步：
+# - full_hook / ladder_hook：仅 ENGAGE 接管期、非高温、非 failsafe、协议 8/15 且 < FULL_HOOK_MAX_TEMP 时置 1；
+# - warm_hook：插电在线、非高温(<ENGAGE_MAX_TEMP 且 <FULL_HOOK_MAX_TEMP)、非 failsafe、非满充且非 SVOOC(14) 时置 1
+#   （覆盖 5V 冷插电与重协商窗，避免尚未 ENGAGE 就被 43.0℃ BATT_TEMP_VOTER 锁死在 5V）；
+# 其余任意状态均无条件核对内核参数文件并写 0（原子恢复原厂值）。
 sync_kernel_hooks() {
-    local allow=0 cur_fh="" cur_lh=""
+    local allow=0 warm_allow=0 cur_fh="" cur_lh="" cur_wh=""
     if [ "$engaged" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
        && [ "$g_temp" -lt "$FULL_HOOK_MAX_TEMP" ] \
        && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; }; then
         allow=1
+    fi
+    if [ "$g_online" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
+       && [ "$done_full" = "0" ] && [ "$g_chgtype" != "14" ] \
+       && [ "$g_temp" -lt "$ENGAGE_MAX_TEMP" ] && [ "$g_temp" -lt "$FULL_HOOK_MAX_TEMP" ]; then
+        warm_allow=1
     fi
 
     # ---- full_hook（bool 参数内核回读为 Y/N，统一归一化为 1/0）----
@@ -426,6 +436,28 @@ sync_kernel_hooks() {
         fi
     else
         ladder_hook_on=0
+    fi
+
+    # ---- warm_hook（运行期改写 UFCS/PPS WARM 门槛 44.0->50.0℃，关时原子恢复 44.0℃）----
+    if [ -e "$CVCHG_PARAM_DIR/warm_hook" ]; then
+        read_val "$CVCHG_PARAM_DIR/warm_hook"; cur_wh=$_rv
+        case "$cur_wh" in Y|y|1) cur_wh=1 ;; *) cur_wh=0 ;; esac
+        if [ "$warm_allow" = "1" ]; then
+            if [ "$warm_hook_on" != "1" ] || [ "$cur_wh" != "1" ]; then
+                if cv_set warm_hook 1; then
+                    warm_hook_on=1
+                    log "WARM_HOOK on type=$g_chgtype temp=$g_temp (UFCS/PPS WARM 44.0->50.0C)"
+                fi
+            fi
+        else
+            if [ "$warm_hook_on" = "1" ] || [ "$cur_wh" != "0" ]; then
+                cv_set warm_hook 0 || true
+                warm_hook_on=0
+                log "WARM_HOOK off online=$g_online temp=$g_temp type=$g_chgtype fs=$failsafe_latched full=$done_full"
+            fi
+        fi
+    else
+        warm_hook_on=0
     fi
 }
 # 计算本拍生效的单芯电压阈值（纯计算，无持久化）
@@ -487,6 +519,7 @@ release_all() {
     clear_kernel_hooks
     full_hook_on=0
     ladder_hook_on=0
+    warm_hook_on=0
     ladder_mv_last=""
     ladder_fail_logged=0
 
@@ -515,6 +548,8 @@ release_all() {
     active_proto=0
     drop_limit_logged=0
     saw_high_v=0
+    adapter_peak_ibat=0
+    throttle_hits=0
     renegotiate_until_ms=0
     last_written_ma=-1
     _th_hist=""
@@ -610,10 +645,14 @@ set_cv_only() {
     fi
 }
 # ============================================================================
-# 智能温控闭环（外环）：按真实 dt_ms 与 45s 滑动窗口温升速率预测温度，温和调节电流上限
+# 智能温控闭环（外环）：临界阻尼速度型 PI（Velocity-PI）+ 非对称宽死区 + Anti-Windup
 #   输入 $1=batt_temp(0.1C) $2=cap_current $3=floor $4=target(0.1C) [$5=now_ms]
-#   输出 $_th_ceil（交给电压环当做电流上限）、$_th_pred（钳位后的预测温度）
-# 与“高温退回原厂”(ENGAGE_MAX_TEMP)完全解耦：这里仅调电流上限，不交出控制权。
+#   输出 $_th_ceil（交给电压环当做电流上限）、$_th_pred（正向外推预测温度，供展示）
+# 物理依据：电池热平衡 dI/dt = -(Kp*dT/dt + Ki*(T - T*))*scale(I)
+#   1) 仅在逼近目标温才缓降，允许短暂小幅超调(+0.4~0.7℃)后靠斜率阻尼自然回落稳在目标；
+#   2) 降温斜率(dT/dt<0)用于“刹住继续降流”，绝不往负方向外推成猛升流油门；
+#   3) 稳态死区 [target-0.4℃, target+0.1℃] 锁定电流，升流上限极保守(<=22mA/s)匹配 I²R；
+#   4) Anti-Windup：5V/重协商/CV_ONLY/实测电流未跟上天花板时冻结正向升流，杜绝积分风偏。
 # ============================================================================
 thermal_reset_window() {
     local t=$1 now_t=${2:-$(now_ms)}
@@ -625,10 +664,10 @@ thermal_reset_window() {
 }
 thermal_step() {
     local t=$1 cap=$2 floor=$3 target=$4 now_t=${5:-$(now_ms)}
-    local dt_ms=0 pred pred_add=0 margin rate_ma_s=0 delta=0
+    local dt_ms=0 denom=20000 slope60=0 pred_add=0 pred
+    local err=0 eff_err=0 slope_term=0 scale10=10 raw_rate=0 rate_ma_s=0 delta=0
     local new_hist="" entry ts_e t_e ref_ts="" ref_t="" span_ms=0
-    # 温和积分增益：按真实秒归一化，匹配电池 3~10 分钟热惯性，杜绝短时砍半过冲
-    local k_up=8 k_dn=12 dead=3 up_max_s=120 dn_max_s=180
+    local up_max_s=22 dn_max_s=120
 
     is_int "$t" || { _th_ceil=$cap; return 0; }
     is_num "$cap" || cap=0
@@ -651,16 +690,15 @@ thermal_step() {
         thermal_reset_window "$t" "$now_t"
     fi
 
-    # 滑动窗口采样（每 5s 记一个 ts:temp 点，窗口 45s，抗 0.1℃ 量化噪声且无非对称衰减偏置）
+    # 30s 滑动窗口采样（每 5s 记一个点，相位滞后更短且抗 0.1℃ 量化噪声）
     if [ $(( now_t - _th_hist_last_ms )) -ge 5000 ]; then
         _th_hist="${_th_hist:+$_th_hist }${now_t}:${t}"
         _th_hist_last_ms=$now_t
     fi
-    # 裁剪超过 45s 的陈旧点，并取窗口内最早锚点 (ref_ts, ref_t)
     for entry in $_th_hist; do
         ts_e=${entry%%:*}
         t_e=${entry#*:}
-        if [ $(( now_t - ts_e )) -le 45000 ]; then
+        if [ $(( now_t - ts_e )) -le 30000 ]; then
             new_hist="${new_hist:+$new_hist }${entry}"
             if [ -z "$ref_ts" ]; then
                 ref_ts=$ts_e
@@ -675,20 +713,22 @@ thermal_step() {
     fi
     _th_hist=$new_hist
 
+    # 温升速率 slope60（单位 0.1℃/分钟）；15~20s 预热期用 denom=20000 阻尼
     span_ms=$(( now_t - ref_ts ))
     if [ "$span_ms" -ge 15000 ]; then
-        if [ "$span_ms" -lt 30000 ]; then
-            # 15~30s 预热期平滑阻尼，避免单次 0.1℃ 跳变被放大
-            pred_add=$(( (t - ref_t) * 45000 / 30000 ))
-        else
-            pred_add=$(( (t - ref_t) * 45000 / span_ms ))
-        fi
+        denom=$span_ms
+        [ "$denom" -lt 20000 ] && denom=20000
+        slope60=$(( (t - ref_t) * 60000 / denom ))
     else
-        pred_add=0
+        slope60=0
     fi
-    # 预测温升钳位 [-1.0℃, +1.5℃]
-    [ "$pred_add" -gt 15 ] && pred_add=15
-    [ "$pred_add" -lt -10 ] && pred_add=-10
+    [ "$slope60" -gt 40 ] && slope60=40
+    [ "$slope60" -lt -30 ] && slope60=-30
+
+    # 预测温度仅做单向正向外推 [0, +0.8℃]（绝不向负方向外推）
+    pred_add=$(( slope60 * 25 / 60 ))
+    [ "$pred_add" -lt 0 ] && pred_add=0
+    [ "$pred_add" -gt 8 ] && pred_add=8
     pred=$(( t + pred_add ))
     _th_pred=$pred
 
@@ -696,21 +736,58 @@ thermal_step() {
     thermal_last_ms=$now_t
     if [ "$dt_ms" -gt 0 ]; then
         [ "$dt_ms" -gt 5000 ] && dt_ms=5000
-        margin=$(( target - pred ))
-        if [ "$margin" -gt "$dead" ]; then
-            if [ "$span_ms" -ge 15000 ]; then
-                rate_ma_s=$(( margin * k_up ))
-                [ "$rate_ma_s" -gt "$up_max_s" ] && rate_ma_s=$up_max_s
+        err=$(( t - target ))
+        if [ "$err" -ge -8 ] || [ "$ith_cur" -lt "$cap" ]; then
+            # 非对称死区 [-4, +1]（即 target-0.4℃ ~ target+0.1℃ 稳态零误差）
+            if [ "$err" -ge 2 ]; then
+                eff_err=$(( err - 1 ))
+            elif [ "$err" -le -5 ]; then
+                eff_err=$(( err + 4 ))
             else
-                # 滑窗预热期（<15s，如 RE-ENGAGE / TIMER_RESET 后）尚未观测到真实温升斜率：禁止反向升流
-                rate_ma_s=0
+                eff_err=0
             fi
-        elif [ "$margin" -lt $(( 0 - dead )) ]; then
-            rate_ma_s=$(( margin * k_dn ))
+
+            # 斜率阻尼项：升温靠近目标时预减速，降温超调段强阻尼刹住继续砍流
+            if [ "$slope60" -gt 0 ]; then
+                if [ "$err" -lt -6 ]; then
+                    slope_term=0
+                elif [ "$err" -lt -2 ]; then
+                    slope_term=$(( 5 * slope60 / 2 ))
+                else
+                    slope_term=$(( 5 * slope60 ))
+                fi
+            else
+                slope_term=$(( 10 * slope60 ))
+            fi
+
+            # 柔和电流缩放 [0.5x .. 1.8x]，贴合焦耳热 P ∝ I²R
+            scale10=$(( ith_cur * 10 / 5000 ))
+            [ "$scale10" -lt 5 ] && scale10=5
+            [ "$scale10" -gt 18 ] && scale10=18
+
+            raw_rate=$(( (0 - (slope_term + 2 * eff_err)) * scale10 / 10 ))
+
+            # 严苛升流门控 + Anti-Windup（抗积分饱和）
+            if [ "$raw_rate" -gt 0 ]; then
+                if [ "$err" -gt -3 ] || [ "$span_ms" -lt 15000 ] || [ "$slope60" -gt 0 ] \
+                   || [ "$cv_only" = "1" ] || [ "$g_discharging" = "1" ] \
+                   || ! v_high_ok || [ "$g_ibat_ma" -lt $(( ith_cur - 600 )) ]; then
+                    raw_rate=0
+                fi
+            fi
+
+            # 重度超温兜底：超目标 >=1.5℃ 且仍未开始降温时强制保底降流
+            if [ "$err" -ge 15 ] && [ "$slope60" -ge 0 ] && [ "$raw_rate" -gt -80 ]; then
+                raw_rate=-80
+            fi
+
+            rate_ma_s=$raw_rate
+            [ "$rate_ma_s" -gt "$up_max_s" ] && rate_ma_s=$up_max_s
             [ "$rate_ma_s" -lt $(( 0 - dn_max_s )) ] && rate_ma_s=$(( 0 - dn_max_s ))
         else
             rate_ma_s=0
         fi
+
         delta=$(( rate_ma_s * dt_ms / 1000 ))
         if [ "$delta" -lt 0 ]; then
             thermal_drop_ms=$now_t
@@ -821,8 +898,8 @@ pid_step() {
     fi
 }
 timer_reset() {
-    local pulse_ms pulse_s pulse_frac pulse_arg poll=0 renego_ok=0 now_end
-    log "TIMER_RESET #$((timer_reset_count+1)) start type=$g_chgtype soc=$g_soc vbat=$g_vbat_mv ibat=$g_ibat_ma vbus=$g_vbus_mv"
+    local tr_reason=${1:-throttle} pulse_ms pulse_s pulse_frac pulse_arg poll=0 renego_ok=0 now_end
+    log "TIMER_RESET #$((timer_reset_count+1)) start reason=$tr_reason type=$g_chgtype soc=$g_soc temp=$g_temp vbat=$g_vbat_mv ibat=$g_ibat_ma peak=$adapter_peak_ibat tgt=$target_current vbus=$g_vbus_mv"
     csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,TIMER_START"
 
     # ① 触发前先撤 UFCS_CURR，避免带压重协商
@@ -917,7 +994,9 @@ timer_reset() {
         renegotiate_until_ms=0
     fi
     last_timer_reset_ms=$now_end
-    # 重置温控滑动窗口基准，避免断充冷却负温差砸穿温控
+    adapter_peak_ibat=0
+    throttle_hits=0
+    # 重置温控滑动窗口基准，避免断充冷却负温差干扰温控
     thermal_reset_window "$g_temp" "$now_end"
     local _ramp_tag=""
     if [ "$renego_ok" = "1" ] && [ "$g_vbus_mv" -lt 8000 ]; then
@@ -932,6 +1011,7 @@ cleanup() {
     clear_kernel_hooks
     full_hook_on=0
     ladder_hook_on=0
+    warm_hook_on=0
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
     log "CLEANUP"
@@ -974,7 +1054,7 @@ if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "cvchg v1.23.0 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "cvchg v1.24.0 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""
@@ -1091,7 +1171,8 @@ while true; do
     if [ $(( now - ladder_health_ms )) -ge 60000 ]; then
         ladder_health_ms=$now
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
-        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps]"
+        read_val "$CVCHG_PARAM_DIR/warm_stat"; _ws=$_rv
+        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws]"
         ladder_health
     fi
     if [ "$g_online" != "1" ]; then
@@ -1189,6 +1270,7 @@ while true; do
             clear_kernel_hooks
             full_hook_on=0
             ladder_hook_on=0
+            warm_hook_on=0
         fi
         high_temp_hold=1
         write_state_file
@@ -1362,6 +1444,8 @@ while true; do
         failsafe_hits=0
         drop_lo_since_ms=0
         ladder_dead=0
+        adapter_peak_ibat=0
+        throttle_hits=0
         last_timer_reset_ms=$pid_last_ms
         if [ "$dropped_to_5v" = "1" ]; then
             dropped_to_5v=0
@@ -1386,20 +1470,50 @@ while true; do
         zero_ibat_hits=0
     fi
 
-    # Timer Reset：仅 UFCS、非 CV、温控稳定（近 30s 无明显降流）、端压留有余量、SOC<上限、间隔达标
+    # 记录本轮 UFCS 高压净充电流峰值，供按需适配器降档检测
+    if [ "$engaged" = "1" ] && [ "$g_chgtype" = "15" ] && [ "$g_discharging" = "0" ] && v_high_ok; then
+        [ "$g_ibat_ma" -gt "$adapter_peak_ibat" ] && adapter_peak_ibat=$g_ibat_ma
+    fi
+
+    # Timer Reset（按需适配器降档检测 + 温控/电流收益准入 + 180min 原厂超时兜底）：
+    #   仅 UFCS、非 CV、温度 < ENGAGE_MAX_TEMP-20(48.0℃)、温控近期未降流(30s)、
+    #   目标电流与温控天花板均 >=5800mA、端压留足余量、SOC<上限、达到最小冷却间隔；
+    #   且确证适配器发生真实降档（target-ibat>=1200mA 且曾达峰且较峰跌>=1000mA）连续 3 拍才触发。
     now=$(now_ms)
     if [ "$TIMER_RESET_ENABLE" = "1" ] && [ "$engaged" = "1" ] && [ "$g_online" = "1" ] \
        && [ "$done_full" = "0" ] && [ "$cv_only" = "0" ] && [ "$failsafe_latched" = "0" ] \
-       && [ "$g_vbat_mv" -lt $((eff_setpoint - TIMER_RESET_VBAT_MARGIN)) ] && v_high_ok \
-       && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$g_chgtype" = "15" ] \
-       && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ] \
+       && [ "$g_discharging" = "0" ] && [ "$g_chgtype" = "15" ] && v_high_ok \
+       && [ "$g_vbat_mv" -lt $((eff_setpoint - TIMER_RESET_VBAT_MARGIN)) ] \
+       && [ "$g_soc" -lt "$TIMER_RESET_SOC" ] && [ "$timer_reset_count" -lt "$TIMER_RESET_MAX" ] \
+       && [ "$g_temp" -lt $((ENGAGE_MAX_TEMP - 20)) ] \
        && { [ "$thermal_drop_ms" -eq 0 ] || [ $(( now - thermal_drop_ms )) -ge 30000 ]; }; then
-        if [ $(( now - last_timer_reset_ms )) -ge $((TIMER_RESET_INTERVAL * 1000)) ]; then
-            timer_reset
+        _tr_elapsed=$(( now - last_timer_reset_ms ))
+        _tr_min_ms=$(( TIMER_RESET_INTERVAL * 850 ))
+        [ "$_tr_min_ms" -lt 30000 ] && _tr_min_ms=30000
+        if [ "$_tr_elapsed" -ge 10800000 ]; then
+            # 180 分钟兜底：防原厂 270 分钟 UFCS 超时断充
+            timer_reset "timeout180m"
             pid_last_ms=$(now_ms)
             write_state_file
             continue
+        elif [ "$_tr_elapsed" -ge "$_tr_min_ms" ] \
+             && [ "$target_current" -ge 5800 ] && [ "$ceiling" -ge 5800 ] \
+             && [ "$g_ibat_ma" -ge 2000 ] \
+             && [ $(( target_current - g_ibat_ma )) -ge 1200 ] \
+             && [ "$adapter_peak_ibat" -ge $(( target_current - 800 )) ] \
+             && [ $(( adapter_peak_ibat - g_ibat_ma )) -ge 1000 ]; then
+            throttle_hits=$((throttle_hits + 1))
+            if [ "$throttle_hits" -ge 3 ]; then
+                timer_reset "adapter_throttle"
+                pid_last_ms=$(now_ms)
+                write_state_file
+                continue
+            fi
+        else
+            throttle_hits=0
         fi
+    else
+        throttle_hits=0
     fi
 
     v_high_ok && saw_high_v=1
