@@ -11,17 +11,22 @@
 #     ./build.sh mymod.c [--pack]      # 编译同目录其它内核模块 .c（输出 产物/<mod>.ko）
 #
 #   环境变量：
-#     EXTRA_SYMVERS=./cvchg.symvers    # 默认自动匹配 <脚本目录>/<模块名>.symvers（若存在）
-#     LLVM_BIN=/usr/lib/llvm-18/bin    # 可选覆盖 LLVM 工具链目录
-#     PYTHON_ELF=.../python3           # 可选覆盖含 pyelftools 的 python3
-#     ZIP_NAME=cvchg-v1.23.0.zip       # 可选覆盖导出 zip 文件名
+#     KT=/path/to/kernel_tree        # 编译 cvchg.ko 时必填（或通过 KB 指定上级内核树目录）
+#     KB=/path/to/kernel_build_root  # 可选：未设 KT 时默认拼出 $KB/android_kernel_common_...
+#     EXTRA_SYMVERS=./cvchg.symvers  # 默认自动匹配 <脚本目录>/<模块名>.symvers（若存在）
+#     LLVM_BIN=/usr/lib/llvm-18/bin  # 可选覆盖 LLVM 工具链目录
+#     PYTHON_ELF=python3             # 可选覆盖含 pyelftools 的 python3 路径
+#     ZIP_NAME=cvchg-v1.24.0.zip     # 可选覆盖导出 zip 文件名
 # ============================================================================
 set -eo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
-: "${KB:=${KB:-/path/to/kernel_build}}"
-: "${KT:=$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13}"
+: "${KB:=}"
+if [ -z "${KT:-}" ] && [ -n "$KB" ]; then
+    KT="$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13"
+fi
+: "${KT:=}"
 : "${OUT:=$REPO_ROOT/产物}"
 : "${MODPKG:=$OUT/cvchg}"
 
@@ -33,13 +38,7 @@ if [ -z "${LLVM_BIN:-}" ]; then
     fi
 fi
 
-if [ -z "${PYTHON_ELF:-}" ]; then
-    if [ -x ${PYTHON_ELF:-python3} ]; then
-        PYTHON_ELF=${PYTHON_ELF:-python3}
-    else
-        PYTHON_ELF=python3
-    fi
-fi
+: "${PYTHON_ELF:=python3}"
 
 DO_BUILD_KO=1
 DO_BUILD_CW=0
@@ -105,6 +104,10 @@ BUILD="$REPO_ROOT/build/_build_$MODNAME"
 verify_ko_elf() {
     local ko_path="$1"
     [ -f "$ko_path" ] || { echo "错误: 找不到内核模块文件: $ko_path" >&2; exit 1; }
+    command -v "$PYTHON_ELF" >/dev/null 2>&1 || [ -x "$PYTHON_ELF" ] || {
+        echo "错误: 找不到 Python 解释器: $PYTHON_ELF（可通过 PYTHON_ELF 指定）" >&2
+        exit 1
+    }
     echo "-- 校验 ELF（__versions CRC 与 this_module 节大小）: $ko_path --"
     "$PYTHON_ELF" - "$ko_path" <<'PY'
 import struct, sys
@@ -180,6 +183,7 @@ build_charger_wait() {
 }
 
 if [ "$DO_BUILD_KO" = "1" ]; then
+    [ -n "$KT" ] || { echo "错误: 未指定内核树，请设置环境变量 KT（或 KB）" >&2; exit 2; }
     [ -d "$KT" ] || { echo "找不到内核树: $KT" >&2; exit 2; }
     [ -f "$SRC_PATH" ] || { echo "找不到源码: $SRC_PATH" >&2; exit 2; }
     [ -f "$KT/Module.symvers" ] || { echo "内核树缺 Module.symvers（手工 CRC 表）" >&2; exit 2; }
