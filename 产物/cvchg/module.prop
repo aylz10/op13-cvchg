@@ -3,5 +3,5 @@ name=恒压充电控制
 version=v1.24.0
 versionCode=85
 author=枫落1911
-description=v1.24.0：cvchg.ko 新增跨 C15~C17 运行期 WARM 温区改写（warm_hook，UFCS/PPS 44.0→50.0℃ 可逆还原，保留 51℃+ 原厂保护，根治 44.5℃ SWITCH_TEMP_RANGE 与 43℃ BATT_TEMP_VOTER 锁 5V）；温控升级为临界阻尼速度型 PI + 宽死区 + Anti-Windup；TIMER_RESET 升级为按需适配器降档检测 + 温控/电流收益准入；移除 watchdog.sh 实现未充电 100% 零轮询并全面对齐 WebUI。
+description=UFCS、PPS自适应功率恒压充电加速，智能温控，充电协议控制，充电曲线记录
 updateJson=
