@@ -307,7 +307,7 @@
               <b>阶梯末档改写 (ladder_hook)</b>
               <small class="node-pill" id="ladderNodePill">—</small>
             </div>
-            <span>将 PPS/UFCS 阶梯末档抬高至 目标电压 + LADDER_MV_MARGIN（默认 4570mV），避免 4500mV 提前退出掉 5V</span>
+            <span>将 PPS/UFCS 阶梯末档抬高至 目标电压 + LADDER_MV_MARGIN（上限 FAILSAFE-5；默认 PPS 4565mV / UFCS 4570mV），避免 4500mV 提前退出掉 5V</span>
           </div>
           <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
         </div>

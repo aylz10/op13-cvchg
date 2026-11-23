@@ -900,7 +900,7 @@ FAILSAFE_HOLD_TICKS=3
 # FULL_HOOK_ENABLE=0     # 1=接管期拦截内核 CHG_FULL_VOTER/CHG_FULL_COOL_VOTER 满充票
 # FULL_HOOK_MAX_TEMP=500 # 钩子温度安全阀（0.1°C；>=此值立即关钩子，范围 300..500）
 # LADDER_HOOK_ENABLE=1   # 1=接管期改写三方 PPS/UFCS 阶梯曲线末档 target_vbat
-# LADDER_MV_MARGIN=15    # 阶梯末档 = eff_setpoint + margin（PPS 默认 4565mV / UFCS 4575mV，钳在 4400..4590）
+# LADDER_MV_MARGIN=15    # 阶梯末档 = min(eff_setpoint + margin, FAILSAFE-5)（PPS 默认 4565mV / UFCS 4570mV，钳在 4400..4590）
 
 # ---- Timer Reset 防 270min 超时断充（仅 UFCS 有效，禁止对 PPS 触发）----
 # 触发前先撤 UFCS_CURR 并临时置 VOOC_DISABLE=1（结束后恢复），防双协议头切 SVOOC。
