@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# cvchg.sh v1.24.0 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
+# cvchg.sh v1.24.1 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
 #   - 接管协议：UFCS(15) / PPS(8) 恒压控流 + 滑动窗口闭环温控；SVOOC(14) 旁路交还原厂。
 #   - 控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
 #   - 清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
@@ -8,7 +8,7 @@
 #   - 功率自适应：按 min(adapter_power, cpa_power) 与 UFCS ADAPTER_IMAX_VOTER 计算上限，
 #     受全局 CAP_MAX(默认 13700, 500..13700) 与 PPS_CAP_MAX(默认 5000) 约束。
 #   - 2S 电池阈值均为单芯值（整包功率 = 2 * 单芯）：UFCS 目标 SETPOINT(4560mV)，
-#     PPS 目标 PPS_SETPOINT(4560mV；关闭阶梯钩子时压回 <=4490mV)，FAILSAFE=4575mV。
+#     PPS 目标 PPS_SETPOINT(4550mV；关闭阶梯钩子时压回 <=4490mV)，FAILSAFE=4575mV。
 #   - 温控模型：外环滑动窗口预测温度控制电流上限（默认目标 THERMAL_TARGET=450=45.0℃）；
 #     >=ENGAGE_MAX_TEMP(500=50.0℃) 释放全部节点并置 $HT_HOLD_FILE 交还原厂，降至 <=48.0℃ 恢复。
 #   - 内核钩子：仅 ENGAGE 接管期、非高温、非 failsafe 且协议 8/15 时按配置置 1，其余态一律清 0。
@@ -98,9 +98,23 @@ cv_only=0
 cv_unlock_hits=0
 failsafe_hits=0
 failsafe_latched=0
+failsafe_since_ms=0
+failsafe_last_hit_ms=0
 preserve_chg_disable=0
 zero_ibat_hits=0
 write_fail=0
+gauge_last_vbat=0
+gauge_last_ibat=-1
+gauge_last_vbus=0
+gauge_change_ms=0
+gauge_dv_mv=0
+gauge_dt_ms=1000
+gauge_fresh=0
+gauge_seen_fresh=0
+gauge_stale=0
+gauge_slow_mode=0
+gauge_rearm_ms=0
+gauge_engage_ms=0
 last_chgtype=0
 ufcs_last=""
 vooc_last=""
@@ -465,10 +479,13 @@ compute_eff_thresholds() {
     if [ "$g_chgtype" = "8" ]; then
         eff_setpoint=$PPS_SETPOINT
         [ "$eff_setpoint" -gt "$SETPOINT" ] && eff_setpoint=$SETPOINT
-        eff_warn=$((eff_setpoint - 35))
+        # 三方 PPS 靠 ±40mV 步进慢速调流，减速区相对 UFCS 适当提前（-55 / -20 mV）
+        eff_warn=$((eff_setpoint - 55))
         [ "$eff_warn" -gt "$WARN_ZONE" ] && eff_warn=$WARN_ZONE
-        eff_stop=$((eff_setpoint - 15))
+        [ "$eff_warn" -lt 4200 ] && eff_warn=4200
+        eff_stop=$((eff_setpoint - 20))
         [ "$eff_stop" -gt "$STOP_ZONE" ] && eff_stop=$STOP_ZONE
+        [ "$eff_stop" -le "$eff_warn" ] && eff_stop=$((eff_warn + 1))
         eff_volt_max=$((eff_setpoint + 5))
         [ "$eff_volt_max" -gt "$VOLT_MAX" ] && eff_volt_max=$VOLT_MAX
         eff_hard_red=$((eff_setpoint + 10))
@@ -487,6 +504,66 @@ compute_eff_thresholds() {
     LADDER_MV=$((eff_setpoint + LADDER_MV_MARGIN))
     [ "$LADDER_MV" -gt 4590 ] && LADDER_MV=4590
     [ "$LADDER_MV" -lt 4400 ] && LADDER_MV=4400
+}
+# 追踪电量计读数新鲜度与真实刷新周期（防首 5s 冻读粗调及 5s 退化盲冲）
+update_gauge_freshness() {
+    local now_t=$1 dt age
+    if [ "$gauge_change_ms" -eq 0 ]; then
+        gauge_last_vbat=$g_vbat_mv
+        gauge_last_ibat=$g_ibat_ma
+        gauge_last_vbus=$g_vbus_mv
+        gauge_change_ms=$now_t
+        gauge_dv_mv=0
+        gauge_dt_ms=1000
+        gauge_fresh=0
+        gauge_seen_fresh=0
+        gauge_stale=0
+        gauge_slow_mode=0
+        return 0
+    fi
+    if [ "$g_vbat_mv" != "$gauge_last_vbat" ] || [ "$g_ibat_ma" != "$gauge_last_ibat" ] || [ "$g_vbus_mv" != "$gauge_last_vbus" ]; then
+        dt=$(( now_t - gauge_change_ms ))
+        [ "$dt" -lt 100 ] && dt=100
+        gauge_dv_mv=$(( g_vbat_mv - gauge_last_vbat ))
+        gauge_dt_ms=$dt
+        gauge_last_vbat=$g_vbat_mv
+        gauge_last_ibat=$g_ibat_ma
+        gauge_last_vbus=$g_vbus_mv
+        gauge_change_ms=$now_t
+        gauge_fresh=1
+        gauge_seen_fresh=1
+        gauge_stale=0
+        # 仅依据“真实刷新间隔”判定慢刷退化（避免稳态读数不变被误判为 5s 慢刷）
+        if [ "$gauge_engage_ms" -eq 0 ] || [ $(( now_t - gauge_engage_ms )) -ge 6000 ]; then
+            if [ "$dt" -ge 3500 ]; then
+                gauge_slow_mode=1
+            elif [ "$dt" -le 2200 ]; then
+                gauge_slow_mode=0
+            fi
+        fi
+    else
+        gauge_fresh=0
+        age=$(( now_t - gauge_change_ms ))
+        if [ "$age" -ge 2500 ]; then
+            gauge_stale=1
+        else
+            gauge_stale=0
+        fi
+    fi
+    # 接管期内确证刷新周期退化到 >=3.5s（如内核恢复默认 5000ms），每 15s 做一次边沿重触发
+    if [ "$engaged" = "1" ] && [ "$failsafe_latched" = "0" ] && [ "$g_online" = "1" ] \
+       && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; } \
+       && [ "$gauge_slow_mode" = "1" ]; then
+        if [ "$gauge_engage_ms" -eq 0 ] || [ $(( now_t - gauge_engage_ms )) -ge 6000 ]; then
+            if [ "$gauge_rearm_ms" -eq 0 ] || [ $(( now_t - gauge_rearm_ms )) -ge 15000 ]; then
+                vset $VOT/GAUGE_UPDATE/force_active 0 || true
+                vset $VOT/GAUGE_UPDATE/force_val "$GAUGE_RATE" || write_fail=1
+                vset $VOT/GAUGE_UPDATE/force_active 1 || write_fail=1
+                gauge_rearm_ms=$now_t
+                log "GAUGE_REARM age=$(( now_t - gauge_change_ms ))ms dt=${gauge_dt_ms}ms slow=$gauge_slow_mode -> GAUGE_UPDATE=$GAUGE_RATE"
+            fi
+        fi
+    fi
 }
 apply_protocol_switches() {
     sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
@@ -541,9 +618,23 @@ release_all() {
     pid_integral=0
     pid_last_error=0
     failsafe_hits=0
+    failsafe_since_ms=0
+    failsafe_last_hit_ms=0
     [ "$mode" = "keep_chg_disable" ] || failsafe_latched=0
     zero_ibat_hits=0
     write_fail=0
+    gauge_last_vbat=0
+    gauge_last_ibat=-1
+    gauge_last_vbus=0
+    gauge_change_ms=0
+    gauge_dv_mv=0
+    gauge_dt_ms=1000
+    gauge_fresh=0
+    gauge_seen_fresh=0
+    gauge_stale=0
+    gauge_slow_mode=0
+    gauge_rearm_ms=0
+    gauge_engage_ms=0
     last_chgtype=0
     active_proto=0
     drop_limit_logged=0
@@ -802,7 +893,7 @@ thermal_step() {
 }
 
 set_initial_target() {
-    local ceiling_init hi_v
+    local ceiling_init hi_v _pps_init
     thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET" "$now"
     ceiling_init=$_th_ceil
     ceiling=$ceiling_init
@@ -814,7 +905,19 @@ set_initial_target() {
         target_current=0
     fi
     if [ "$cv_only" = "0" ]; then
-        [ "$target_current" -lt 2000 ] && target_current=2000
+        if [ "$g_chgtype" = "8" ]; then
+            # 三方 PPS 慢速升压：高 SOC / 高初始端压按实测电流温和起步，杜绝首拍虚高
+            if [ "$g_vbat_mv" -ge 4300 ] || [ "$g_soc" -ge 75 ]; then
+                _pps_init=$(( g_ibat_ma + 500 ))
+                [ "$_pps_init" -lt 1200 ] && _pps_init=1200
+                [ "$_pps_init" -gt 2000 ] && _pps_init=2000
+                [ "$target_current" -lt "$_pps_init" ] && target_current=$_pps_init
+            else
+                [ "$target_current" -lt 1500 ] && target_current=1500
+            fi
+        else
+            [ "$target_current" -lt 2000 ] && target_current=2000
+        fi
     else
         [ "$target_current" -lt 300 ] && [ "$g_vbat_mv" -lt "$eff_setpoint" ] && target_current=300
     fi
@@ -822,13 +925,13 @@ set_initial_target() {
     [ "$target_current" -gt "$ceiling_init" ] && target_current=$ceiling_init
     [ "$target_current" -lt 0 ] && target_current=0
 }
-# Shared PID step: pid_step <dt_ms> -> updates target_current, sets _pid_adjust & _pid_write
+# Shared PID step: pid_step <dt_ms> [pps_env_ma] -> updates target_current, sets _pid_adjust & _pid_write
 pid_step() {
-    local dt_ms=$1 deriv p adjust next_curr int_step
+    local dt_ms=$1 pps_env=${2:-0} deriv p adjust next_curr int_step coarse_step coarse_ok
     _pid_adjust=0
     _pid_write=0
     [ "$dt_ms" -le 0 ] && dt_ms=1
-    if [ "$error" -gt 0 ] && [ "$freeze_raise" = "0" ]; then
+    if [ "$error" -gt 0 ] && [ "$freeze_raise" = "0" ] && [ "$gauge_stale" = "0" ]; then
         pid_integral=$(( pid_integral + error * dt_ms / 1000 ))
     elif [ "$error" -lt 0 ]; then
         # 超出恒压点：先快速泄放正向积分，再按负误差回退，恢复 CV 死区主动减流能力
@@ -851,13 +954,20 @@ pid_step() {
     [ "$p" -gt 0 ] && adjust=1
     [ "$p" -lt 0 ] && adjust=-1
     [ "$g_vbat_mv" -gt "$eff_setpoint" ] && [ "$adjust" -gt 0 ] && adjust=0
-    [ "$g_vbat_mv" -lt "$eff_setpoint" ] && [ "$adjust" -lt 0 ] && adjust=0
+    if [ "$g_vbat_mv" -lt "$eff_setpoint" ] && [ "$adjust" -lt 0 ]; then
+        # 仅在进入停升区且本拍新鲜采样快冲将越过恒压点时，放行负向预刹车
+        if [ "$g_vbat_mv" -lt "$eff_stop" ] || [ "$gauge_fresh" != "1" ] \
+           || [ "$gauge_dv_mv" -lt 8 ] || [ $(( g_vbat_mv + gauge_dv_mv )) -lt "$eff_setpoint" ]; then
+            adjust=0
+        fi
+    fi
     if [ "$adjust" -gt 0 ]; then
         [ "$g_vbat_mv" -ge "$eff_stop" ] && adjust=0
         if [ "$g_vbat_mv" -ge "$eff_warn" ] && [ "$freeze_raise" = "0" ]; then
             warn_tick=$(( (warn_tick + 1) % 2 ))
             [ "$warn_tick" = "1" ] && adjust=0
         fi
+        [ "$gauge_stale" = "1" ] && adjust=0
         [ "$freeze_raise" = "1" ] && adjust=0
         [ "$cv_only" = "1" ] && adjust=0
     fi
@@ -866,13 +976,34 @@ pid_step() {
         target_current=300
         [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
         [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        [ "$pps_env" -gt 0 ] && [ "$target_current" -gt "$pps_env" ] && target_current=$pps_env
         [ "$target_current" != "$last_written_ma" ] && _pid_write=1
         return 0
     elif [ "$adjust" != "0" ]; then
-        if [ "$adjust" -gt 0 ] && [ "${RAMP_COARSE_MA:-0}" -gt 0 ] && [ "$cap_current" -gt 0 ] \
-           && [ "$target_current" -lt $(( cap_current * ${RAMP_COARSE_BELOW_PCT:-85} / 100 )) ] \
-           && [ "$g_vbat_mv" -lt $(( eff_setpoint - 120 )) ]; then
-            next_curr=$(( target_current + RAMP_COARSE_MA ))
+        coarse_ok=0
+        coarse_step=${RAMP_COARSE_MA:-0}
+        if [ "$adjust" -gt 0 ] && [ "$coarse_step" -gt 0 ] && [ "$gauge_seen_fresh" = "1" ] && [ "$gauge_stale" = "0" ] && [ "$cap_current" -gt 0 ] \
+           && [ "$target_current" -lt $(( cap_current * ${RAMP_COARSE_BELOW_PCT:-85} / 100 )) ]; then
+            if [ "$g_chgtype" = "8" ]; then
+                # 三方 PPS：受跟流包络保护，慢刷模式限单次新鲜采样 <=150mA，正常 1s 刷新下低 SOC <=300mA / 高 SOC <=200mA
+                if [ "$gauge_slow_mode" = "1" ]; then
+                    if [ "$gauge_fresh" = "1" ] && [ "$g_vbat_mv" -lt "$eff_warn" ]; then
+                        [ "$coarse_step" -gt 150 ] && coarse_step=150
+                        coarse_ok=1
+                    fi
+                elif [ "$g_vbat_mv" -lt $(( eff_setpoint - 220 )) ] && [ "$g_soc" -lt 75 ]; then
+                    [ "$coarse_step" -gt 300 ] && coarse_step=300
+                    coarse_ok=1
+                elif [ "$g_vbat_mv" -lt "$eff_warn" ]; then
+                    [ "$coarse_step" -gt 200 ] && coarse_step=200
+                    coarse_ok=1
+                fi
+            elif [ "$g_vbat_mv" -lt $(( eff_setpoint - 120 )) ]; then
+                coarse_ok=1
+            fi
+        fi
+        if [ "$coarse_ok" = "1" ]; then
+            next_curr=$(( target_current + coarse_step ))
         else
             next_curr=$(( target_current * (100 + adjust) / 100 ))
         fi
@@ -886,13 +1017,22 @@ pid_step() {
         fi
         [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
         [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        [ "$pps_env" -gt 0 ] && [ "$target_current" -gt "$pps_env" ] && target_current=$pps_env
         [ "$target_current" -lt 0 ] && target_current=0
         # 仅当钳位后目标相对上次实际写入值变化时刷写 sysfs，消除稳态无效刷写
+        [ "$target_current" != "$last_written_ma" ] && _pid_write=1
+    elif [ "$pps_env" -gt 0 ] && [ "$target_current" -gt "$pps_env" ]; then
+        # PPS 跟踪包络主动回收虚高目标电流（切入内核 ±200mA 保持/降压带）
+        target_current=$pps_env
+        [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
+        [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        [ "$target_current" -lt 0 ] && target_current=0
         [ "$target_current" != "$last_written_ma" ] && _pid_write=1
     elif [ "$last_written_ma" -lt 0 ]; then
         # 若此前（如 TIMER_RESET 撤票后）尚未重新下发电流票，即使 adjust=0 也需恢复写入
         [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
         [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
+        [ "$pps_env" -gt 0 ] && [ "$target_current" -gt "$pps_env" ] && target_current=$pps_env
         [ "$target_current" -lt 0 ] && target_current=0
         _pid_write=1
     fi
@@ -1054,7 +1194,7 @@ if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "cvchg v1.24.0 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "cvchg v1.24.1 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""
@@ -1167,6 +1307,7 @@ while true; do
         exit 1
     fi
     now=$(now_ms)
+    update_gauge_freshness "$now"
     # 无条件 60s 心跳 + 钩子健康检查（基于差值，兼容 >24.85 天溢出）
     if [ $(( now - ladder_health_ms )) -ge 60000 ]; then
         ladder_health_ms=$now
@@ -1203,11 +1344,17 @@ while true; do
         sync_kernel_hooks
         if [ "$g_vbat_mv" -lt "$FAILSAFE_RECOVER_MV" ]; then
             if vset $VOT/CHG_DISABLE/force_active 0 && vset $VOT/CHG_DISABLE/force_val 0; then
+                log "FAILSAFE recover vbat=$g_vbat_mv -> release & re-engage after high-V"
+                csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE_RECOVER"
                 failsafe_latched=0
                 failsafe_hits=0
-                freeze_raise=0
+                failsafe_since_ms=0
+                failsafe_last_hit_ms=0
+                release_and_sync_proto
                 pid_last_ms=$(now_ms)
-                log "FAILSAFE recover vbat=$g_vbat_mv"
+                write_state_file
+                sleep 2
+                continue
             else
                 log "FAILSAFE recover write failed -> write_fail"
                 write_fail=1
@@ -1223,17 +1370,54 @@ while true; do
         fi
     fi
     # 实时电芯安全红线 FAILSAFE(4575mV)：即使处于重协商窗也立即响应
+    # 首拍即大步降流触发内核快降（PPS ibat>target+500 -> -100mV），
+    # 计数要求跨有效新采样（或超时保底）而非 0.2s 盲读同帧 3 次；极端过压(>=FAILSAFE+45)仍零延迟瞬锁。
     if [ "$engaged" = "1" ] && [ "$g_vbat_mv" -ge "$FAILSAFE" ]; then
-        failsafe_hits=$((failsafe_hits + 1))
-        [ "$target_current" -gt "$DERATE_FLOOR_MA" ] && target_current=$DERATE_FLOOR_MA
+        _fs_tgt=$DERATE_FLOOR_MA
+        if [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 600 ]; then
+            _fs_drop=$(( g_ibat_ma - 600 ))
+            [ "$_fs_drop" -lt "$_fs_tgt" ] && _fs_tgt=$_fs_drop
+        fi
+        [ "$_fs_tgt" -lt 300 ] && _fs_tgt=300
+        [ "$target_current" -gt "$_fs_tgt" ] && target_current=$_fs_tgt
         [ "$cap_current" -gt 0 ] && [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
         if [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; then
             write_current "$target_current" || true
         fi
         pid_integral=0
         freeze_raise=1
-        log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits target=$target_current"
-        csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
+        cv_only=1
+
+        _fs_instant=$(( FAILSAFE + 45 ))
+        [ "$_fs_instant" -gt 4630 ] && _fs_instant=4630
+        _fs_counted=0
+        if [ "$g_vbat_mv" -ge "$_fs_instant" ]; then
+            failsafe_hits=$FAILSAFE_HOLD_TICKS
+            [ "$failsafe_since_ms" -eq 0 ] && failsafe_since_ms=$now
+            failsafe_last_hit_ms=$now
+            _fs_counted=1
+        elif [ "$failsafe_hits" -eq 0 ]; then
+            failsafe_hits=1
+            failsafe_since_ms=$now
+            failsafe_last_hit_ms=$now
+            _fs_counted=1
+        else
+            _fs_step_ms=$(( now - failsafe_last_hit_ms ))
+            _fs_elapsed_ms=$(( now - failsafe_since_ms ))
+            _fs_min_step=$GAUGE_RATE
+            [ "$_fs_min_step" -lt 800 ] && _fs_min_step=800
+            if { [ "$gauge_fresh" = "1" ] && [ "$_fs_step_ms" -ge 500 ]; } \
+               || { [ "$_fs_step_ms" -ge "$_fs_min_step" ] && [ "$_fs_elapsed_ms" -ge 1500 ]; }; then
+                failsafe_hits=$((failsafe_hits + 1))
+                failsafe_last_hit_ms=$now
+                _fs_counted=1
+            fi
+        fi
+
+        if [ "$_fs_counted" = "1" ]; then
+            log "FAILSAFE vbat=$g_vbat_mv hits=$failsafe_hits/$FAILSAFE_HOLD_TICKS fresh=$gauge_fresh target=$target_current"
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE"
+        fi
         if [ "$failsafe_hits" -ge "$FAILSAFE_HOLD_TICKS" ] && [ "$failsafe_latched" = "0" ]; then
             failsafe_latched=1
             sync_kernel_hooks
@@ -1242,10 +1426,12 @@ while true; do
             log "FAILSAFE latch $failsafe_hits >= $FAILSAFE_HOLD_TICKS -> CHG_DISABLE (no release)"
         fi
         write_state_file
-        sleep 0.2
+        sleep 0.5
         continue
     else
         failsafe_hits=0
+        failsafe_since_ms=0
+        failsafe_last_hit_ms=0
     fi
     if [ "$g_temp" -ge "$ENGAGE_MAX_TEMP" ]; then
         if [ "$engaged" = "1" ]; then
@@ -1442,11 +1628,19 @@ while true; do
         saw_high_v=0
         freeze_raise=0
         failsafe_hits=0
+        failsafe_since_ms=0
+        failsafe_last_hit_ms=0
         drop_lo_since_ms=0
         ladder_dead=0
         adapter_peak_ibat=0
         throttle_hits=0
         last_timer_reset_ms=$pid_last_ms
+        gauge_engage_ms=$pid_last_ms
+        gauge_rearm_ms=0
+        gauge_fresh=0
+        gauge_seen_fresh=0
+        gauge_stale=0
+        gauge_slow_mode=0
         if [ "$dropped_to_5v" = "1" ]; then
             dropped_to_5v=0
             # 重接管保留温控积分 ith_cur，仅将滑动窗口基准重置为当前温度（无 t_prev=0 炸弹）
@@ -1522,18 +1716,26 @@ while true; do
     thermal_step "$g_temp" "$cap_current" "$DERATE_FLOOR_MA" "$THERMAL_TARGET" "$now"
     ceiling=$_th_ceil
 
-    # HARD_RED 硬红线降流（端压到顶 -> 定点降 8%）
+    # HARD_RED 硬红线降流（先锚定 min(target, ibat) 防虚高无效，再定点降 8%；PPS 至少压破 -200mA 死区）
     if [ "$g_vbat_mv" -ge "$eff_hard_red" ]; then
-        next_curr=$(( target_current * (100 - MAX_STEP_EMERG_PCT) / 100 ))
+        _red_base=$target_current
+        if [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 0 ] && [ "$_red_base" -gt "$g_ibat_ma" ]; then
+            _red_base=$g_ibat_ma
+        fi
+        next_curr=$(( _red_base * (100 - MAX_STEP_EMERG_PCT) / 100 ))
+        if [ "$g_chgtype" = "8" ] && [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 550 ]; then
+            _pps_red=$(( g_ibat_ma - 250 ))
+            [ "$_pps_red" -lt "$next_curr" ] && next_curr=$_pps_red
+        fi
         [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
         target_current=$next_curr
         [ "$target_current" -gt "$ceiling" ] && target_current=$ceiling
         [ "$target_current" -gt "$cap_current" ] && target_current=$cap_current
-        [ "$target_current" -lt 0 ] && target_current=0
+        [ "$target_current" -lt 300 ] && target_current=300
         write_current "$target_current" || continue
         pid_integral=0
         freeze_raise=1
-        log "HARD_RED vbat=$g_vbat_mv red=$eff_hard_red -> target=$target_current (raise frozen)"
+        log "HARD_RED vbat=$g_vbat_mv red=$eff_hard_red ibat=$g_ibat_ma -> target=$target_current (raise frozen)"
         csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HARD_RED"
         write_state_file
         sleep 0.5
@@ -1616,10 +1818,18 @@ while true; do
         step_pct=$(( 1 + exceed / 3 ))
         [ "$step_pct" -lt 1 ] && step_pct=1
         [ "$step_pct" -gt 8 ] && step_pct=8
-        next_curr=$(( target_current * (100 - step_pct) / 100 ))
+        _em_base=$target_current
+        if [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 0 ] && [ "$_em_base" -gt "$g_ibat_ma" ]; then
+            _em_base=$g_ibat_ma
+        fi
+        next_curr=$(( _em_base * (100 - step_pct) / 100 ))
+        if [ "$g_chgtype" = "8" ] && [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 550 ] && [ "$exceed" -ge 3 ]; then
+            _pps_em=$(( g_ibat_ma - 250 ))
+            [ "$_pps_em" -lt "$next_curr" ] && next_curr=$_pps_em
+        fi
         [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
         target_current=$next_curr
-        [ "$target_current" -lt 0 ] && target_current=0
+        [ "$target_current" -lt 300 ] && target_current=300
         pid_integral=0
         freeze_raise=1
         write_current "$target_current" || continue
@@ -1629,7 +1839,40 @@ while true; do
         sleep 0.5
         continue
     fi
-    pid_step "$dt_ms"
+    # 三方 PPS 跟踪包络与 5s 慢刷保守模式（匹配内核 ±200mA 调压死区，杜绝目标虚高与盲冲过压）
+    _pps_env=0
+    if [ "$g_chgtype" = "8" ] && [ "$g_discharging" = "0" ] && v_high_ok; then
+        if [ "$gauge_slow_mode" = "1" ] && [ "$g_vbat_mv" -ge "$eff_warn" ]; then
+            # 5s 慢刷保守钳流（不修改 cv_only，避免与 CV_UNLATCH 反复拉锯）
+            if [ "$g_ibat_ma" -ge 300 ]; then
+                _pps_env=$(( g_ibat_ma + 100 ))
+            fi
+        elif [ "$g_vbat_mv" -ge "$eff_stop" ]; then
+            if [ "$g_ibat_ma" -ge 300 ]; then
+                if [ "$gauge_fresh" = "1" ] && [ "$gauge_dv_mv" -ge 10 ] \
+                   && [ $(( g_vbat_mv + gauge_dv_mv )) -ge "$eff_setpoint" ]; then
+                    # 停升区快冲预刹车：主动跨过内核 +200mA 阈值触发 -40mV 降压
+                    _pps_env=$(( g_ibat_ma - 250 ))
+                else
+                    # 停升区保持：+100mA 落在内核 ±200mA 死区内，既阻断升压又防稳态抖动逐拍下拽
+                    _pps_env=$(( g_ibat_ma + 100 ))
+                fi
+                [ "$_pps_env" -lt 500 ] && _pps_env=500
+            fi
+        elif [ "$g_vbat_mv" -ge "$eff_warn" ]; then
+            if [ "$g_ibat_ma" -ge 300 ]; then
+                _pps_env=$(( g_ibat_ma + 250 ))
+            fi
+        else
+            _pps_env=$(( g_ibat_ma + 500 ))
+            if [ "$g_vbat_mv" -ge 4300 ] || [ "$g_soc" -ge 75 ]; then
+                [ "$_pps_env" -lt 1200 ] && _pps_env=1200
+            else
+                [ "$_pps_env" -lt 1500 ] && _pps_env=1500
+            fi
+        fi
+    fi
+    pid_step "$dt_ms" "$_pps_env"
     if [ "$_pid_write" = "1" ]; then
         write_current "$target_current" || continue
     fi

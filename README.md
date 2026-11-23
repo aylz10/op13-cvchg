@@ -1,6 +1,6 @@
 # 一加 13（PJZ110）多协议恒压充电控制模块 `cvchg`
 
-适用设备：一加 13（`PJZ110` / ColorOS C15–C17 / KernelSU & Magisk），当前版本 `v1.24.0`（`versionCode=85`）。
+适用设备：一加 13（`PJZ110` / ColorOS C15–C17 / KernelSU & Magisk），当前版本 `v1.24.1`（`versionCode=86`）。
 
 不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`**，在运行期接管 **UFCS（`15`）与 PPS（`8`）**；**SVOOC（`14`）与 PD（`6`）旁路交还原厂**。停用、卸载或触发 `>= 50.0°C` 高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 
@@ -20,7 +20,7 @@
 │   └── build.sh                唯一编译与打包入口
 ├── 产物/
 │   ├── cvchg/                  KernelSU / Magisk 模块根目录
-│   │   ├── module.prop         模块元信息（v1.24.0 / versionCode=85）
+│   │   ├── module.prop         模块元信息（v1.24.1 / versionCode=86）
 │   │   ├── customize.sh        安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 │   │   ├── service.sh          开机自启守护（.service.lock、日志轮转、charger_wait -> cvchg.sh）
 │   │   ├── post-fs-data.sh     启动早期清理残留强制节点、锁与瞬态状态文件
@@ -95,7 +95,7 @@
 
 - **功率自适应封顶**：结合 `min(adapter_power, cpa_power)`、11V 单调查表与 `ADAPTER_IMAX_VOTER`，受 `CAP_MAX`（默认 `13700 mA`）与 `PPS_CAP_MAX`（默认 `5000 mA`）约束；UFCS 按充电器实际协商功率自适应，最高可达 `13636 mA`。
 - **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；温度达到 `ENGAGE_MAX_TEMP`（默认 `500` = `50.0°C`）时清空全部活动与交接节点、关闭内核钩子并写入 `logs/.ht_hold` 完整交还原厂，回落至 `<= 48.0°C` 恢复。
-- **恒压、红线锁存与异常恢复**：低端压段按 `RAMP_COARSE_MA` 粗调爬升；达到 `SOC_CV_ONLY`（`85%`）或 `VBAT_CV_ONLY`（`4560 mV`）切入只降不升的 `CV_ONLY`；`FAILSAFE`（`4575 mV` 连续 3 拍）锁存 `CHG_DISABLE=1`（优先级高于高温退出），回落 `< 4200 mV` 或拔线解锁；`BUS_DROP` 熔断后支持降温 `>= 3.0°C`、SOC `+10` 或 5 分钟自动衰减恢复；满充终止后电量跌至 `< TERM_SOC - 5` 自动复充。
+- **恒压、红线锁存与异常恢复**：低端压段在新鲜采样门控下按 `RAMP_COARSE_MA` 粗调爬升；针对三方 PPS 内核 `±40 mV` 步进与 `±200 mA` 死区启用跟流包络上限、停升区快冲预刹车与 5s 慢刷自动重触发/保守钳流（PPS 默认 `PPS_SETPOINT=4550 mV`、`LADDER_MV_MARGIN=15 mV`）；达到 `SOC_CV_ONLY`（`85%`）或 `VBAT_CV_ONLY` 切入只降不升的 `CV_ONLY`；`FAILSAFE`（`4575 mV`）首拍即大步降流并跨有效新采样累计 3 拍（极端过压 `>= FAILSAFE+45 mV` 零延迟瞬锁）锁存 `CHG_DISABLE=1`（优先级高于高温退出），回落 `< 4200 mV` 解锁后完整释放待高压重协商再重新接管；`BUS_DROP` 熔断后支持降温 `>= 3.0°C`、SOC `+10` 或 5 分钟自动衰减恢复；满充终止后电量跌至 `< TERM_SOC - 5` 自动复充。
 - **按需 `TIMER_RESET`（仅 UFCS）**：仅在非 CV、`< 48.0°C`、30s 内未温控降流、电流与上限余量充足且连续 3 拍检测到适配器真实降档时才执行伪插拔复位（另保留 180 分钟兜底），触发前临时屏蔽 `VOOC_DISABLE=1` 防止双协议头切至 SVOOC。
 - **内核钩子统一收口**：`full_hook`/`ladder_hook` 仅在 `ENGAGE` 接管期开启，`warm_hook` 在插电在线、`< 50.0°C`、非 `FAILSAFE`、非满充且非 SVOOC 时开启；待机、高温、切 SVOOC、释放、停服或卸载一律清 `0`。
 

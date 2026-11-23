@@ -448,7 +448,7 @@ conf_set_defaults() {
     SOC_CV_ONLY=85
     VBAT_CV_ONLY=4560
     SETPOINT=4560
-    PPS_SETPOINT=4560
+    PPS_SETPOINT=4550
     VOLT_MAX=4565
     WARN_ZONE=4500
     STOP_ZONE=4530
@@ -457,7 +457,7 @@ conf_set_defaults() {
     FULL_HOOK_ENABLE=0
     FULL_HOOK_MAX_TEMP=500
     LADDER_HOOK_ENABLE=1
-    LADDER_MV_MARGIN=10
+    LADDER_MV_MARGIN=15
     FAILSAFE_HOLD_TICKS=3
     FAILSAFE_RECOVER_MV=4200
     FV_TARGET=4560
@@ -536,7 +536,7 @@ conf_parse_file() {
     if [ "$VBAT_CV_ONLY" -lt 4000 ] || [ "$VBAT_CV_ONLY" -gt 4600 ]; then VBAT_CV_ONLY=4560; fi
 
     if [ "$SETPOINT" -lt 4300 ] || [ "$SETPOINT" -gt 4585 ]; then SETPOINT=4560; fi
-    if [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4590 ]; then PPS_SETPOINT=4560; fi
+    if [ "$PPS_SETPOINT" -lt 4200 ] || [ "$PPS_SETPOINT" -gt 4590 ]; then PPS_SETPOINT=4550; fi
     if [ "$VOLT_MAX" -lt "$SETPOINT" ] || [ "$VOLT_MAX" -gt 4600 ]; then
         VOLT_MAX=$((SETPOINT + 5))
         [ "$VOLT_MAX" -gt 4600 ] && VOLT_MAX=4600
@@ -551,7 +551,7 @@ conf_parse_file() {
     if [ "$FAILSAFE" -le "$HARD_RED" ] || [ "$FAILSAFE" -gt 4600 ]; then FAILSAFE=$((HARD_RED + 5)); fi
     if [ "$FAILSAFE_HOLD_TICKS" -lt 1 ] || [ "$FAILSAFE_HOLD_TICKS" -gt 10 ]; then FAILSAFE_HOLD_TICKS=3; fi
     if [ "$FV_TARGET" -lt 4000 ] || [ "$FV_TARGET" -gt 4600 ]; then FV_TARGET=$SETPOINT; fi
-    if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=10; fi
+    if [ "$LADDER_MV_MARGIN" -lt 0 ] || [ "$LADDER_MV_MARGIN" -gt 40 ]; then LADDER_MV_MARGIN=15; fi
     if [ "$FULL_HOOK_MAX_TEMP" -lt 300 ] || [ "$FULL_HOOK_MAX_TEMP" -gt 500 ]; then FULL_HOOK_MAX_TEMP=500; fi
     if [ "$RAMP_COARSE_MA" -lt 0 ] || [ "$RAMP_COARSE_MA" -gt 2000 ]; then RAMP_COARSE_MA=500; fi
     if [ "$RAMP_COARSE_BELOW_PCT" -lt 0 ] || [ "$RAMP_COARSE_BELOW_PCT" -gt 100 ]; then RAMP_COARSE_BELOW_PCT=85; fi
@@ -887,7 +887,7 @@ FAILSAFE_HOLD_TICKS=3
 
 # ---- 恒压目标与过压保护（单芯 mV；2S 电池整包功率 = 2 * 单芯）----
 # SETPOINT=4560
-# PPS_SETPOINT=4560      # 三方 PPS 目标（开启 LADDER_HOOK_ENABLE=1 时可达 4560；关闭时须 <=4490）
+# PPS_SETPOINT=4550      # 三方 PPS 目标（开启 LADDER_HOOK_ENABLE=1 时可达 4560，默认 4550 留足过压裕量；关闭时须 <=4490）
 # VOLT_MAX=4565
 # WARN_ZONE=4500
 # STOP_ZONE=4530
@@ -900,7 +900,7 @@ FAILSAFE_HOLD_TICKS=3
 # FULL_HOOK_ENABLE=0     # 1=接管期拦截内核 CHG_FULL_VOTER/CHG_FULL_COOL_VOTER 满充票
 # FULL_HOOK_MAX_TEMP=500 # 钩子温度安全阀（0.1°C；>=此值立即关钩子，范围 300..500）
 # LADDER_HOOK_ENABLE=1   # 1=接管期改写三方 PPS/UFCS 阶梯曲线末档 target_vbat
-# LADDER_MV_MARGIN=10    # 阶梯末档 = eff_setpoint + margin（默认 4570mV，钳在 4400..4590）
+# LADDER_MV_MARGIN=15    # 阶梯末档 = eff_setpoint + margin（PPS 默认 4565mV / UFCS 4575mV，钳在 4400..4590）
 
 # ---- Timer Reset 防 270min 超时断充（仅 UFCS 有效，禁止对 PPS 触发）----
 # 触发前先撤 UFCS_CURR 并临时置 VOOC_DISABLE=1（结束后恢复），防双协议头切 SVOOC。

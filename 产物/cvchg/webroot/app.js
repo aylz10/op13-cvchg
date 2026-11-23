@@ -102,14 +102,14 @@
     ["TERM_CURR",               "inTermCurr",         "TERM_CURR",               1,  1100,  false],
     ["TERM_SOC",                "inTermSoc",          "TERM_SOC",                1,  100,   false],
     ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 500,   false],
-    ["LADDER_MV_MARGIN",        "inLadderMargin",     "LADDER_MV_MARGIN",        1,  10,    false],
+    ["LADDER_MV_MARGIN",        "inLadderMargin",     "LADDER_MV_MARGIN",        1,  15,    false],
     ["RAMP_COARSE_MA",          "inRampCoarse",       "RAMP_COARSE_MA",          1,  500,   false],
     ["RAMP_COARSE_BELOW_PCT",   "inRampPct",          "RAMP_COARSE_BELOW_PCT",   1,  85,    false],
     ["TERM_COUNT",              "inTermCount",        "TERM_COUNT",              1,  3,     false],
     ["GAUGE_RATE",              "inGaugeRate",        "GAUGE_RATE",              1,  1000,  false],
     ["VOTABLE_DIV",             "inVotableDiv",       "VOTABLE_DIV",             1,  1,     false],
     ["SETPOINT",                "inSetpoint",         "SETPOINT",                1,  4560,  true],
-    ["PPS_SETPOINT",            "inPpsSetpoint",      "PPS_SETPOINT",            1,  4560,  true],
+    ["PPS_SETPOINT",            "inPpsSetpoint",      "PPS_SETPOINT",            1,  4550,  true],
     ["FV_TARGET",               "inFvTarget",         "FV_TARGET",               1,  4560,  true],
     ["WARN_ZONE",               "inWarnZone",         "WARN_ZONE",               1,  4500,  true],
     ["STOP_ZONE",               "inStopZone",         "STOP_ZONE",               1,  4530,  true],
@@ -126,6 +126,7 @@
     EMERG:             "急降保护",
     FAILSAFE:          "FAILSAFE 过压锁存",
     FAILSAFE_HOLD:     "FAILSAFE 锁存保持",
+    FAILSAFE_RECOVER:  "FAILSAFE 解锁恢复",
     CV_ONLY:           "进入 CV 只降不升",
     TIMER_START:       "开始 Timer Reset",
     TIMER_DONE:        "Timer Reset 完成",
@@ -2188,7 +2189,7 @@
     onEl("ladderSwitch", "click", function () {
       if (!state.status || state.status.HOOK_LOADED !== "1") return;
       var curOn = state.status.CFG_LADDER_HOOK_ENABLE === "1";
-      var curPpsSp = num(state.status.CFG_PPS_SETPOINT, 4560);
+      var curPpsSp = num(state.status.CFG_PPS_SETPOINT, 4550);
       if (curOn && curPpsSp > 4490) {
         openModal(
           "关闭阶梯末档改写",
