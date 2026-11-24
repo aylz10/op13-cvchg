@@ -84,6 +84,7 @@
   var FORM_FIELDS = [
     ["THERMAL_TARGET",          "inThermalTarget",    "目标平衡温度",             10, 450,   false],
     ["DERATE_FLOOR_MA",         "inThermalFloor",     "温控最低电流",             1,  910,   false],
+    ["SHELL_TEMP_INJECT_VAL",   "inShellInjectVal",   "自定义注入壳温",           10, 360,   false],
     ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 500,   false],
     ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 480,   false],
     ["CAP_MAX",                 "inCapMax",           "CAP_MAX",                 1,  13700, false],
@@ -631,6 +632,7 @@
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
     d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
+    d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
 
     state.status = d;
@@ -713,6 +715,30 @@
     setSwitch("voocSwitch", voocOn);
     setSwitch("ppsSwitch", ppsOn);
     setSwitch("timerResetSwitch", d.CFG_TIMER_RESET_ENABLE === "1");
+    var shInjOn = d.CFG_SHELL_TEMP_INJECT === "1";
+    var shNodeOk = d.SHELL_INJECT_NODE_OK !== "0";
+    setSwitch("shellInjectSwitch", shInjOn);
+    if ($("shellInjectSwitch")) $("shellInjectSwitch").disabled = !shNodeOk;
+    if ($("shellInjectPill")) {
+      var shEl = $("shellInjectPill");
+      shEl.className = "node-pill";
+      if (!shNodeOk) {
+        shEl.classList.add("offline");
+        shEl.textContent = "节点不可用";
+      } else if (d.SHELL_INJECT_ACTIVE === "1") {
+        shEl.classList.add("ok");
+        shEl.textContent = "注入中 " + (num(d.CFG_SHELL_TEMP_INJECT_VAL, 360) / 10).toFixed(1) + "°C";
+      } else if (shInjOn && isHt) {
+        shEl.classList.add("warn");
+        shEl.textContent = "高温已还原";
+      } else if (shInjOn) {
+        shEl.classList.add("offline");
+        shEl.textContent = "待插电启用";
+      } else {
+        shEl.classList.add("offline");
+        shEl.textContent = "未启用";
+      }
+    }
     $("ufcsSwitch").disabled = false;
     $("voocSwitch").disabled = false;
     $("ppsSwitch").disabled = false;
@@ -2160,6 +2186,25 @@
           onRollback: function () {
             if (state.status) state.status.CFG_TIMER_RESET_ENABLE = prevVal;
             setSwitch("timerResetSwitch", prevVal === "1");
+          }
+        });
+      });
+    });
+
+    onEl("shellInjectSwitch", "click", function () {
+      enqueueMutation(async function () {
+        if (!state.status || state.status.SHELL_INJECT_NODE_OK === "0") return;
+        var prevVal = state.status.CFG_SHELL_TEMP_INJECT === "1" ? "1" : "0";
+        var next = prevVal === "1" ? "0" : "1";
+        setSwitch("shellInjectSwitch", next === "1");
+        state.status.CFG_SHELL_TEMP_INJECT = next;
+        await applyConfPairs(["SHELL_TEMP_INJECT=" + next], {
+          quiet: true,
+          revertOnFail: true,
+          keepDirty: true,
+          onRollback: function () {
+            if (state.status) state.status.CFG_SHELL_TEMP_INJECT = prevVal;
+            setSwitch("shellInjectSwitch", prevVal === "1");
           }
         });
       });

@@ -17,6 +17,7 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
     command -v kill_module_procs >/dev/null 2>&1 && kill_module_procs all "$MODDIR"
     clear_all_forces
     command -v clear_kernel_hooks >/dev/null 2>&1 && clear_kernel_hooks
+    command -v shell_temp_inject_clear >/dev/null 2>&1 && shell_temp_inject_clear
     ht_hold_clear
 else
     VOT_NODES="UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
@@ -47,6 +48,7 @@ rm -rf "$MODDIR/logs/.cvchg.lock" \
        "$MODDIR/logs"/.*.lock.stale.* 2>/dev/null
 rm -f "$MODDIR/logs/.thermal" \
       "$MODDIR/logs/.state" \
+      "$MODDIR/logs/.shell_inject" \
       "$MODDIR/logs/.thermal.tmp."* \
       "$MODDIR/logs/.state.tmp."* 2>/dev/null
 exit 0

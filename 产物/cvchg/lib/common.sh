@@ -170,6 +170,64 @@ clear_kernel_hooks() {
     return 0
 }
 
+# ---- shell_back 壳温注入（仅写 shell_back 热区 emul_temp，绝不触碰 batt-therm/sys-therm/horae）----
+: "${SHELL_INJECT_FILE:=$MODDIR/logs/.shell_inject}"
+_SHELL_BACK_TZ=""
+
+find_shell_back_tz() {
+    local tz t
+    if [ -n "$_SHELL_BACK_TZ" ] && [ -e "$_SHELL_BACK_TZ/emul_temp" ]; then
+        return 0
+    fi
+    _SHELL_BACK_TZ=""
+    for tz in /sys/class/thermal/thermal_zone*; do
+        [ -d "$tz" ] || continue
+        read_val "$tz/type"
+        if [ "$_rv" = "shell_back" ] && [ -e "$tz/emul_temp" ]; then
+            _SHELL_BACK_TZ=$tz
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 注入壳温：$1 为 0.1°C 整数（范围 350..450，对应 35.0..45.0°C，写 emul_temp 单位为 m°C）
+shell_temp_inject_set() {
+    local val01=$1 mc got=""
+    [ "$DRY_RUN" = "1" ] && return 0
+    is_num "$val01" && [ "$val01" -ge 350 ] && [ "$val01" -le 450 ] || return 1
+    find_shell_back_tz || return 1
+    mc=$((val01 * 100))
+    printf '%s\n' "$mc" > "$_SHELL_BACK_TZ/emul_temp" 2>/dev/null || return 1
+    read_val "$_SHELL_BACK_TZ/temp"; got=$_rv
+    [ "$got" = "$mc" ] || return 1
+    mkdir -p "${SHELL_INJECT_FILE%/*}" 2>/dev/null || true
+    printf '%s\n' "$val01" > "$SHELL_INJECT_FILE" 2>/dev/null || true
+    return 0
+}
+
+# 撤销壳温注入：写 0 立即恢复 shell_back 真实温度（无需重启 horae）
+shell_temp_inject_clear() {
+    [ "$DRY_RUN" = "1" ] && return 0
+    if find_shell_back_tz; then
+        printf '0\n' > "$_SHELL_BACK_TZ/emul_temp" 2>/dev/null || true
+    fi
+    rm -f "$SHELL_INJECT_FILE" "$MODDIR/logs/.shell_inject" 2>/dev/null || true
+    return 0
+}
+
+shell_temp_inject_active() {
+    local mval="" got=""
+    [ -f "$SHELL_INJECT_FILE" ] || return 1
+    read_val "$SHELL_INJECT_FILE"; mval=$_rv
+    is_num "$mval" || return 1
+    if find_shell_back_tz; then
+        read_val "$_SHELL_BACK_TZ/temp"; got=$_rv
+        [ "$got" = "$((mval * 100))" ] && return 0
+    fi
+    return 1
+}
+
 vset() {
     [ "$DRY_RUN" = "1" ] && return 0
     [ -e "$1" ] || return 1
@@ -438,6 +496,8 @@ ht_hold_is_active() {
 conf_set_defaults() {
     THERMAL_TARGET=450
     DERATE_FLOOR_MA=910
+    SHELL_TEMP_INJECT=0
+    SHELL_TEMP_INJECT_VAL=360
     ENGAGE_MAX_TEMP=500
     ENGAGE_RESUME_TEMP=480
     UFCS_ENABLE=1
@@ -487,14 +547,14 @@ conf_set_var() {
     _conf_err_code=""
     _conf_err_detail=""
     case "$k" in
-        UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE)
+        UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE|SHELL_TEMP_INJECT)
             case "$v" in
                 0) eval "$k=0"; return 0 ;;
                 1) eval "$k=1"; return 0 ;;
                 *) _conf_err_code=invalid_value; _conf_err_detail=$k; return 1 ;;
             esac
             ;;
-        THERMAL_TARGET|DERATE_FLOOR_MA|ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
+        THERMAL_TARGET|DERATE_FLOOR_MA|SHELL_TEMP_INJECT_VAL|ENGAGE_MAX_TEMP|ENGAGE_RESUME_TEMP|CAP_MAX|PPS_CAP_MAX|SOC_CV_ONLY|VBAT_CV_ONLY|SETPOINT|PPS_SETPOINT|VOLT_MAX|WARN_ZONE|STOP_ZONE|HARD_RED|FAILSAFE|FAILSAFE_HOLD_TICKS|FAILSAFE_RECOVER_MV|FV_TARGET|FULL_HOOK_MAX_TEMP|LADDER_MV_MARGIN|TIMER_RESET_INTERVAL|TIMER_RESET_SOC|TIMER_RESET_MAX|TIMER_RESET_PULSE_MS|TIMER_RESET_VBAT_MARGIN|MAX_REENGAGE|KP|KI|KD|TERM_CURR|TERM_SOC|RAMP_COARSE_MA|RAMP_COARSE_BELOW_PCT|TERM_COUNT|GAUGE_RATE|VOTABLE_DIV)
             is_num "$v" || { _conf_err_code=invalid_value; _conf_err_detail=$k; return 1; }
             eval "$k=$v"
             return 0
@@ -523,6 +583,8 @@ conf_parse_file() {
 
     [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ] && THERMAL_TARGET=450
     if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then DERATE_FLOOR_MA=910; fi
+    case "$SHELL_TEMP_INJECT" in 0|1) ;; *) SHELL_TEMP_INJECT=0 ;; esac
+    if [ "$SHELL_TEMP_INJECT_VAL" -lt 350 ] || [ "$SHELL_TEMP_INJECT_VAL" -gt 450 ]; then SHELL_TEMP_INJECT_VAL=360; fi
 
     [ "$ENGAGE_MAX_TEMP" -gt 500 ] && ENGAGE_MAX_TEMP=500
     [ "$ENGAGE_MAX_TEMP" -lt 350 ] && ENGAGE_MAX_TEMP=500
@@ -614,12 +676,19 @@ conf_validate_vars() {
         0|1) ;;
         *) _conf_err_code=invalid_value; _conf_err_detail=LADDER_HOOK_ENABLE; return 1 ;;
     esac
+    case "$SHELL_TEMP_INJECT" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=SHELL_TEMP_INJECT; return 1 ;;
+    esac
 
     if ! is_num "$THERMAL_TARGET" || [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=THERMAL_TARGET; return 1
     fi
     if ! is_num "$DERATE_FLOOR_MA" || [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then
         _conf_err_code=invalid_value; _conf_err_detail=DERATE_FLOOR_MA; return 1
+    fi
+    if ! is_num "$SHELL_TEMP_INJECT_VAL" || [ "$SHELL_TEMP_INJECT_VAL" -lt 350 ] || [ "$SHELL_TEMP_INJECT_VAL" -gt 450 ]; then
+        _conf_err_code=invalid_value; _conf_err_detail=SHELL_TEMP_INJECT_VAL; return 1
     fi
     if ! is_num "$ENGAGE_MAX_TEMP" || ! is_num "$ENGAGE_RESUME_TEMP" || \
        [ "$ENGAGE_MAX_TEMP" -lt 350 ] || [ "$ENGAGE_MAX_TEMP" -gt 500 ] || \
@@ -874,6 +943,11 @@ FAILSAFE_HOLD_TICKS=3
 # 按滑动窗口归一化温升速率计算预测温度，温和提前收放电流上限（不交出控制权）。
 # THERMAL_TARGET=450   # 目标温度（0.1°C；450=45.0°C；范围 300..500）
 # DERATE_FLOOR_MA=910  # 温控允许的最低电流上限（mA；范围 300..2000）
+
+# ---- 壳温注入（可选，默认关闭；仅写 shell_back/emul_temp，高温/拔线/退出自动写 0 还原）----
+# 规避高目标温下壳温高出电芯 1~2°C 撞破 50°C WARM 门槛掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。
+# SHELL_TEMP_INJECT=0
+# SHELL_TEMP_INJECT_VAL=360  # 注入壳温（0.1°C；360=36.0°C；范围 350..450）
 
 # ---- 50°C 高温退回原厂（滞回窗口；单位 0.1°C）----
 # ENGAGE_MAX_TEMP=500

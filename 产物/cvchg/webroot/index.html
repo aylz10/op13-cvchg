@@ -278,6 +278,31 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
+            <h2>壳温注入</h2>
+            <p>仅向 shell_back 热区写 emul_temp，避免高目标温时壳温高出电芯撞破 50°C WARM 掉 5V；不影响电芯/CPU 热保护，高温/拔线/退出自动写 0 还原</p>
+          </div>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <div class="row-title-line">
+              <b>启用壳温注入 (SHELL_TEMP_INJECT)</b>
+              <small class="node-pill" id="shellInjectPill">—</small>
+            </div>
+            <span id="shellInjectHint">默认关闭；仅插电控充期生效，支持热切换（无需重启 horae）</span>
+          </div>
+          <button class="miuix-switch" id="shellInjectSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+        <div class="form-grid" style="margin-top:10px">
+          <label class="field" style="grid-column:1/-1">
+            <span>自定义注入壳温 (°C, 35.0–45.0 · 下限满足内核 |壳温−电芯温| ≤ 14.9°C 校验)</span>
+            <input id="inShellInjectVal" type="number" step="0.5" min="35" max="45">
+          </label>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
             <h2>高温退回原厂 (滞回保护)</h2>
             <p>达到上限即清零节点并关闭内核钩子，完全交还原厂接管</p>
           </div>
@@ -687,6 +712,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=45"></script>
+  <script src="app.js?v=46"></script>
 </body>
 </html>

@@ -128,6 +128,8 @@ full_hook_on=0
 ladder_hook_on=0
 warm_hook_on=0
 pdo_hook_on=0
+shell_inject_on=0
+shell_inject_val_last=""
 ladder_dead=0
 ladder_fail_logged=0
 ladder_health_ms=0
@@ -497,6 +499,24 @@ sync_kernel_hooks() {
     else
         pdo_hook_on=0
     fi
+
+    # ---- shell_back 壳温注入（仅插电控充、非高温、非 failsafe、非满充、非 SVOOC 且开关启用时生效）----
+    if [ "$warm_allow" = "1" ] && [ "$SHELL_TEMP_INJECT" = "1" ]; then
+        if [ "$shell_inject_on" != "1" ] || [ "$SHELL_TEMP_INJECT_VAL" != "$shell_inject_val_last" ] || ! shell_temp_inject_active; then
+            if shell_temp_inject_set "$SHELL_TEMP_INJECT_VAL"; then
+                shell_inject_on=1
+                shell_inject_val_last=$SHELL_TEMP_INJECT_VAL
+                log "SHELL_INJECT on val=$SHELL_TEMP_INJECT_VAL tz=${_SHELL_BACK_TZ:-NA} (shell_back emul_temp)"
+            fi
+        fi
+    else
+        if [ "$shell_inject_on" = "1" ] || [ -f "$SHELL_INJECT_FILE" ]; then
+            shell_temp_inject_clear
+            shell_inject_on=0
+            shell_inject_val_last=""
+            log "SHELL_INJECT off cfg=$SHELL_TEMP_INJECT online=$g_online temp=$g_temp type=$g_chgtype fs=$failsafe_latched full=$done_full"
+        fi
+    fi
 }
 # 计算本拍生效的单芯电压阈值（纯计算，无持久化）
 compute_eff_thresholds() {
@@ -625,10 +645,13 @@ apply_forces() {
 release_all() {
     local mode=${1:-full}
     clear_kernel_hooks
+    shell_temp_inject_clear
     full_hook_on=0
     ladder_hook_on=0
     warm_hook_on=0
     pdo_hook_on=0
+    shell_inject_on=0
+    shell_inject_val_last=""
     force_check_ms=0
     ladder_mv_last=""
     ladder_fail_logged=0
@@ -1236,10 +1259,13 @@ timer_reset() {
 cleanup_done=0
 cleanup() {
     clear_kernel_hooks
+    shell_temp_inject_clear
     full_hook_on=0
     ladder_hook_on=0
     warm_hook_on=0
     pdo_hook_on=0
+    shell_inject_on=0
+    shell_inject_val_last=""
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
     log "CLEANUP"
@@ -1402,7 +1428,7 @@ while true; do
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
         read_val "$CVCHG_PARAM_DIR/warm_stat"; _ws=$_rv
         read_val "$CVCHG_PARAM_DIR/pdo_stat"; _pds=$_rv
-        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on pdo_on=$pdo_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws] pdo_stat=[$_pds]"
+        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on pdo_on=$pdo_hook_on sh_inj=$shell_inject_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws] pdo_stat=[$_pds]"
         ladder_health
     fi
     if [ "$g_online" != "1" ]; then
@@ -1566,10 +1592,13 @@ while true; do
             ht_hold_set
         else
             clear_kernel_hooks
+            shell_temp_inject_clear
             full_hook_on=0
             ladder_hook_on=0
             warm_hook_on=0
             pdo_hook_on=0
+            shell_inject_on=0
+            shell_inject_val_last=""
         fi
         high_temp_hold=1
         write_state_file
@@ -1588,10 +1617,13 @@ while true; do
                 release_all
             else
                 clear_kernel_hooks
+                shell_temp_inject_clear
                 full_hook_on=0
                 ladder_hook_on=0
                 warm_hook_on=0
                 pdo_hook_on=0
+                shell_inject_on=0
+                shell_inject_val_last=""
             fi
             write_state_file
             sleep 5

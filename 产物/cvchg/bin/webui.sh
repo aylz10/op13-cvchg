@@ -87,12 +87,15 @@ trap 'webui_lock_trap; exit 129' HUP
 do_clear_kernel_hooks() {
     if type clear_kernel_hooks >/dev/null 2>&1; then
         clear_kernel_hooks
-        return 0
+    else
+        [ -w "$CVCHG_PARAM_DIR/full_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/full_hook" 2>/dev/null || true
+        [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/ladder_hook" 2>/dev/null || true
+        [ -w "$CVCHG_PARAM_DIR/warm_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/warm_hook" 2>/dev/null || true
+        [ -w "$CVCHG_PARAM_DIR/pdo_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/pdo_hook" 2>/dev/null || true
     fi
-    [ -w "$CVCHG_PARAM_DIR/full_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/full_hook" 2>/dev/null || true
-    [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/ladder_hook" 2>/dev/null || true
-    [ -w "$CVCHG_PARAM_DIR/warm_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/warm_hook" 2>/dev/null || true
-    [ -w "$CVCHG_PARAM_DIR/pdo_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/pdo_hook" 2>/dev/null || true
+    if type shell_temp_inject_clear >/dev/null 2>&1; then
+        shell_temp_inject_clear
+    fi
     return 0
 }
 
@@ -433,12 +436,22 @@ EOF
     echo "VOOC_DIS_VAL=$vooc_dis_val"
     echo "PPS_DIS_ACTIVE=$pps_dis_act"
     echo "PPS_DIS_VAL=$pps_dis_val"
+    local sh_inj_ok=0 sh_inj_act=0
+    if find_shell_back_tz && [ -w "$_SHELL_BACK_TZ/emul_temp" ]; then
+        sh_inj_ok=1
+    fi
+    shell_temp_inject_active && sh_inj_act=1
+
     echo "LAST_TARGET_MA=${last_target:-0}"
     echo "TIMER_COUNT=${timer_count:-0}"
     echo "DROP_COUNT=${st_drop_count:-0}"
+    echo "SHELL_INJECT_NODE_OK=$sh_inj_ok"
+    echo "SHELL_INJECT_ACTIVE=$sh_inj_act"
 
     echo "CFG_THERMAL_TARGET=$THERMAL_TARGET"
     echo "CFG_DERATE_FLOOR_MA=$DERATE_FLOOR_MA"
+    echo "CFG_SHELL_TEMP_INJECT=$SHELL_TEMP_INJECT"
+    echo "CFG_SHELL_TEMP_INJECT_VAL=$SHELL_TEMP_INJECT_VAL"
     echo "CFG_ENGAGE_MAX_TEMP=$ENGAGE_MAX_TEMP"
     echo "CFG_ENGAGE_RESUME_TEMP=$ENGAGE_RESUME_TEMP"
     echo "CFG_UFCS_ENABLE=$UFCS_ENABLE"
@@ -726,6 +739,10 @@ cmd_set_conf() {
         [ "$_rv" = "1" ] && replug=1
     fi
 
+    if [ "$SHELL_TEMP_INJECT" = "0" ] && [ "$ZW_PID" = "0" ]; then
+        shell_temp_inject_clear
+    fi
+
     webui_lock_release
     printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
 }
@@ -762,6 +779,7 @@ cmd_reset_conf() {
         read_val /sys/class/power_supply/usb/online
         [ "$_rv" = "1" ] && replug=1
     fi
+
     webui_lock_release
     printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
 }

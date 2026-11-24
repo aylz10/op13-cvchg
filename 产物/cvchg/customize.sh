@@ -23,6 +23,7 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
         rm -f "$MODPATH/logs/.ht_hold" \
               "$MODPATH/logs/.thermal" \
               "$MODPATH/logs/.state" \
+              "$MODPATH/logs/.shell_inject" \
               "$MODPATH/logs/.thermal.tmp."* \
               "$MODPATH/logs/.state.tmp."* 2>/dev/null
     fi

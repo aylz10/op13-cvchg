@@ -1,6 +1,6 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v1.24.2`（`versionCode=87`）
+- **当前版本**：`v1.24.3`（`versionCode=88`）
 - **适用环境**：一加 13（`PJZ110` / KernelSU & Magisk）
 - **工作原理**：用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 轻量辅助模块 `cvchg.ko`，不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
@@ -16,7 +16,8 @@
 
 2. **闭环预测温控与 50°C 高温退回原厂**
    - **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗口计算温升速率（预测展示仅正向外推），采用匹配 $I^2 R$ 的电流缩放速度型 PI 律 + 稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）+ 极缓升流（`<= 22 mA/s`）+ **Anti-Windup**（5V/重协商/CV/实测欠流时冻结升流），允许小幅超调后平滑回落并稳在 `THERMAL_TARGET`，消除反复升降流波动。
-   - **高温退回（`>= ENGAGE_MAX_TEMP`，默认 `500` = 50.0°C）**：清空全部 9 个活动 votable 与 3 个交接防御节点（`VOOC_CURR WIRED_FCC WIRED_ICL`），关闭内核钩子，恢复 `mmi_charging_enable=1`，写入 `logs/.ht_hold` 完整交还原厂；期间严禁再写任何 `*_DISABLE=1`。温度回落至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = 48.0°C）后清除标记并恢复协议开关。
+   - **可选 `shell_back` 壳温注入（默认关闭）**：仅向 `shell_back` 热区写 `emul_temp`（范围 `35.0–45.0°C`，默认 `36.0°C`，满足内核 `|shell_back - batt_temp| <= 14.9°C` 校验），规避高目标温下壳温高出电芯撞破 `50.0°C` WARM 掉 5V；不触碰 `horae` 与电池/CPU 热保护，控充主循环每拍回读自愈，拔线、切 SVOOC、高温退回、FAILSAFE、满充或关闭开关时自动写 `0` 瞬时还原。
+   - **高温退回（`>= ENGAGE_MAX_TEMP`，默认 `500` = 50.0°C）**：清空全部 9 个活动 votable 与 3 个交接防御节点（`VOOC_CURR WIRED_FCC WIRED_ICL`），关闭内核钩子并还原壳温注入，恢复 `mmi_charging_enable=1`，写入 `logs/.ht_hold` 完整交还原厂；期间严禁再写任何 `*_DISABLE=1`。温度回落至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = 48.0°C）后清除标记并恢复协议开关。
 
 3. **过压红线、`TIMER_RESET`、`BUS_DROP` 与满充复充**
    - **过压锁存**：`FAILSAFE=4575 mV` 触发首拍即快速降流（PPS 按首拍/新鲜帧相对实测电流逐级降 `600 mA`，避免与内核 `now_curr` 差值过大阻塞 `-100 mV` 快降门控；UFCS 直降 `DERATE_FLOOR_MA`），跨有效新采样（或超时保底）累计 `FAILSAFE_HOLD_TICKS=3` 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV`，默认 `4600 mV`，零延迟瞬锁）才锁存 `CHG_DISABLE=1`，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`）或拔线解锁（锁存期遇瞬时 `PROTO_LOST` 亦保持锁存不误解）；解锁后完整释放并等待高压重协商再按标准流程重新接管。**优先级高于高温交还**，即使主控异常退出且仍插电，守护服务也会保留该锁存。
@@ -29,7 +30,8 @@
    - **`vote` kprobe（`full_hook`）**：严格按 `votable->name` 白名单过滤，仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`），防止 44.5°C `WARM` 区间 4130 mV 满充锁死 UFCS。
    - **`puc_strategy_get_data` kprobe（`ladder_hook`）**：通过 `puc2_strategy_register` 自动锚点定位函数与结构偏移，先校验整表再改写末档 `target_vbat`，关钩子或卸载时恢复原值；校验或表满 fail-closed 停写（状态见 `puc_stat`）。
    - **WARM 温区改写（`warm_hook`，固定 `44.0 → 50.0°C`）**：跨 C15–C17 自动扫描 `oplus_{ufcs,pps}_monitor_work` 滞回与 `default` 回写指纹（辅以 `gauge_update_work` / `pps_charge_allow_check`），四重连续字段值域校验后将 WARM 门槛抬至 `50.0°C`（保留 `51.0°C+` 原厂过温强杀），消除 `44.5°C` `SWITCH_TEMP_RANGE` 与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V；关闭/高温/拔线/卸载原子恢复 `44.0°C`。
-   - **统一生命周期**：`full_hook`/`ladder_hook` 仅在 `ENGAGE` 接管期开启，`warm_hook` 在插电在线、`< 50°C`、非 `FAILSAFE`、非满充且非 SVOOC 时开启；待机、拔线、切 SVOOC、高温、停服务、卸载一律清 `0`。
+   - **UFCS PDO 就绪位自愈（`pdo_hook`）**：跨 C15–C17 零硬编码扫描 `oplus_chg_adsp_ufcs_pdo_set`，在 UFCS 接管期拦截 `ufcs_power_ready` 超时竞态死锁并自动复位就绪位，同时用户态对 `UFCS_CURR` 实施 50 mA 量化去重，根治温控微步刷写导致 `ibat` 冻结撞高压掉 5V。
+   - **统一生命周期**：`full_hook`/`ladder_hook` 仅在 `ENGAGE` 接管期开启，`pdo_hook` 仅在 UFCS 接管期开启，`warm_hook` 在插电在线、`< 50°C`、非 `FAILSAFE`、非满充且非 SVOOC 时开启；待机、拔线、切 SVOOC、高温、停服务、卸载一律清 `0`。
 
 ---
 
@@ -37,17 +39,17 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v1.24.2 / versionCode=87）
+├── module.prop         # 模块元信息（v1.24.3 / versionCode=88）
 ├── customize.sh        # 安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
-├── service.sh          # 开机自启守护（.service.lock、日志轮转、charger_wait -> cvchg.sh）
-├── post-fs-data.sh     # 启动早期清理残留强制节点、锁与瞬态状态文件
-├── uninstall.sh        # 停服、清钩子、rmmod cvchg、释放全部节点
-├── cvchg.conf          # 主配置文件（42 项）
+├── service.sh          # 开机自启守护（进程表+锁双防双开、日志轮转、charger_wait -> cvchg.sh）
+├── post-fs-data.sh     # 启动早期清理残留实例、强控节点、锁与瞬态状态文件
+├── uninstall.sh        # 停服、清钩子、还原壳温、rmmod cvchg、释放全部节点
+├── cvchg.conf          # 主配置文件（44 项）
 ├── README.md           # 本文档
-├── lib/common.sh       # 公共库（9+3 votable、.conf.lock、功率封顶、42 项校验/原子写）
+├── lib/common.sh       # 公共库（9+3 votable、.conf.lock、壳温注入、功率封顶、44 项校验/原子写）
 ├── bin/
 │   ├── charger_wait    # Netlink uevent 零轮询阻塞监听插电
-│   ├── cvchg.ko        # 内核辅助模块（vote + puc_strategy_get_data + warm_hook kprobe）
+│   ├── cvchg.ko        # 内核辅助模块（vote + puc_strategy_get_data + warm_hook + pdo_hook kprobe）
 │   ├── cvchg.sh        # 主充电控制器（UFCS / PPS）
 │   └── webui.sh        # WebUI 后端 CLI
 └── webroot/            # MIUIX WebUI（index.html / style.css / app.js）
@@ -55,7 +57,7 @@ cvchg/
 
 ---
 
-## 配置说明（`cvchg.conf`，共 42 项）
+## 配置说明（`cvchg.conf`，共 44 项）
 
 通过 WebUI 保存采用**增量写入**（只写入实际变更的键），一般 1–2 秒内由运行中的 `cvchg.sh` 热重载生效；三协议开关需物理重新拔插生效。
 
@@ -68,6 +70,8 @@ cvchg/
 | 协议开关 | `PPS_ENABLE` | `1` | `0` / `1`（三协议不可全关） |
 | 闭环温控 | `THERMAL_TARGET` | `450` | `300..500`（`0.1°C`，默认 `45.0°C`） |
 | 闭环温控 | `DERATE_FLOOR_MA` | `910` | `300..2000`（mA，温控最低电流天花板） |
+| 壳温注入 | `SHELL_TEMP_INJECT` | `0` | `0` / `1`（默认关闭；仅写 `shell_back/emul_temp`，高温/拔线/退出自动还原） |
+| 壳温注入 | `SHELL_TEMP_INJECT_VAL` | `360` | `350..450`（`0.1°C`，默认 `36.0°C`；满足内核 `\|壳温-电芯温\| <= 14.9°C` 校验） |
 | 高温交还 | `ENGAGE_MAX_TEMP` | `500` | `350..500`（`0.1°C`，达到即交还原厂） |
 | 高温交还 | `ENGAGE_RESUME_TEMP` | `480` | `300..< ENGAGE_MAX_TEMP`（滞回恢复门限） |
 | 电流上限 | `CAP_MAX` | `13700` | `500..13700`（mA，全局电流上限） |
@@ -108,7 +112,7 @@ cvchg/
 
 ## 安装、日志与 WebUI 操作
 
-1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.24.2.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
+1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.24.3.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
 2. **日志与历史记录**：
    - 运行日志：`/data/adb/modules/cvchg/logs/cvchg.log`（超过 512KB 自动轮转，固定保留 3 份：`cvchg.log`、`.1`、`.2`）。
    - 会话记录：`logs/cvchg-run-<epoch>.csv`（历史会话自动压缩为 `.csv.gz` 并**永久保留**，不会自动删除；可在 WebUI 总览卡片、会话列表或详情弹窗中手动删除，正在写入的当前会话受保护禁止误删）。

@@ -25,6 +25,9 @@ service_clear_hooks() {
             [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
         done
     fi
+    if command -v shell_temp_inject_clear >/dev/null 2>&1; then
+        shell_temp_inject_clear
+    fi
 }
 
 # 检查进程表中是否已有其它存活的本模块 service.sh（防止锁目录被外部清除后双开；沿 PPID 链排除自身派生子 shell）

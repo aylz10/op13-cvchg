@@ -11,8 +11,18 @@ un_clear_hooks() {
         clear_kernel_hooks
     else
         local p
-        for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook /sys/module/cvchg/parameters/warm_hook; do
+        for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook /sys/module/cvchg/parameters/warm_hook /sys/module/cvchg/parameters/pdo_hook; do
             [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
+        done
+    fi
+    if command -v shell_temp_inject_clear >/dev/null 2>&1; then
+        shell_temp_inject_clear
+    else
+        local tz t
+        for tz in /sys/class/thermal/thermal_zone*; do
+            [ -d "$tz" ] || continue
+            t=$(cat "$tz/type" 2>/dev/null)
+            [ "$t" = "shell_back" ] && [ -e "$tz/emul_temp" ] && printf '0\n' > "$tz/emul_temp" 2>/dev/null
         done
     fi
 }
@@ -73,5 +83,6 @@ rm -rf "$MODDIR/logs/.cvchg.lock" \
        "$MODDIR/logs/.conf.lock" 2>/dev/null || true
 rm -f "$MODDIR/logs/.thermal" \
       "$MODDIR/logs/.state" \
+      "$MODDIR/logs/.shell_inject" \
       "$MODDIR/logs/.thermal.tmp."* \
       "$MODDIR/logs/.state.tmp."* 2>/dev/null || true
