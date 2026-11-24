@@ -21,20 +21,71 @@ service_clear_hooks() {
         clear_kernel_hooks
     else
         local p
-        for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook" "$CVCHG_PARAM_DIR/warm_hook"; do
+        for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook" "$CVCHG_PARAM_DIR/warm_hook" "$CVCHG_PARAM_DIR/pdo_hook"; do
             [ -w "$p" ] && echo 0 > "$p" 2>/dev/null
         done
     fi
 }
 
+# 检查进程表中是否已有其它存活的本模块 service.sh（防止锁目录被外部清除后双开；沿 PPID 链排除自身派生子 shell）
+service_other_instance_running() {
+    local other=""
+    other=$( { ps -A -o pid,ppid,cmdline 2>/dev/null || ps -A -o pid,ppid,args 2>/dev/null; } | awk -v md="$MODDIR" -v self="$$" '
+        NR == 1 { next }
+        { pp[$1]=$2; cmd[$1]=$0 }
+        END {
+            for (p in cmd) {
+                if (p == self) continue
+                if (!index(cmd[p], md "/service.sh")) continue
+                cur = p; is_desc = 0; hop = 0
+                while (cur != "" && cur != "0" && cur != "1" && hop < 16) {
+                    if (cur == self) { is_desc = 1; break }
+                    cur = pp[cur]
+                    hop++
+                }
+                if (!is_desc) { print p; exit }
+            }
+        }
+    ')
+    is_num "$other" && [ "$other" -gt 1 ] && kill -0 "$other" 2>/dev/null
+}
+
+cvchg_is_running() {
+    local cpid=""
+    if command -v find_module_pids >/dev/null 2>&1; then
+        find_module_pids "$MODDIR"
+        if [ -n "$ZW_PID" ] && [ "$ZW_PID" != "0" ] && kill -0 "$ZW_PID" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    read_val "$LOGDIR/.cvchg.lock/pid"
+    cpid=$_rv
+    if is_num "$cpid" && [ "$cpid" -gt 1 ] && kill -0 "$cpid" 2>/dev/null; then
+        if [ -r "/proc/$cpid/cmdline" ]; then
+            case "$(tr '\0' ' ' < "/proc/$cpid/cmdline" 2>/dev/null)" in
+                *cvchg.sh*) return 0 ;;
+            esac
+        else
+            return 0
+        fi
+    fi
+    return 1
+}
+
 service_lock_acquire() {
     local opid="" try=0 w=0
+    if service_other_instance_running; then
+        return 1
+    fi
     while [ $try -lt 3 ]; do
         if mkdir "$SVC_LOCKD" 2>/dev/null; then
             printf '%s\n' "$$" > "$SVC_LOCKD/pid" 2>/dev/null
             sleep 0.2 2>/dev/null || true
             read_val "$SVC_LOCKD/pid"
-            [ "$_rv" = "$$" ] && return 0
+            if [ "$_rv" = "$$" ] && ! service_other_instance_running; then
+                return 0
+            fi
+            [ "$_rv" = "$$" ] && rm -rf "$SVC_LOCKD" 2>/dev/null
             return 1
         fi
         opid=""
@@ -220,19 +271,27 @@ else
     if [ -r "$CVCHG_PARAM_DIR/puc_stat" ] && [ -w "$CVCHG_PARAM_DIR/full_hook" ] && [ -w "$CVCHG_PARAM_DIR/ladder_hook" ]; then
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
         read_val "$CVCHG_PARAM_DIR/warm_stat"; _ws=$_rv
-        echo "[$(log_ts)] hooks ready: puc_stat=$_ps warm_stat=${_ws:-NA}" >> "$LOG"
+        read_val "$CVCHG_PARAM_DIR/pdo_stat"; _pds=$_rv
+        echo "[$(log_ts)] hooks ready: puc_stat=$_ps warm_stat=${_ws:-NA} pdo_stat=${_pds:-NA}" >> "$LOG"
     else
         echo "[$(log_ts)] ERROR: cvchg 参数目录不可读写，钩子无法控制" >> "$LOG"
     fi
-    clear_all_forces
-    apply_protocol_modes
-    echo "[$(log_ts)] pre-wait protocol mode applied (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE)" >> "$LOG"
+    if ! cvchg_is_running; then
+        clear_all_forces
+        apply_protocol_modes
+        echo "[$(log_ts)] pre-wait protocol mode applied (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE)" >> "$LOG"
+    fi
 fi
 
 export MODDIR
 export LOG_DIR="$LOGDIR"
 export CONF="$MODDIR/cvchg.conf"
 while true; do
+    if cvchg_is_running; then
+        echo "[$(log_ts)] cvchg already running -> skip wait & pre-start clear" >> "$LOG"
+        sleep 60
+        continue
+    fi
     service_sync_lifecycle 0 || true
     read_val /sys/class/power_supply/usb/online
     if [ "$_rv" = "1" ]; then
@@ -256,6 +315,11 @@ while true; do
         done
     fi
     sleep 3
+    if cvchg_is_running; then
+        echo "[$(log_ts)] cvchg already running -> skip pre-start clear & launch" >> "$LOG"
+        sleep 60
+        continue
+    fi
     if service_sync_lifecycle 1; then
         echo "[$(log_ts)] pre-start clear forces + protocol mode (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE)" >> "$LOG"
     else
@@ -264,6 +328,11 @@ while true; do
     echo "[$(log_ts)] charger online -> start cvchg" >> "$LOG"
     sh "$MODDIR/bin/cvchg.sh" >> "$LOG" 2>&1
     rc=$?
+    if [ "$rc" -eq 42 ] || cvchg_is_running; then
+        echo "[$(log_ts)] cvchg already running (rc=$rc) -> skip post-exit cleanup" >> "$LOG"
+        sleep 60
+        continue
+    fi
     service_clear_hooks
     rm -f "$LOGDIR/.thermal"* "$LOGDIR/.state"* 2>/dev/null
     echo "[$(log_ts)] cvchg exited rc=$rc" >> "$LOG"

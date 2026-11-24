@@ -127,9 +127,11 @@ high_temp_logged=0
 full_hook_on=0
 ladder_hook_on=0
 warm_hook_on=0
+pdo_hook_on=0
 ladder_dead=0
 ladder_fail_logged=0
 ladder_health_ms=0
+force_check_ms=0
 LADDER_MV=4570
 eff_setpoint=4560
 eff_warn=4500
@@ -217,7 +219,7 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
     if [ -n "$_lp" ] && kill -0 "$_lp" 2>/dev/null; then
         if tr '\0' ' ' < "/proc/$_lp/cmdline" 2>/dev/null | grep -q 'cvchg'; then
             log "ALREADY_RUNNING pid=$_lp, exit"
-            exit 0
+            exit 42
         fi
         log "STALE_LOCK pid=$_lp alive but not cvchg (pid reused) -> reclaim"
     elif [ -n "$_lp" ]; then
@@ -227,13 +229,13 @@ if ! mkdir "$LOCKD" 2>/dev/null; then
     if mv "$LOCKD" "$LOCKD.stale.$$" 2>/dev/null; then
         rm -rf "$LOCKD.stale.$$" 2>/dev/null
     fi
-    mkdir "$LOCKD" 2>/dev/null || { log "LOCK_FAIL, exit"; exit 0; }
+    mkdir "$LOCKD" 2>/dev/null || { log "LOCK_FAIL, exit"; exit 42; }
 fi
 printf "%s\n" "$$" > "$LOCKD/pid" 2>/dev/null
 sleep 0.3
 if [ "$(cat "$LOCKD/pid" 2>/dev/null)" != "$$" ]; then
     log "LOCK_LOST to pid=$(cat "$LOCKD/pid" 2>/dev/null), exit"
-    exit 0
+    exit 42
 fi
 csv() { echo "$*" >> "$LOGCSV"; }
 
@@ -377,13 +379,14 @@ ladder_health() {
         ladder_dead=1
     fi
 }
-# 统一收口内核钩子（full_hook / ladder_hook / ladder_vbat / warm_hook）与热重载同步：
+# 统一收口内核钩子（full_hook / ladder_hook / ladder_vbat / warm_hook / pdo_hook）与热重载同步：
 # - full_hook / ladder_hook：仅 ENGAGE 接管期、非高温、非 failsafe、协议 8/15 且 < FULL_HOOK_MAX_TEMP 时置 1；
+# - pdo_hook：仅 ENGAGE 接管期、非高温、非 failsafe、UFCS(15) 且 < FULL_HOOK_MAX_TEMP 时置 1（ADSP ufcs_power_ready 超时自愈）；
 # - warm_hook：插电在线、非高温(<ENGAGE_MAX_TEMP 且 <FULL_HOOK_MAX_TEMP)、非 failsafe、非满充且非 SVOOC(14) 时置 1
 #   （覆盖 5V 冷插电与重协商窗，避免尚未 ENGAGE 就被 43.0℃ BATT_TEMP_VOTER 锁死在 5V）；
 # 其余任意状态均无条件核对内核参数文件并写 0（原子恢复原厂值）。
 sync_kernel_hooks() {
-    local allow=0 warm_allow=0 cur_fh="" cur_lh="" cur_wh=""
+    local allow=0 warm_allow=0 cur_fh="" cur_lh="" cur_wh="" cur_ph=""
     if [ "$engaged" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
        && [ "$g_temp" -lt "$FULL_HOOK_MAX_TEMP" ] \
        && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; }; then
@@ -471,6 +474,28 @@ sync_kernel_hooks() {
         fi
     else
         warm_hook_on=0
+    fi
+
+    # ---- pdo_hook（UFCS ADSP ufcs_power_ready 超时死锁自愈，仅 UFCS 接管期开启）----
+    if [ -e "$CVCHG_PARAM_DIR/pdo_hook" ]; then
+        read_val "$CVCHG_PARAM_DIR/pdo_hook"; cur_ph=$_rv
+        case "$cur_ph" in Y|y|1) cur_ph=1 ;; *) cur_ph=0 ;; esac
+        if [ "$allow" = "1" ] && [ "$g_chgtype" = "15" ]; then
+            if [ "$pdo_hook_on" != "1" ] || [ "$cur_ph" != "1" ]; then
+                if cv_set pdo_hook 1; then
+                    pdo_hook_on=1
+                    log "PDO_HOOK on type=$g_chgtype (ADSP ufcs_power_ready timeout auto-recovery)"
+                fi
+            fi
+        else
+            if [ "$pdo_hook_on" = "1" ] || [ "$cur_ph" != "0" ]; then
+                cv_set pdo_hook 0 || true
+                pdo_hook_on=0
+                log "PDO_HOOK off engaged=$engaged temp=$g_temp type=$g_chgtype fs=$failsafe_latched"
+            fi
+        fi
+    else
+        pdo_hook_on=0
     fi
 }
 # 计算本拍生效的单芯电压阈值（纯计算，无持久化）
@@ -603,6 +628,8 @@ release_all() {
     full_hook_on=0
     ladder_hook_on=0
     warm_hook_on=0
+    pdo_hook_on=0
+    force_check_ms=0
     ladder_mv_last=""
     ladder_fail_logged=0
 
@@ -667,10 +694,28 @@ release_and_sync_proto() {
     [ "$high_temp_hold" = "0" ] && apply_protocol_switches || true
 }
 write_current() {
-    local val_ma=$1 val ok=1
+    local val_ma=$1 force_wr=${2:-} val ok=1 _fa=""
     [ "$val_ma" -lt 0 ] && val_ma=0
     if [ "$cap_current" -gt 0 ] && [ "$val_ma" -gt "$cap_current" ]; then
         val_ma=$cap_current
+    fi
+    # UFCS 硬件/ADSP 按 50mA 档位步进：向下对齐到 50mA 整数倍并去重，
+    # 消除速度型 PI 每秒 ±1~4mA 同档冗余写对 ADSP ufcs_power_ready 竞态的反复轰炸。
+    if [ "$g_chgtype" = "15" ] && [ "$val_ma" -gt 0 ]; then
+        local _min_u=300
+        [ "$cv_only" = "0" ] && _min_u=500
+        [ "$cap_current" -gt 0 ] && [ "$_min_u" -gt "$cap_current" ] && _min_u=$cap_current
+        val_ma=$(( (val_ma / 50) * 50 ))
+        [ "$val_ma" -lt "$_min_u" ] && val_ma=$_min_u
+        if [ "$force_wr" != "force" ] && [ "$val_ma" = "$last_written_ma" ]; then
+            if [ "$DRY_RUN" = "1" ]; then
+                return 0
+            fi
+            read_val "$VOT/UFCS_CURR/force_active"; _fa=$_rv
+            if [ "$_fa" = "1" ]; then
+                return 0
+            fi
+        fi
     fi
     val=$(( val_ma / VOTABLE_DIV ))
     case "$g_chgtype" in
@@ -694,6 +739,30 @@ write_current() {
     fi
     last_written_ma=$val_ma
     return 0
+}
+# 接管期自检关键 votable 强控状态（防外部/异常进程清零后缓存 last_written_ma 失控）
+rearm_active_forces() {
+    local now_t=$1 cnode="" fa_c="" fa_cd="" fa_fv=""
+    [ "$DRY_RUN" = "1" ] && return 0
+    [ "$engaged" = "1" ] && [ "$failsafe_latched" = "0" ] && [ "$high_temp_hold" = "0" ] || return 0
+    if [ "$force_check_ms" -ne 0 ] && [ $(( now_t - force_check_ms )) -lt 5000 ]; then
+        return 0
+    fi
+    force_check_ms=$now_t
+    case "$g_chgtype" in
+        8)  cnode="PPS_CURR" ;;
+        15) cnode="UFCS_CURR" ;;
+        *)  return 0 ;;
+    esac
+    read_val "$VOT/$cnode/force_active"; fa_c=$_rv
+    read_val "$VOT/COOL_DOWN/force_active"; fa_cd=$_rv
+    read_val "$VOT/FV_MAX/force_active"; fa_fv=$_rv
+    if [ "$fa_c" != "1" ] || [ "$fa_cd" != "1" ] || [ "$fa_fv" != "1" ]; then
+        log "FORCE_REARM $cnode=${fa_c:-?} COOL_DOWN=${fa_cd:-?} FV_MAX=${fa_fv:-?} -> re-apply target=$target_current"
+        apply_forces
+        last_written_ma=-1
+        write_current "$target_current" force || true
+    fi
 }
 # PPS 的 vbus 跟随 2×vbat（低 SOC 约 7–8V）；UFCS 低 SOC 约 7.3–7.7V、中高段 ~9–11V。
 high_v_mv() {
@@ -1170,6 +1239,7 @@ cleanup() {
     full_hook_on=0
     ladder_hook_on=0
     warm_hook_on=0
+    pdo_hook_on=0
     [ "$cleanup_done" = "1" ] && return 0
     cleanup_done=1
     log "CLEANUP"
@@ -1331,7 +1401,8 @@ while true; do
         ladder_health_ms=$now
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
         read_val "$CVCHG_PARAM_DIR/warm_stat"; _ws=$_rv
-        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws]"
+        read_val "$CVCHG_PARAM_DIR/pdo_stat"; _pds=$_rv
+        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on pdo_on=$pdo_hook_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws] pdo_stat=[$_pds]"
         ladder_health
     fi
     if [ "$g_online" != "1" ]; then
@@ -1498,6 +1569,7 @@ while true; do
             full_hook_on=0
             ladder_hook_on=0
             warm_hook_on=0
+            pdo_hook_on=0
         fi
         high_temp_hold=1
         write_state_file
@@ -1518,6 +1590,8 @@ while true; do
                 clear_kernel_hooks
                 full_hook_on=0
                 ladder_hook_on=0
+                warm_hook_on=0
+                pdo_hook_on=0
             fi
             write_state_file
             sleep 5
@@ -1695,6 +1769,7 @@ while true; do
     fi
 
     set_cv_only
+    rearm_active_forces "$now"
     if [ "$cv_only" = "1" ] && [ "$g_ibat_ma" -le 10 ]; then
         zero_ibat_hits=$((zero_ibat_hits + 1))
         if [ "$zero_ibat_hits" -ge 10 ]; then
@@ -1767,6 +1842,9 @@ while true; do
         if [ "$g_chgtype" = "8" ] && [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 550 ]; then
             _pps_red=$(( g_ibat_ma - 250 ))
             [ "$_pps_red" -lt "$next_curr" ] && next_curr=$_pps_red
+        elif [ "$g_chgtype" = "15" ] && [ "$last_written_ma" -ge 350 ]; then
+            _ufcs_red=$(( last_written_ma - 50 ))
+            [ "$next_curr" -gt "$_ufcs_red" ] && next_curr=$_ufcs_red
         fi
         [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
         target_current=$next_curr
@@ -1867,6 +1945,9 @@ while true; do
         if [ "$g_chgtype" = "8" ] && [ "$g_discharging" = "0" ] && [ "$g_ibat_ma" -gt 550 ] && [ "$exceed" -ge 3 ]; then
             _pps_em=$(( g_ibat_ma - 250 ))
             [ "$_pps_em" -lt "$next_curr" ] && next_curr=$_pps_em
+        elif [ "$g_chgtype" = "15" ] && [ "$last_written_ma" -ge 350 ]; then
+            _ufcs_em=$(( last_written_ma - 50 ))
+            [ "$next_curr" -gt "$_ufcs_em" ] && next_curr=$_ufcs_em
         fi
         [ "$next_curr" -ge "$target_current" ] && [ "$target_current" -gt 0 ] && next_curr=$((target_current - 1))
         target_current=$next_curr

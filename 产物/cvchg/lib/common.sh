@@ -141,7 +141,7 @@ cvchg_loaded() {
 cvchg_armed() {
     # LCF kretprobe 已于 v1.7.0 移除；现在"armed"= 模块已加载且钩子参数可写
     cvchg_loaded || return 1
-    [ -w "$CVCHG_PARAM_DIR/full_hook" ] || [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] || [ -w "$CVCHG_PARAM_DIR/warm_hook" ]
+    [ -w "$CVCHG_PARAM_DIR/full_hook" ] || [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] || [ -w "$CVCHG_PARAM_DIR/warm_hook" ] || [ -w "$CVCHG_PARAM_DIR/pdo_hook" ]
 }
 
 cv_set() {
@@ -160,11 +160,11 @@ cv_set() {
     return 0
 }
 
-# Unconditionally disable kernel full_hook, ladder_hook & warm_hook when parameter nodes exist.
+# Unconditionally disable kernel full_hook, ladder_hook, warm_hook & pdo_hook when parameter nodes exist.
 clear_kernel_hooks() {
     local p
     [ "$DRY_RUN" = "1" ] && return 0
-    for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook" "$CVCHG_PARAM_DIR/warm_hook"; do
+    for p in "$CVCHG_PARAM_DIR/full_hook" "$CVCHG_PARAM_DIR/ladder_hook" "$CVCHG_PARAM_DIR/warm_hook" "$CVCHG_PARAM_DIR/pdo_hook"; do
         [ -e "$p" ] && echo 0 > "$p" 2>/dev/null || true
     done
     return 0

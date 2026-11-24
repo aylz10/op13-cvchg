@@ -92,6 +92,7 @@ do_clear_kernel_hooks() {
     [ -w "$CVCHG_PARAM_DIR/full_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/full_hook" 2>/dev/null || true
     [ -w "$CVCHG_PARAM_DIR/ladder_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/ladder_hook" 2>/dev/null || true
     [ -w "$CVCHG_PARAM_DIR/warm_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/warm_hook" 2>/dev/null || true
+    [ -w "$CVCHG_PARAM_DIR/pdo_hook" ] && echo 0 > "$CVCHG_PARAM_DIR/pdo_hook" 2>/dev/null || true
     return 0
 }
 

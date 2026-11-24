@@ -13,6 +13,8 @@ MODDIR=$(cd "$_pdir" 2>/dev/null && pwd)
 
 if [ -f "$MODDIR/lib/common.sh" ]; then
     . "$MODDIR/lib/common.sh"
+    # 先清理软重启/异常重启残留的旧实例，避免下方清锁后与残留 service.sh 并发双开
+    command -v kill_module_procs >/dev/null 2>&1 && kill_module_procs all "$MODDIR"
     clear_all_forces
     command -v clear_kernel_hooks >/dev/null 2>&1 && clear_kernel_hooks
     ht_hold_clear
@@ -27,7 +29,7 @@ else
             chmod 0444 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null
         fi
     done
-    for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook /sys/module/cvchg/parameters/warm_hook; do
+    for p in /sys/module/cvchg/parameters/full_hook /sys/module/cvchg/parameters/ladder_hook /sys/module/cvchg/parameters/warm_hook /sys/module/cvchg/parameters/pdo_hook; do
         [ -e "$p" ] && echo 0 > "$p" 2>/dev/null
     done
     MMI=/sys/devices/virtual/oplus_chg/battery/mmi_charging_enable

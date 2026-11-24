@@ -2,7 +2,7 @@
 /*
  * cvchg 内核辅助模块 —— 一加13 多协议恒压充电
  *
- * 三个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
+ * 四个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
  *
  *  A) 阶梯末档改写 kprobe（puc_strategy_get_data 的 v2 实现）
  *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 从 4500mV 抬到 ladder_vbat(默认 4570)，
@@ -23,6 +23,15 @@
  *     重入检查）；写前四重连续值域指纹校验（强校验 over_high > 500 保留原厂 51.0℃+ 过温保护），
  *     消除 44.5℃ SWITCH_TEMP_RANGE 强退与 43.0℃ BATT_TEMP_VOTER 重入锁死；warm_hook=0 或
  *     rmmod 时持锁原子写回原值 440。
+ *
+ *  D) UFCS ADSP PDO 就绪位死锁自愈（pdo_hook）
+ *     原厂 oplus_chg_adsp_ufcs_pdo_set 先同步阻塞发送 battery_chg_write，返回后才将
+ *     bcdev->ufcs_power_ready 清 0；一旦 ADSP 先行回推 msg_id=0x70 或对同档请求秒回/略过，
+ *     该字节将被反写覆盖为 0 且 740ms 超时后永不复位，导致 UFCS 电流永久冻结直到 CV 过压掉 5V。
+ *     跨 C15~C17 零硬编码动态扫描 oplus_chg_adsp_ufcs_pdo_set（8/8 实机镜像验证），在唯一
+ *     return -1 指令（mov w0, #-1）处挂 kprobe：仅当 USB 在线、未置 exit_flag 且
+ *     ufcs_power_ready 确为 0（排除 battery_chg_write 写失败路径）时将其复位为 1，
+ *     使下一拍 current_work（~200ms 后）立即恢复 PDO 调流，零断充、零 5V 掉落。
  *
  * 历史：v1.6.x 之前的 LCF kretprobe（__lcf_strategy_get_data）已于 v1.7.0 移除 ——
  * 实测 full_hook 完全覆盖其作用（LCF 关闭 + full_hook 开启，3%→100% 零掉压）。
@@ -1530,6 +1539,268 @@ static void __init warm_init_hooks(void)
 	}
 }
 
+/* ============================================================================
+ * 钩子 D：UFCS ADSP ufcs_power_ready 超时死锁自愈（pdo_hook，跨 C15~C17 零硬编码）
+ *
+ * 跨版本静态指纹（C15.126 ~ C17.101 + 实机共 8/8 验证零歧义）：
+ *   1) 函数内唯一一组连续双指令：mov w0, wzr (0x2A1F03E0) ; strb wzr, [xRn, #imm12]
+ *      -> 直接解析出 ready 基址寄存器 ready_rn（C15: x19, C16~C17: x24）与 ready_imm；
+ *   2) 函数内唯一一条 mov w0, #-1 (0x12800000) -> 超时/失败返回点 err_off（C15: +0x228, C16~C17: +0x1c8），
+ *      且该指令为纯立即数 ALU 指令，kprobe 单步最安全，此时 x19/x24 均为 callee-saved 且仍有效；
+ *   3) 唯一等待循环指纹：
+ *      [可选 -6/-5: ldrb wR, [xReadyRn, #exit_imm] ; cbnz wR]（C16~C17 为 +7，C15 无此字段）
+ *      -4/-3: ldrb wR, [xReadyRn, #ready_imm] ; cbnz wR（与步骤 1 交叉校验完全一致）
+ *      -2/-1: ldr  wR, [xOnlineRn, #online_off] ; cbz wR（解析 bcdev->usb_online 偏移）
+ *       0   : mov  w0, #0x14 (0x52800280，msleep(20))
+ * ==========================================================================*/
+#define PDO_SCAN_MAX_INSNS    512
+#define A64_MOV_W0_WZR        0x2A1F03E0u
+#define A64_MOV_W0_NEG1       0x12800000u
+#define A64_MOV_W0_20         0x52800280u
+
+static bool pdo_hook;
+module_param(pdo_hook, bool, 0644);
+MODULE_PARM_DESC(pdo_hook, "1 = recover bcdev->ufcs_power_ready after 740ms timeout (default 0)");
+
+static bool pdo_debug;
+module_param(pdo_debug, bool, 0644);
+MODULE_PARM_DESC(pdo_debug, "1 = verbose kmsg for pdo_hook");
+
+static bool pdo_kp_ok;
+static int g_pdo_err_off;
+static int g_pdo_ready_rn;
+static int g_pdo_ready_imm;
+static int g_pdo_online_rn;
+static int g_pdo_online_off;
+static bool g_pdo_has_exit;
+static int g_pdo_exit_imm;
+
+static atomic_t pdo_hits      = ATOMIC_INIT(0);
+static atomic_t pdo_recovered = ATOMIC_INIT(0);
+static atomic_t pdo_skipped   = ATOMIC_INIT(0);
+
+static inline bool a64_is_ldrb_uimm(u32 w)     { return (w & 0xFFC00000u) == 0x39400000u; }
+static inline bool a64_is_strb_wzr_uimm(u32 w) { return (w & 0xFFC0001Fu) == 0x3900001Fu; }
+static inline bool a64_is_cbz_w(u32 w)         { return (w & 0xFF000000u) == 0x34000000u; }
+static inline bool a64_is_cbnz_w(u32 w)        { return (w & 0xFF000000u) == 0x35000000u; }
+
+static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
+{
+	int n_insns = warm_fn_insns(fn, PDO_SCAN_MAX_INSNS);
+	int strb_cnt = 0, err_cnt = 0, loop_cnt = 0;
+	int ready_rn = -1, ready_imm = -1;
+	int online_rn = -1, online_off = -1;
+	int err_off = -1;
+	bool has_exit = false;
+	int exit_imm = -1;
+	int i;
+
+	if (n_insns < 64)
+		return false;
+
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if (i >= 1 && cv_rd32(fn + (unsigned long)(i - 1) * 4) == A64_MOV_W0_WZR &&
+		    a64_is_strb_wzr_uimm(w)) {
+			ready_rn = (int)a64_rn(w);
+			ready_imm = (int)a64_imm12(w);
+			strb_cnt++;
+		}
+		if (w == A64_MOV_W0_NEG1) {
+			err_off = i * 4;
+			err_cnt++;
+		}
+	}
+
+	if (strb_cnt != 1 || err_cnt != 1 || ready_rn < 19 || ready_rn > 28 || err_off <= 0)
+		return false;
+
+	for (i = 4; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 w_cbz, w_ldr, w_rcbnz, w_rldrb;
+
+		if (w != A64_MOV_W0_20)
+			continue;
+		w_cbz   = cv_rd32(fn + (unsigned long)(i - 1) * 4);
+		w_ldr   = cv_rd32(fn + (unsigned long)(i - 2) * 4);
+		w_rcbnz = cv_rd32(fn + (unsigned long)(i - 3) * 4);
+		w_rldrb = cv_rd32(fn + (unsigned long)(i - 4) * 4);
+
+		if (!a64_is_cbz_w(w_cbz) || !a64_is_ldr_w(w_ldr) ||
+		    a64_rd(w_cbz) != a64_rd(w_ldr))
+			continue;
+		if (!a64_is_cbnz_w(w_rcbnz) || !a64_is_ldrb_uimm(w_rldrb) ||
+		    a64_rd(w_rcbnz) != a64_rd(w_rldrb))
+			continue;
+		if ((int)a64_rn(w_rldrb) != ready_rn || (int)a64_imm12(w_rldrb) != ready_imm)
+			continue;
+
+		online_rn = (int)a64_rn(w_ldr);
+		online_off = (int)(a64_imm12(w_ldr) * 4);
+		if (online_rn < 19 || online_rn > 28 || online_off < 0x100)
+			continue;
+
+		has_exit = false;
+		exit_imm = -1;
+		if (i >= 6) {
+			u32 w_ecbnz = cv_rd32(fn + (unsigned long)(i - 5) * 4);
+			u32 w_eldrb = cv_rd32(fn + (unsigned long)(i - 6) * 4);
+
+			if (a64_is_cbnz_w(w_ecbnz) && a64_is_ldrb_uimm(w_eldrb) &&
+			    a64_rd(w_ecbnz) == a64_rd(w_eldrb) &&
+			    (int)a64_rn(w_eldrb) == ready_rn) {
+				int ex = (int)a64_imm12(w_eldrb);
+
+				if (ex > ready_imm && ex - ready_imm <= 16) {
+					has_exit = true;
+					exit_imm = ex;
+				}
+			}
+		}
+		loop_cnt++;
+	}
+
+	if (loop_cnt != 1)
+		return false;
+
+	g_pdo_err_off    = err_off;
+	g_pdo_ready_rn   = ready_rn;
+	g_pdo_ready_imm  = ready_imm;
+	g_pdo_online_rn  = online_rn;
+	g_pdo_online_off = online_off;
+	g_pdo_has_exit   = has_exit;
+	g_pdo_exit_imm   = exit_imm;
+	return true;
+}
+
+static int pdo_err_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long ready_base, online_base, ready_addr, online_addr, exit_addr;
+	u32 online_val = 0;
+	u8 ready_val = 1, exit_val = 0;
+	int rec;
+
+	if (!READ_ONCE(pdo_hook))
+		return 0;
+
+	atomic_inc(&pdo_hits);
+
+	ready_base  = (unsigned long)regs->regs[g_pdo_ready_rn];
+	online_base = (unsigned long)regs->regs[g_pdo_online_rn];
+	if (!kaddr_valid(ready_base) || !kaddr_valid(online_base) || (online_base & 3)) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	ready_addr  = ready_base + (unsigned long)g_pdo_ready_imm;
+	online_addr = online_base + (unsigned long)g_pdo_online_off;
+	if (!kaddr_valid(ready_addr) || !kaddr_valid(online_addr) || (online_addr & 3)) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	/* 仅在 USB 在线时恢复，绝不干扰拔线退出路径 */
+	online_val = puc_rd_u32((const void *)online_addr);
+	if (online_val == 0) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	/* 仅在 ufcs_power_ready 确为 0 时恢复（排除 battery_chg_write 失败路径，此时 ready==1）*/
+	puc_rd(&ready_val, (const void *)ready_addr, 1);
+	if (ready_val != 0) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	/* C16~C17：若已置 ufcs_exit_flag，绝不干扰正常退出 UFCS */
+	if (g_pdo_has_exit) {
+		exit_addr = ready_base + (unsigned long)g_pdo_exit_imm;
+		if (!kaddr_valid(exit_addr)) {
+			atomic_inc(&pdo_skipped);
+			return 0;
+		}
+		puc_rd(&exit_val, (const void *)exit_addr, 1);
+		if (exit_val != 0) {
+			atomic_inc(&pdo_skipped);
+			return 0;
+		}
+	}
+
+	WRITE_ONCE(*(u8 *)ready_addr, 1);
+	rec = atomic_inc_return(&pdo_recovered);
+	if (rec <= 10 || (rec % 10) == 0 || READ_ONCE(pdo_debug))
+		pr_info("cvchg: ufcs_power_ready timeout recovered (#%d, online=%u)\n",
+			rec, online_val);
+	return 0;
+}
+
+static struct kprobe pdo_err_kp = {
+	.pre_handler = pdo_err_pre,
+};
+
+static int pdo_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	/* 格式：ok err_off ready_rn ready_imm online_off has_exit hits recovered skipped */
+	n += int_str(buf + n, pdo_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_err_off);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_ready_rn);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_ready_imm);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_online_off);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_has_exit ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&pdo_hits));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&pdo_recovered));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&pdo_skipped));
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops pdo_stat_ops = { .get = pdo_stat_get };
+module_param_cb(pdo_stat, &pdo_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(pdo_stat, "read: ok err_off ready_rn ready_imm online_off has_exit hits recovered skipped");
+
+static void __init pdo_init_hook(void)
+{
+	unsigned long fn = warm_sym_addr("oplus_chg_adsp_ufcs_pdo_set");
+	int ret;
+
+	if (!fn || !pdo_scan_adsp_ufcs_pdo_set(fn)) {
+		pr_warn("cvchg: pdo 跨版本指纹未匹配，跳过 ufcs_power_ready 自愈钩子\n");
+		return;
+	}
+	pdo_err_kp.symbol_name = NULL;
+	pdo_err_kp.offset = 0;
+	pdo_err_kp.addr = (kprobe_opcode_t *)(fn + (unsigned long)g_pdo_err_off);
+	ret = register_kprobe(&pdo_err_kp);
+	if (ret == 0) {
+		if ((u32)pdo_err_kp.opcode != A64_MOV_W0_NEG1) {
+			unregister_kprobe(&pdo_err_kp);
+			pr_warn("cvchg: pdo err opcode mismatch (%#x), unregistered\n",
+				(u32)pdo_err_kp.opcode);
+			return;
+		}
+		pdo_kp_ok = true;
+		pr_info("cvchg: pdo kprobe @ %px (+%#x, ready=x%d+%#x online=x%d+%#x exit=%d)\n",
+			pdo_err_kp.addr, g_pdo_err_off,
+			g_pdo_ready_rn, g_pdo_ready_imm,
+			g_pdo_online_rn, g_pdo_online_off,
+			g_pdo_has_exit ? g_pdo_exit_imm : -1);
+	} else {
+		pr_warn("cvchg: register_kprobe(pdo) -> %d\n", ret);
+	}
+}
+
 static int __init cvchg_init(void)
 {
 	int ret;
@@ -1579,16 +1850,20 @@ puc_skip:;
 	/* 钩子 C：WARM 温区 44.0->50.0℃ 运行期可逆改写（UFCS + PPS） */
 	warm_init_hooks();
 
+	/* 钩子 D：UFCS ADSP ufcs_power_ready 超时死锁自愈 */
+	pdo_init_hook();
+
 	/* 所有钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
-	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok) {
+	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok && !pdo_kp_ok) {
 		pr_err("cvchg: 所有钩子都未注册成功，拒绝加载\n");
 		return -ENOENT;
 	}
 
-	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d) —— 默认全关\n",
+	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d) —— 默认全关\n",
 		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0,
 		warm_ufcs_mon_ok ? 1 : 0, warm_ufcs_gw_ok ? 1 : 0,
-		warm_pps_mon_ok ? 1 : 0, warm_pps_ac_ok ? 1 : 0);
+		warm_pps_mon_ok ? 1 : 0, warm_pps_ac_ok ? 1 : 0,
+		pdo_kp_ok ? 1 : 0);
 	return 0;
 }
 
@@ -1597,8 +1872,13 @@ static void __exit cvchg_exit(void)
 	WRITE_ONCE(full_hook, false);
 	WRITE_ONCE(ladder_hook, 0);
 	WRITE_ONCE(warm_hook, 0);
+	WRITE_ONCE(pdo_hook, false);
 
 	/* 先反注册全部 kprobe，确保没有在途回调会在 restore 之后把改写值再写回去 */
+	if (pdo_kp_ok) {
+		unregister_kprobe(&pdo_err_kp);
+		pdo_kp_ok = false;
+	}
 	if (warm_ufcs_mon_ok) {
 		unregister_kprobe(&warm_ufcs_mon_kp);
 		warm_ufcs_mon_ok = false;
@@ -1627,13 +1907,14 @@ static void __exit cvchg_exit(void)
 		unregister_kprobe(&vote_kp);
 		vote_kp_ok = false;
 	}
-	pr_info("cvchg: unloaded (full=%d/%d puc=%d/%d warm=%d/%d)\n",
+	pr_info("cvchg: unloaded (full=%d/%d puc=%d/%d warm=%d/%d pdo=%d/%d)\n",
 		atomic_read(&full_seen), atomic_read(&full_blocked),
 		atomic_read(&puc_calls), atomic_read(&puc_patch),
-		atomic_read(&warm_calls), atomic_read(&warm_patched));
+		atomic_read(&warm_calls), atomic_read(&warm_patched),
+		atomic_read(&pdo_hits), atomic_read(&pdo_recovered));
 }
 
 module_init(cvchg_init);
 module_exit(cvchg_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("OnePlus 13 CV charge helper: ladder rewrite + full-vote block + WARM 50C rewrite");
+MODULE_DESCRIPTION("OnePlus 13 CV charge helper: ladder rewrite + full-vote block + WARM 50C rewrite + UFCS PDO recovery");
