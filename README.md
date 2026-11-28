@@ -125,3 +125,17 @@
 4. **内核 `bool` 参数回读为 `Y`/`N`**：`/sys/module/cvchg/parameters/full_hook` 等节点写入接受 `0`/`1`，但读回为 `Y`/`N`，状态比对前须归一化。
 5. **Android Toybox `ps -o args` 会剥离无参二进制路径**：检测 `charger_wait` 等进程须优先使用 `ps -A -o pid,cmdline` 并兼容短名匹配。
 6. **双副本同步约束**：修改 [src/cvchg.sh](src/cvchg.sh) 后须同步到 [产物/cvchg/bin/cvchg.sh](产物/cvchg/bin/cvchg.sh)，否则打包门禁会拒绝通过。
+
+---
+
+## 许可证
+
+本项目以 **GNU General Public License v2.0（GPL-2.0-only）** 发布，许可证全文见 [LICENSE](LICENSE)。
+
+Copyright (C) 2025 aapplle
+
+- **你可以**：自由运行、研究、修改与再分发本模块，包括商业用途。
+- **你必须**：分发本模块或其衍生作品时，继续以 GPL-2.0 授权，附带完整对应源码与许可证全文，并保留版权声明；不得附加比 GPL-2.0 更严格的额外限制。
+- **不提供担保**：依据 GPL-2.0 第 15、16 条，本模块按「原样」提供，不附带任何明示或默示担保。本模块会加载内核辅助模块 `cvchg.ko`、写入 `/proc/oplus-votable` 并接管充电控制，存在损坏电池、充电 IC 或导致设备变砖的风险，由此产生的后果由使用者自行承担。
+
+内核辅助模块 `src/cvchg.c` 声明 `MODULE_LICENSE("GPL")`，与 GPL-2.0 一致；源码文件均以 `SPDX-License-Identifier: GPL-2.0` 标注。
