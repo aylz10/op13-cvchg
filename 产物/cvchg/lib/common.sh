@@ -276,15 +276,26 @@ vset() {
 }
 
 set_disable_node() {
-    local n=$1 v=$2 expect_act=0 rc=0
+    local n=$1 v=$2 expect_act=0 cur_act="" cur_val="" rc=0
     [ "$DRY_RUN" = "1" ] && return 0
     [ -e "$VOT/$n/force_val" ] && [ -e "$VOT/$n/force_active" ] || return 1
     [ "$v" = "1" ] && expect_act=1
     conf_lock_acquire || return 1
+    read_val "$VOT/$n/force_active"; cur_act=$_rv
+    read_val "$VOT/$n/force_val"; cur_val=$_rv
+    if [ "$cur_act" = "$expect_act" ] && [ "$cur_val" = "$v" ]; then
+        conf_lock_release
+        return 0
+    fi
     chmod 0644 "$VOT/$n/force_active" "$VOT/$n/force_val" 2>/dev/null
-    echo 0 > "$VOT/$n/force_active" 2>/dev/null
-    echo "$v" > "$VOT/$n/force_val" 2>/dev/null
-    echo "$expect_act" > "$VOT/$n/force_active" 2>/dev/null
+    if [ "$expect_act" = "1" ]; then
+        [ "$cur_act" != "0" ] && echo 0 > "$VOT/$n/force_active" 2>/dev/null
+        echo "$v" > "$VOT/$n/force_val" 2>/dev/null
+        echo 1 > "$VOT/$n/force_active" 2>/dev/null
+    else
+        echo 0 > "$VOT/$n/force_active" 2>/dev/null
+        echo "$v" > "$VOT/$n/force_val" 2>/dev/null
+    fi
     chmod 0444 "$VOT/$n/force_active" "$VOT/$n/force_val" 2>/dev/null
     read_val "$VOT/$n/force_val"
     [ "$_rv" = "$v" ] || rc=1
@@ -292,6 +303,31 @@ set_disable_node() {
     [ "$_rv" = "$expect_act" ] || rc=1
     conf_lock_release
     return $rc
+}
+
+# Sync optional ColorOS PLC force-buck votable (PLC_FORCE_BUCK, cross C15-C17).
+# Only affects system bypass charging (read solely in oplus_plc_protocol_enable); never alters normal charging.
+sync_plc_force_buck() {
+    local en=${1:-0}
+    [ "$DRY_RUN" = "1" ] && return 0
+    [ -e "$VOT/PLC_FORCE_BUCK/force_active" ] && [ -e "$VOT/PLC_FORCE_BUCK/force_val" ] || return 0
+    if [ "$en" = "1" ]; then
+        set_disable_node PLC_FORCE_BUCK 1
+    else
+        set_disable_node PLC_FORCE_BUCK 0
+    fi
+}
+
+plc_force_buck_clear() {
+    sync_plc_force_buck 0
+}
+
+plc_force_buck_active() {
+    local fa="" fv=""
+    [ -r "$VOT/PLC_FORCE_BUCK/force_active" ] && [ -r "$VOT/PLC_FORCE_BUCK/force_val" ] || return 1
+    read_val "$VOT/PLC_FORCE_BUCK/force_active"; fa=$_rv
+    read_val "$VOT/PLC_FORCE_BUCK/force_val"; fv=$_rv
+    [ "$fa" = "1" ] && [ "$fv" = "1" ]
 }
 
 mmi_restore() {
@@ -312,15 +348,20 @@ mmi_restore() {
 # so neither in-place upgrades nor external overrides leave stock charging blocked.
 # Optional $1="keep_chg_disable": skip clearing CHG_DISABLE (preserve FAILSAFE latch).
 clear_all_forces() {
-    local mode=${1:-} v _locked=0
+    local mode=${1:-} v _locked=0 _fa="" _fv=""
     [ "$DRY_RUN" = "1" ] && return 0
     conf_lock_acquire && _locked=1
     for v in $VOT_NODES $STOCK_HANDOVER_NODES; do
         [ "$mode" = "keep_chg_disable" ] && [ "$v" = "CHG_DISABLE" ] && continue
         if [ -e "$VOT/$v/force_val" ] || [ -e "$VOT/$v/force_active" ]; then
+            read_val "$VOT/$v/force_active"; _fa=$_rv
+            read_val "$VOT/$v/force_val"; _fv=$_rv
+            if [ "$_fa" = "0" ] && [ "$_fv" = "0" ]; then
+                continue
+            fi
             chmod 0644 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
-            echo 0 > "$VOT/$v/force_active" 2>/dev/null
-            echo 0 > "$VOT/$v/force_val" 2>/dev/null
+            [ "$_fa" != "0" ] && echo 0 > "$VOT/$v/force_active" 2>/dev/null
+            [ "$_fv" != "0" ] && echo 0 > "$VOT/$v/force_val" 2>/dev/null
             chmod 0444 "$VOT/$v/force_active" "$VOT/$v/force_val" 2>/dev/null
         fi
     done
@@ -540,6 +581,7 @@ conf_set_defaults() {
     DERATE_FLOOR_MA=910
     SHELL_TEMP_INJECT=0
     SHELL_TEMP_INJECT_VAL=360
+    BYPASS_FORCE_BUCK=0
     ENGAGE_MAX_TEMP=500
     ENGAGE_RESUME_TEMP=480
     UFCS_ENABLE=1
@@ -589,7 +631,7 @@ conf_set_var() {
     _conf_err_code=""
     _conf_err_detail=""
     case "$k" in
-        UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE|SHELL_TEMP_INJECT)
+        UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE|SHELL_TEMP_INJECT|BYPASS_FORCE_BUCK)
             case "$v" in
                 0) eval "$k=0"; return 0 ;;
                 1) eval "$k=1"; return 0 ;;
@@ -627,6 +669,7 @@ conf_parse_file() {
     if [ "$DERATE_FLOOR_MA" -lt 300 ] || [ "$DERATE_FLOOR_MA" -gt 2000 ]; then DERATE_FLOOR_MA=910; fi
     case "$SHELL_TEMP_INJECT" in 0|1) ;; *) SHELL_TEMP_INJECT=0 ;; esac
     if [ "$SHELL_TEMP_INJECT_VAL" -lt 350 ] || [ "$SHELL_TEMP_INJECT_VAL" -gt 450 ]; then SHELL_TEMP_INJECT_VAL=360; fi
+    case "$BYPASS_FORCE_BUCK" in 0|1) ;; *) BYPASS_FORCE_BUCK=0 ;; esac
 
     [ "$ENGAGE_MAX_TEMP" -gt 500 ] && ENGAGE_MAX_TEMP=500
     [ "$ENGAGE_MAX_TEMP" -lt 350 ] && ENGAGE_MAX_TEMP=500
@@ -721,6 +764,10 @@ conf_validate_vars() {
     case "$SHELL_TEMP_INJECT" in
         0|1) ;;
         *) _conf_err_code=invalid_value; _conf_err_detail=SHELL_TEMP_INJECT; return 1 ;;
+    esac
+    case "$BYPASS_FORCE_BUCK" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=BYPASS_FORCE_BUCK; return 1 ;;
     esac
 
     if ! is_num "$THERMAL_TARGET" || [ "$THERMAL_TARGET" -lt 300 ] || [ "$THERMAL_TARGET" -gt 500 ]; then
@@ -990,6 +1037,11 @@ FAILSAFE_HOLD_TICKS=3
 # 规避高目标温下壳温高出电芯 1~2°C 撞破 50°C WARM 门槛掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。
 # SHELL_TEMP_INJECT=0
 # SHELL_TEMP_INJECT_VAL=360  # 注入壳温（0.1°C；360=36.0°C；范围 350..450）
+
+# ---- 系统旁路供电增强（可选，默认关闭；仅影响 ColorOS 旁路充电，不影响正常快充）----
+# 1=向 PLC_FORCE_BUCK 投票强制旁路走 5V Buck 0W 真断充（避免三方 UFCS/PPS 在 <=95% 电量走 CP 策略继续慢充）；
+# 代价：旁路期间输入功率上限约 5V/2A(10W)，高负载游戏可能小幅掉电。
+# BYPASS_FORCE_BUCK=0
 
 # ---- 50°C 高温退回原厂（滞回窗口；单位 0.1°C）----
 # ENGAGE_MAX_TEMP=500

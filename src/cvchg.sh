@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# cvchg.sh v1.24.4 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
+# cvchg.sh v1.24.5 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
 #   - 接管协议：UFCS(15) / PPS(8) 恒压控流 + 滑动窗口闭环温控；SVOOC(14) 旁路交还原厂。
 #   - 系统旁路让渡：检测到 ColorOS 旁路充电（/sys/class/oplus_chg/common/plc status=3/4）时，
 #     立即释放全部强控节点/钩子/壳温注入交还原厂，避免 force_active 覆盖 PLC_VOTER；退出旁路后防抖恢复。
@@ -120,6 +120,7 @@ last_chgtype=0
 ufcs_last=""
 vooc_last=""
 pps_last=""
+bypass_buck_last=""
 fv_last=""
 gauge_last=""
 ladder_mv_last=""
@@ -625,6 +626,7 @@ update_gauge_freshness() {
 }
 apply_protocol_switches() {
     sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
+    sync_plc_force_buck "$BYPASS_FORCE_BUCK" || true
 }
 restore_vooc_temp_disable() {
     if [ "$vooc_temp_disabled" = "1" ]; then
@@ -1309,13 +1311,14 @@ load_conf
 ufcs_last=$UFCS_ENABLE
 vooc_last=$VOOC_ENABLE
 pps_last=$PPS_ENABLE
+bypass_buck_last=$BYPASS_FORCE_BUCK
 fv_last=$FV_TARGET
 gauge_last=$GAUGE_RATE
 if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "cvchg v1.24.4 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "cvchg v1.24.5 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE bypass_buck=$BYPASS_FORCE_BUCK ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""
@@ -1335,6 +1338,7 @@ if [ "$_ht_active" = "0" ]; then
         ht_hold_set
     fi
     release_all
+    plc_force_buck_clear || true
     log "STARTUP_HIGH_TEMP_HOLD temp=${_init_temp:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP -> stock (protocol switches deferred)"
 elif ht_hold_exists; then
     ht_hold_clear
@@ -1342,7 +1346,13 @@ elif ht_hold_exists; then
     log "HIGH_TEMP_RESUME_STARTUP temp=${_init_temp:-NA} <= $ENGAGE_RESUME_TEMP ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE"
 else
     release_and_sync_proto
-    log "PROTO_SWITCHES ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE (replug required after change)"
+    log "PROTO_SWITCHES ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE bypass_buck=$BYPASS_FORCE_BUCK (replug required after proto change)"
+fi
+if [ "$high_temp_hold" = "0" ] && plc_bypass_active; then
+    plc_hold=1
+    plc_clear_hits=0
+    plc_timeout_hits=0
+    log "STARTUP_PLC_BYPASS_HOLD status=${_plc_status:-NA} -> defer engage to stock"
 fi
 # now_ms 差值单调性自检（兼容开机 >24.85 天 32 位回绕，绝不做绝对值 >0 判断）
 _now1=$(now_ms)
@@ -1373,6 +1383,15 @@ while true; do
             log "PROTO_SWITCHES changed ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE -> replug required"
         else
             log "PROTO_SWITCHES changed ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE during high_temp_hold (deferred)"
+        fi
+    fi
+    if [ "$BYPASS_FORCE_BUCK" != "$bypass_buck_last" ]; then
+        bypass_buck_last=$BYPASS_FORCE_BUCK
+        if [ "$high_temp_hold" = "0" ]; then
+            sync_plc_force_buck "$BYPASS_FORCE_BUCK" || true
+            log "BYPASS_FORCE_BUCK=$BYPASS_FORCE_BUCK hot-applied"
+        else
+            log "BYPASS_FORCE_BUCK=$BYPASS_FORCE_BUCK changed during high_temp_hold (deferred)"
         fi
     fi
     if [ "$FV_TARGET" != "$fv_last" ]; then
@@ -1605,12 +1624,14 @@ while true; do
                 csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_HOLD"
             }
             release_all
+            plc_force_buck_clear || true
             ht_hold_set
             high_temp_logged=1
         elif ! ht_hold_exists; then
             log "HIGH_TEMP_HOLD temp=$g_temp >= $ENGAGE_MAX_TEMP -> wait <= $ENGAGE_RESUME_TEMP (re-hold)"
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,HIGH_TEMP_HOLD"
             release_all
+            plc_force_buck_clear || true
             ht_hold_set
         else
             clear_kernel_hooks

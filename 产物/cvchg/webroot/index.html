@@ -303,6 +303,25 @@
       <section class="miuix-card">
         <div class="card-head">
           <div>
+            <h2>系统旁路供电增强</h2>
+            <p>开启系统/游戏助手旁路充电时模块会自动释放强控交还原厂；若三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略继续慢充（~850 mA），可开启强制 Buck 立即 0W 断充</p>
+          </div>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <div class="row-title-line">
+              <b>旁路强制 Buck 0W (BYPASS_FORCE_BUCK)</b>
+              <small class="node-pill" id="bypassBuckPill">—</small>
+            </div>
+            <span id="bypassBuckHint">默认关闭；仅影响系统旁路模式（不改正常快充），开启后旁路直切 5V Buck 断充（输入约 10W，重负载游戏可能小幅掉电；下次/重开旁路生效）</span>
+          </div>
+          <button class="miuix-switch" id="bypassBuckSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
+        </div>
+      </section>
+
+      <section class="miuix-card">
+        <div class="card-head">
+          <div>
             <h2>高温退回原厂 (滞回保护)</h2>
             <p>达到上限即清零节点并关闭内核钩子，完全交还原厂接管</p>
           </div>

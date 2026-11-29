@@ -167,6 +167,7 @@ apply_protocol_modes() {
         echo "[$(log_ts)] ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1" >> "$LOG"
     fi
     sync_protocol_disables "$UFCS_ENABLE" "$VOOC_ENABLE" "$PPS_ENABLE"
+    sync_plc_force_buck "$BYPASS_FORCE_BUCK" || true
 }
 
 service_sync_lifecycle() {
@@ -181,6 +182,7 @@ service_sync_lifecycle() {
             ht_hold_set
         fi
         service_clear_hooks
+        plc_force_buck_clear || true
         clear_all_forces
         return 1
     fi
@@ -267,6 +269,7 @@ _boot_bt=""
 read_batt_temp && _boot_bt=$_batt_temp
 if ht_hold_is_active "$_boot_bt" "$ENGAGE_MAX_TEMP" "$ENGAGE_RESUME_TEMP"; then
     ht_hold_set
+    plc_force_buck_clear || true
     clear_all_forces
     echo "[$(log_ts)] HIGH_TEMP_BOOT_HOLD temp=${_boot_bt:-NA} max=$ENGAGE_MAX_TEMP resume=$ENGAGE_RESUME_TEMP" >> "$LOG"
 else
@@ -282,7 +285,7 @@ else
     if ! cvchg_is_running; then
         clear_all_forces
         apply_protocol_modes
-        echo "[$(log_ts)] pre-wait protocol mode applied (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE)" >> "$LOG"
+        echo "[$(log_ts)] pre-wait protocol mode applied (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE BYPASS_FORCE_BUCK=$BYPASS_FORCE_BUCK)" >> "$LOG"
     fi
 fi
 
@@ -324,7 +327,7 @@ while true; do
         continue
     fi
     if service_sync_lifecycle 1; then
-        echo "[$(log_ts)] pre-start clear forces + protocol mode (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE)" >> "$LOG"
+        echo "[$(log_ts)] pre-start clear forces + protocol mode (UFCS_ENABLE=$UFCS_ENABLE VOOC_ENABLE=$VOOC_ENABLE PPS_ENABLE=$PPS_ENABLE BYPASS_FORCE_BUCK=$BYPASS_FORCE_BUCK)" >> "$LOG"
     else
         echo "[$(log_ts)] pre-start high-temp hold -> keep stock (forces released)" >> "$LOG"
     fi

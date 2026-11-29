@@ -45,6 +45,7 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
     un_clear_hooks
     un_rmmod_cvchg || true
     clear_all_forces
+    command -v plc_force_buck_clear >/dev/null 2>&1 && plc_force_buck_clear
     ht_hold_clear
 else
     pids=$( { ps -A -o pid,cmdline 2>/dev/null || ps -A -o pid,args 2>/dev/null; } | awk -v md="$MODDIR" '
@@ -60,7 +61,7 @@ else
     un_clear_hooks
     un_rmmod_cvchg || true
     VOT_NODES="UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
-    STOCK_HANDOVER_NODES="VOOC_CURR WIRED_FCC WIRED_ICL"
+    STOCK_HANDOVER_NODES="VOOC_CURR WIRED_FCC WIRED_ICL PLC_FORCE_BUCK"
     for v in $VOT_NODES $STOCK_HANDOVER_NODES; do
         if [ -e "/proc/oplus-votable/$v/force_val" ] || [ -e "/proc/oplus-votable/$v/force_active" ]; then
             chmod 0644 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null

@@ -16,12 +16,13 @@ if [ -f "$MODDIR/lib/common.sh" ]; then
     # 先清理软重启/异常重启残留的旧实例，避免下方清锁后与残留 service.sh 并发双开
     command -v kill_module_procs >/dev/null 2>&1 && kill_module_procs all "$MODDIR"
     clear_all_forces
+    command -v plc_force_buck_clear >/dev/null 2>&1 && plc_force_buck_clear
     command -v clear_kernel_hooks >/dev/null 2>&1 && clear_kernel_hooks
     command -v shell_temp_inject_clear >/dev/null 2>&1 && shell_temp_inject_clear
     ht_hold_clear
 else
     VOT_NODES="UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE"
-    STOCK_HANDOVER_NODES="VOOC_CURR WIRED_FCC WIRED_ICL"
+    STOCK_HANDOVER_NODES="VOOC_CURR WIRED_FCC WIRED_ICL PLC_FORCE_BUCK"
     for v in $VOT_NODES $STOCK_HANDOVER_NODES; do
         if [ -e "/proc/oplus-votable/$v/force_val" ] || [ -e "/proc/oplus-votable/$v/force_active" ]; then
             chmod 0644 /proc/oplus-votable/$v/force_active /proc/oplus-votable/$v/force_val 2>/dev/null

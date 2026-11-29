@@ -639,6 +639,7 @@
     d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
     d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
+    d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
     var isBypass = d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1";
 
@@ -740,12 +741,39 @@
       } else if (shInjOn && isHt) {
         shEl.classList.add("warn");
         shEl.textContent = "高温已还原";
+      } else if (shInjOn && isBypass) {
+        shEl.classList.add("warn");
+        shEl.textContent = "旁路已还原";
       } else if (shInjOn) {
         shEl.classList.add("offline");
         shEl.textContent = "待插电启用";
       } else {
         shEl.classList.add("offline");
         shEl.textContent = "未启用";
+      }
+    }
+    var bbOn = d.CFG_BYPASS_FORCE_BUCK === "1";
+    var bbNodeOk = d.PLC_FORCE_BUCK_NODE_OK !== "0";
+    setSwitch("bypassBuckSwitch", bbOn);
+    if ($("bypassBuckSwitch")) $("bypassBuckSwitch").disabled = !bbNodeOk;
+    if ($("bypassBuckPill")) {
+      var bbEl = $("bypassBuckPill");
+      bbEl.className = "node-pill";
+      if (!bbNodeOk) {
+        bbEl.classList.add("offline");
+        bbEl.textContent = "节点不可用";
+      } else if (d.PLC_FORCE_BUCK_ACTIVE === "1") {
+        bbEl.classList.add("ok");
+        bbEl.textContent = isBypass ? "旁路 Buck 生效" : "内核已就绪";
+      } else if (bbOn && isHt) {
+        bbEl.classList.add("warn");
+        bbEl.textContent = "高温已还原";
+      } else if (bbOn) {
+        bbEl.classList.add("offline");
+        bbEl.textContent = "待服务同步";
+      } else {
+        bbEl.classList.add("offline");
+        bbEl.textContent = "未启用";
       }
     }
     $("ufcsSwitch").disabled = false;
@@ -2214,6 +2242,25 @@
           onRollback: function () {
             if (state.status) state.status.CFG_SHELL_TEMP_INJECT = prevVal;
             setSwitch("shellInjectSwitch", prevVal === "1");
+          }
+        });
+      });
+    });
+
+    onEl("bypassBuckSwitch", "click", function () {
+      enqueueMutation(async function () {
+        if (!state.status || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
+        var prevVal = state.status.CFG_BYPASS_FORCE_BUCK === "1" ? "1" : "0";
+        var next = prevVal === "1" ? "0" : "1";
+        setSwitch("bypassBuckSwitch", next === "1");
+        state.status.CFG_BYPASS_FORCE_BUCK = next;
+        await applyConfPairs(["BYPASS_FORCE_BUCK=" + next], {
+          quiet: true,
+          revertOnFail: true,
+          keepDirty: true,
+          onRollback: function () {
+            if (state.status) state.status.CFG_BYPASS_FORCE_BUCK = prevVal;
+            setSwitch("bypassBuckSwitch", prevVal === "1");
           }
         });
       });

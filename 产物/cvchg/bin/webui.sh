@@ -450,22 +450,29 @@ EOF
     echo "VOOC_DIS_VAL=$vooc_dis_val"
     echo "PPS_DIS_ACTIVE=$pps_dis_act"
     echo "PPS_DIS_VAL=$pps_dis_val"
-    local sh_inj_ok=0 sh_inj_act=0
+    local sh_inj_ok=0 sh_inj_act=0 plc_buck_ok=0 plc_buck_act=0
     if find_shell_back_tz && [ -w "$_SHELL_BACK_TZ/emul_temp" ]; then
         sh_inj_ok=1
     fi
     shell_temp_inject_active && sh_inj_act=1
+    if [ -e "$VOT/PLC_FORCE_BUCK/force_active" ] && [ -e "$VOT/PLC_FORCE_BUCK/force_val" ]; then
+        plc_buck_ok=1
+    fi
+    plc_force_buck_active && plc_buck_act=1
 
     echo "LAST_TARGET_MA=${last_target:-0}"
     echo "TIMER_COUNT=${timer_count:-0}"
     echo "DROP_COUNT=${st_drop_count:-0}"
     echo "SHELL_INJECT_NODE_OK=$sh_inj_ok"
     echo "SHELL_INJECT_ACTIVE=$sh_inj_act"
+    echo "PLC_FORCE_BUCK_NODE_OK=$plc_buck_ok"
+    echo "PLC_FORCE_BUCK_ACTIVE=$plc_buck_act"
 
     echo "CFG_THERMAL_TARGET=$THERMAL_TARGET"
     echo "CFG_DERATE_FLOOR_MA=$DERATE_FLOOR_MA"
     echo "CFG_SHELL_TEMP_INJECT=$SHELL_TEMP_INJECT"
     echo "CFG_SHELL_TEMP_INJECT_VAL=$SHELL_TEMP_INJECT_VAL"
+    echo "CFG_BYPASS_FORCE_BUCK=$BYPASS_FORCE_BUCK"
     echo "CFG_ENGAGE_MAX_TEMP=$ENGAGE_MAX_TEMP"
     echo "CFG_ENGAGE_RESUME_TEMP=$ENGAGE_RESUME_TEMP"
     echo "CFG_UFCS_ENABLE=$UFCS_ENABLE"
@@ -697,7 +704,7 @@ cmd_set_conf() {
     webui_lock_acquire || { printf 'RESULT=err\nCODE=lock_busy\nERR=lock_busy\n'; return 1; }
 
     conf_parse_file "$CONF"
-    local old_ufcs=$UFCS_ENABLE old_vooc=$VOOC_ENABLE old_pps=$PPS_ENABLE
+    local old_ufcs=$UFCS_ENABLE old_vooc=$VOOC_ENABLE old_pps=$PPS_ENABLE old_bypass_buck=$BYPASS_FORCE_BUCK
     local replug=0 deferred_ht=0 term_active=0 ht_active=0 ht_hold=0
     local SVC_PID=0 ZW_PID=0 CW_PID=0
     local arg k v
@@ -753,6 +760,14 @@ cmd_set_conf() {
         [ "$_rv" = "1" ] && replug=1
     fi
 
+    if [ "$BYPASS_FORCE_BUCK" != "$old_bypass_buck" ]; then
+        if [ "$ht_hold" = "1" ]; then
+            deferred_ht=1
+        elif [ "$ZW_PID" = "0" ]; then
+            sync_plc_force_buck "$BYPASS_FORCE_BUCK" || true
+        fi
+    fi
+
     if [ "$SHELL_TEMP_INJECT" = "0" ] && [ "$ZW_PID" = "0" ]; then
         shell_temp_inject_clear
     fi
@@ -783,6 +798,7 @@ cmd_reset_conf() {
         deferred_ht=1
     elif [ "$ZW_PID" = "0" ]; then
         sync_protocol_disables 1 1 1
+        plc_force_buck_clear || true
         deferred_ht=0
     else
         deferred_ht=0
@@ -801,6 +817,7 @@ cmd_reset_conf() {
 stop_services_only() {
     kill_module_procs all "$MODDIR"
     clear_all_forces
+    plc_force_buck_clear || true
 }
 
 cmd_stop_and_clear() {
@@ -822,6 +839,7 @@ cmd_clear_forces() {
         return 1
     fi
     clear_all_forces
+    plc_force_buck_clear || true
     printf 'RESULT=ok\nCODE=ok\n'
 }
 

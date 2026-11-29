@@ -1,6 +1,6 @@
 # 一加 13（PJZ110）多协议恒压充电控制模块 `cvchg`
 
-适用设备：一加 13（`PJZ110` / ColorOS C15–C17 / KernelSU & Magisk），当前版本 `v1.24.4`（`versionCode=89`）。
+适用设备：一加 13（`PJZ110` / ColorOS C15–C17 / KernelSU & Magisk），当前版本 `v1.24.5`（`versionCode=90`）。
 
 不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`**，在运行期接管 **UFCS（`15`）与 PPS（`8`）**；**SVOOC（`14`）与 PD（`6`）旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 50.0°C` 高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 
@@ -20,7 +20,7 @@
 │   └── build.sh                唯一编译与打包入口
 ├── 产物/
 │   ├── cvchg/                  KernelSU / Magisk 模块根目录
-│   │   ├── module.prop         模块元信息（v1.24.4 / versionCode=89）
+│   │   ├── module.prop         模块元信息（v1.24.5 / versionCode=90）
 │   │   ├── customize.sh        安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 │   │   ├── service.sh          开机自启守护（进程表+锁双防双开、日志轮转、charger_wait -> cvchg.sh）
 │   │   ├── post-fs-data.sh     启动早期清理残留实例、强控节点、锁与瞬态状态文件
