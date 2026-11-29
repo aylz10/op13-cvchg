@@ -1,7 +1,7 @@
 id=cvchg
 name=恒压充电控制
-version=v1.24.3
-versionCode=88
+version=v1.24.4
+versionCode=89
 author=枫落1911
 description=UFCS、PPS自适应功率恒压充电加速，智能温控，充电协议控制，充电曲线记录
 updateJson=

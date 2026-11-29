@@ -40,6 +40,7 @@
     bus_drop:     { text: "掉 5V 释放", cls: "warn" },
     drop_latched: { text: "掉 5V 熔断", cls: "warn" },
     high_temp:    { text: "高温交还原厂", cls: "warn" },
+    bypass:       { text: "系统旁路供电", cls: "warn" },
     unsupported:  { text: "协议旁路", cls: "offline" },
     no_cap:       { text: "功率未知旁路", cls: "offline" },
     failsafe:     { text: "FAILSAFE 锁存", cls: "danger" },
@@ -560,6 +561,7 @@
   function renderNotices(d) {
     var hasK = hasKsu();
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
+    var isBypass = d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1";
     var key = [
       hasK ? 1 : 0,
       d.MOD_DISABLED || "",
@@ -571,6 +573,7 @@
       d.CFG_LADDER_HOOK_ENABLE || "",
       d.CTL_PHASE || "",
       d.HT_HOLD || "",
+      d.PLC_BYPASS || "",
       d.ZW_PID || "",
       d.CFG_UFCS_ENABLE || "",
       d.CFG_VOOC_ENABLE || "",
@@ -607,6 +610,9 @@
       var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
       addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭内核钩子，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
     }
+    if (isBypass) {
+      addNotice("warn", "检测到系统旁路充电（PLC）已开启，强控节点与内核钩子已自动释放交还原厂；关闭旁路供电后自动恢复接管。");
+    }
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
       addNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
@@ -634,6 +640,7 @@
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
     d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
+    var isBypass = d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1";
 
     state.status = d;
     $("verText").textContent = d.MOD_VERSION || "—";
@@ -662,6 +669,8 @@
       $("hookChip").textContent = "钩子 未加载";
     } else if (isHt) {
       $("hookChip").textContent = "钩子 高温退回";
+    } else if (isBypass) {
+      $("hookChip").textContent = "钩子 旁路让渡";
     } else {
       var activeHooks = [];
       if (d.WARM_HOOK === "1") activeHooks.push("WARM");

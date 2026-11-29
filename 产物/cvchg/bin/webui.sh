@@ -209,7 +209,7 @@ cmd_status() {
     local th_t="" th_pred="" th_ith="" _th_rest=""
     local st_loaded=0 st_phase="" st_engaged=0 st_cv_only=0 st_target_ma="" st_ceiling_ma="" st_thermal_pred="" st_timer_count="" st_drop_count=0
     local ufcs_dis_act=0 ufcs_dis_val=0 vooc_dis_act=0 vooc_dis_val=0 pps_dis_act=0 pps_dis_val=0
-    local latest_csv="" csv_info="" last_target=0 last_note="" timer_count=0 ctl_phase="idle" term_active=0 ht_active=0 ht_hold=0
+    local latest_csv="" csv_info="" last_target=0 last_note="" timer_count=0 ctl_phase="idle" term_active=0 ht_active=0 ht_hold=0 plc_active=0 plc_status=""
 
     if [ -f "$PROP" ]; then
         while IFS='=' read -r k v || [ -n "$k" ]; do
@@ -324,6 +324,13 @@ EOF
         ht_hold_status && ht_hold=1
     fi
 
+    plc_active=0
+    plc_status=""
+    if plc_bypass_active; then
+        plc_active=1
+    fi
+    plc_status=${_plc_status:-}
+
     if [ "$SVC_PID" = "0" ] && [ "$ZW_PID" = "0" ]; then
         ctl_phase="stopped"
     elif [ "$CW_PID" != "0" ] && [ "$ZW_PID" = "0" ]; then
@@ -333,6 +340,7 @@ EOF
             case "$st_phase" in
                 failsafe)     ctl_phase="failsafe" ;;
                 high_temp)    ctl_phase="high_temp" ;;
+                bypass)       ctl_phase="bypass" ;;
                 done_full)    ctl_phase="terminated" ;;
                 drop_latched) ctl_phase="drop_latched" ;;
                 cv_only)      ctl_phase="cv_only" ;;
@@ -348,6 +356,8 @@ EOF
                 *)
                     if [ "$ht_hold" = "1" ]; then
                         ctl_phase="high_temp"
+                    elif [ "$plc_active" = "1" ]; then
+                        ctl_phase="bypass"
                     else
                         case "$chgtype" in
                             8|15)
@@ -368,6 +378,8 @@ EOF
                 *)
                     if [ "$ht_active" = "1" ] || [ "$ht_hold" = "1" ]; then
                         ctl_phase="high_temp"
+                    elif [ "$plc_active" = "1" ]; then
+                        ctl_phase="bypass"
                     else
                         case "$last_note" in
                             HARD_RED*) ctl_phase="hard_red" ;;
@@ -404,6 +416,8 @@ EOF
     echo "CW_PID=$CW_PID"
     echo "CTL_PHASE=$ctl_phase"
     echo "HT_HOLD=$ht_hold"
+    echo "PLC_BYPASS=$plc_active"
+    echo "PLC_STATUS=${plc_status:-}"
     echo "HOOK_LOADED=$hook_ld"
     echo "FULL_HOOK=$hook_full"
     echo "LADDER_HOOK=$hook_ladder"

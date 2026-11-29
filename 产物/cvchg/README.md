@@ -1,6 +1,6 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v1.24.3`（`versionCode=88`）
+- **当前版本**：`v1.24.4`（`versionCode=89`）
 - **适用环境**：一加 13（`PJZ110` / KernelSU & Magisk）
 - **工作原理**：用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 轻量辅助模块 `cvchg.ko`，不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
@@ -12,6 +12,7 @@
    - **UFCS（`charge_type=15`）**：默认目标 `SETPOINT=4560 mV`、`FV_TARGET=4560 mV`；接入高压门限 `6500 mV`（与 `BUS_DROP < 6000 mV` 保持 500 mV 滞回）。电流上限由 `min(adapter_power, cpa_power)`、11V 单调查表、`ADAPTER_IMAX_VOTER` 与 `CAP_MAX`（默认 `13700`）共同收敛：按充电器实际协商功率自适应，最高可达 `13636 mA`。
    - **PPS（`charge_type=8`）**：默认目标 `PPS_SETPOINT=4550 mV`（相对 `FAILSAFE=4575 mV` 预留 25 mV 裕量），上限 `min(CAP_MAX, PPS_CAP_MAX=5000 mA)`。三方 PPS 阶梯曲线原厂末档为 `4500 mV`，默认开启 `LADDER_HOOK_ENABLE=1` 后由 `cvchg.ko` 将末档 `target_vbat` 抬高到 `eff_setpoint + LADDER_MV_MARGIN`（默认 `+15 mV` → `4565 mV`），避免 4500 mV 提前退出；同时针对三方 PPS `±40 mV` 慢速步进特性启用跟流包络、停升区预刹车与 5s 慢刷自适应降级，彻底消除目标电流虚高过冲。若手动关闭 `LADDER_HOOK_ENABLE=0`，`PPS_SETPOINT` 必须 `<= 4490 mV`（WebUI 关闭开关时会弹窗确认同步降压到 `4480 mV`）。
    - **SVOOC（`14`）/ PD（`6`）/ 未知功率**：主控直接旁路交还原厂，不写入 `VOOC_CURR` / `WIRED_FCC` / `WIRED_ICL`。
+   - **系统旁路充电（ColorOS PLC）自动让渡**：主控实时监测 `/sys/class/oplus_chg/common/plc`（缺节点时回退检查 `WIRED_CHARGING_DISABLE` 的 `PLC_VOTER`）；一旦检测到系统/游戏助手开启旁路供电（`status=3 enable` 或 `4 wait`），立即释放全部强控 votable（避免 `force_active=1` 覆盖内核 `PLC_VOTER`）、关闭 4 个内核钩子并还原壳温注入，完整交还原厂；内置 180s Watchdog（`status=5 timeout -> 3`）续期防抖，关闭旁路后连续确证退出即平滑恢复接管。
    - **三协议开关（`UFCS_ENABLE` / `VOOC_ENABLE` / `PPS_ENABLE`）**：对应控制 `{UFCS,VOOC,PPS}_DISABLE` 节点，切换后需**物理重新拔插充电器**生效；三者禁止同时关闭（前后端均拦截，运行期兜底恢复 `PPS_ENABLE=1`）。
 
 2. **闭环预测温控与 50°C 高温退回原厂**
@@ -39,7 +40,7 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v1.24.3 / versionCode=88）
+├── module.prop         # 模块元信息（v1.24.4 / versionCode=89）
 ├── customize.sh        # 安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 ├── service.sh          # 开机自启守护（进程表+锁双防双开、日志轮转、charger_wait -> cvchg.sh）
 ├── post-fs-data.sh     # 启动早期清理残留实例、强控节点、锁与瞬态状态文件
@@ -112,7 +113,7 @@ cvchg/
 
 ## 安装、日志与 WebUI 操作
 
-1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.24.3.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
+1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.24.4.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
 2. **日志与历史记录**：
    - 运行日志：`/data/adb/modules/cvchg/logs/cvchg.log`（超过 512KB 自动轮转，固定保留 3 份：`cvchg.log`、`.1`、`.2`）。
    - 会话记录：`logs/cvchg-run-<epoch>.csv`（历史会话自动压缩为 `.csv.gz` 并**永久保留**，不会自动删除；可在 WebUI 总览卡片、会话列表或详情弹窗中手动删除，正在写入的当前会话受保护禁止误删）。
@@ -124,6 +125,8 @@ cvchg/
 
 ## 近期版本演进
 
+- **`v1.24.4`（`versionCode=89`）**：修复 UFCS / PPS 接管期强锁 `UFCS_CURR` / `PPS_CURR`（`force_active=1`）覆盖内核 `PLC_VOTER` 导致 ColorOS 系统自带/游戏助手旁路充电失效的问题——① `lib/common.sh` 新增零 fork `/sys/class/oplus_chg/common/plc` 读取与 `WIRED_CHARGING_DISABLE/PLC_VOTER` 回退检测，并优化 `mmi_restore()` 仅在非 `1` 时写入以减少冗余内核 `MmiChgInfo` 上报；② `cvchg.sh` 在 `FAILSAFE` / 高温保护之后、钩子同步与 `ENGAGE` / `TIMER_RESET` / `BUS_DROP` 之前新增 `plc_hold` 旁路让渡状态机（检测到 `status=3/4` 立即释放全部强控节点/钩子/壳温注入交还原厂，兼容 180s Watchdog `status=5 -> 3` 续期防抖，退出旁路后平滑恢复接管）；③ WebUI（`webui.sh` / `app.js`）补齐 `bypass` 状态徽标、钩子让渡提示与横幅通知。
+- **`v1.24.3`（`versionCode=88`）**：新增跨 C15–C17 零硬编码 `pdo_hook`（UFCS ADSP `ufcs_power_ready` 超时竞态自愈）与用户态 50 mA 量化去重；修复多 `service.sh` 并发实例互相清票导致掉 5V；新增可选 `shell_back` 壳温注入开关与 WebUI 控制卡片。
 - **`v1.24.2`（`versionCode=87`）**：基于 `oplus_chg_v2.ko` 反汇编与控制闭环独立审计完成 5 项深层加固——① 修复 5s 慢刷模式及正常 1s 刷新下 `KD` 负导数按短 `dt_ms` 放大 5 倍压死 `coarse_step=150` 以及 `gauge_stale` 与内核 `±200 mA` 调压死区互锁的缺陷（按真实 `gauge_dt_ms` 计算斜率、死区内放行受包络约束的小步细调、慢刷低压包络收紧至 `+300 mA` 并前置停升区预刹车优先级）；② 修复三方 PPS `FAILSAFE` 首拍直降 `910 mA` 触发内核 `now_curr != target_curr` 门控阻塞 `-100 mV` 快降长达 3.5s 的问题（改为首拍/新鲜帧相对实测电流逐级降 `600 mA`，1s 内追平解锁快降且避免高 SOC 砸死 910mA）；③ 极端过压零延迟瞬锁阈值收紧至 `min(FAILSAFE+25, 4610)`（默认 `4600 mV`，对齐一加 13 原厂 `sw/hw_vbat=4600/4610`）；④ 阶梯末档 `LADDER_MV` 增加 `<= FAILSAFE-5` 钳位（默认 UFCS 回归 `4570 mV` 对齐原厂零冗余改写、PPS 维持 `4565 mV`）；⑤ 电量计新鲜度追踪移除 `g_vbus_mv` 判据免疫 VBUS ADC 独立抖动，并封堵 `FAILSAFE` 锁存期 `PROTO_LOST` 误清 `CHG_DISABLE` 的边缘漏洞。
 - **`v1.24.1`（`versionCode=86`）**：根治三方 PPS（如倍思 100W 小冰充、酷态科 10u 等）高 SOC / 低温下误触发 `FAILSAFE` 过压锁存问题——新增电量计新鲜度与刷新周期追踪（冻读期禁粗调、5s 退化自动边沿重触发 `GAUGE_UPDATE` 并在无法提速时切入保守钳流模式）；针对内核三方 PPS `±40 mV` 步进与 `±200 mA` 死区加入跟流包络上限、高 SOC 温和起步及停升区快冲预刹车，`EMERG`/`HARD_RED` 先锚定 `min(target, ibat)` 再降流；修复 `FAILSAFE` 0.2s 读同帧旧值 3 次瞬间误锁存 Bug（改为有效新采样 + 时间窗计数，首拍直降跨过 `-100 mV` 快降阈值，极端过压 `>= FAILSAFE+45 mV` 仍瞬锁）及 `FAILSAFE recover` 5V 期盲拉状态漏洞；三方 PPS 默认 `PPS_SETPOINT` 调至 `4550 mV`、`LADDER_MV_MARGIN` 调至 `15 mV` 并前移 PPS 减速区（`-55 / -20 mV`）。
 - **`v1.24.0`（`versionCode=85`）**：`cvchg.ko` 新增跨 C15–C17 运行期 WARM 温区改写 `warm_hook`（UFCS/PPS 固定 `44.0 → 50.0°C`，四重指纹校验、保留 `51°C+` 原厂过温强杀、关钩子/卸载原子恢复），根治 44.5°C `SWITCH_TEMP_RANGE` 与 43°C `BATT_TEMP_VOTER` 锁死 5V；温控外环升级为临界阻尼速度型 PI + 非对称死区 + 电流缩放 + Anti-Windup，允许小幅超调后平滑稳在目标温；`TIMER_RESET` 升级为按需适配器降档检测 + 温控/电流收益准入；移除 `watchdog.sh` 实现未充电 100% 零轮询；WebUI 补齐 `warm_hook` 状态与 `LADDER_MV_MARGIN` 调参、修复 360dp 顶栏折行与 SOH/容量截断并清理冗余状态字段。

@@ -1,7 +1,9 @@
 #!/system/bin/sh
 # =============================================================================
-# cvchg.sh v1.24.2 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
+# cvchg.sh v1.24.4 — 一加13 PJZ110 非 SVOOC 多协议用户态恒压控制器
 #   - 接管协议：UFCS(15) / PPS(8) 恒压控流 + 滑动窗口闭环温控；SVOOC(14) 旁路交还原厂。
+#   - 系统旁路让渡：检测到 ColorOS 旁路充电（/sys/class/oplus_chg/common/plc status=3/4）时，
+#     立即释放全部强控节点/钩子/壳温注入交还原厂，避免 force_active 覆盖 PLC_VOTER；退出旁路后防抖恢复。
 #   - 控制节点：UFCS_CURR / PPS_CURR（外加 COOL_DOWN/FV_MAX/GAUGE_UPDATE/UFCS_DISABLE/VOOC_DISABLE/PPS_DISABLE/CHG_DISABLE）
 #   - 清理节点：9 个模块活动节点 (VOT_NODES) + 3 个原厂交接防御清理节点 (STOCK_HANDOVER_NODES)
 #   - 协议开关：UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE（默认 1，不可全关；变更需拔插生效）。
@@ -124,6 +126,9 @@ ladder_mv_last=""
 proto_safety_logged=0
 high_temp_hold=0
 high_temp_logged=0
+plc_hold=0
+plc_clear_hits=0
+plc_timeout_hits=0
 full_hook_on=0
 ladder_hook_on=0
 warm_hook_on=0
@@ -266,6 +271,8 @@ write_state_file() {
         phase="failsafe"
     elif [ "$high_temp_hold" = "1" ]; then
         phase="high_temp"
+    elif [ "$plc_hold" = "1" ]; then
+        phase="bypass"
     elif [ "$done_full" = "1" ]; then
         phase="done_full"
     elif [ "$engaged" = "1" ]; then
@@ -389,12 +396,12 @@ ladder_health() {
 # 其余任意状态均无条件核对内核参数文件并写 0（原子恢复原厂值）。
 sync_kernel_hooks() {
     local allow=0 warm_allow=0 cur_fh="" cur_lh="" cur_wh="" cur_ph=""
-    if [ "$engaged" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
+    if [ "$engaged" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$plc_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
        && [ "$g_temp" -lt "$FULL_HOOK_MAX_TEMP" ] \
        && { [ "$g_chgtype" = "8" ] || [ "$g_chgtype" = "15" ]; }; then
         allow=1
     fi
-    if [ "$g_online" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
+    if [ "$g_online" = "1" ] && [ "$high_temp_hold" = "0" ] && [ "$plc_hold" = "0" ] && [ "$failsafe_latched" = "0" ] \
        && [ "$done_full" = "0" ] && [ "$g_chgtype" != "14" ] \
        && [ "$g_temp" -lt "$ENGAGE_MAX_TEMP" ] && [ "$g_temp" -lt "$FULL_HOOK_MAX_TEMP" ]; then
         warm_allow=1
@@ -1308,7 +1315,7 @@ if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "cvchg v1.24.2 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "cvchg v1.24.4 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""
@@ -1428,7 +1435,7 @@ while true; do
         read_val "$CVCHG_PARAM_DIR/puc_stat"; _ps=$_rv
         read_val "$CVCHG_PARAM_DIR/warm_stat"; _ws=$_rv
         read_val "$CVCHG_PARAM_DIR/pdo_stat"; _pds=$_rv
-        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on pdo_on=$pdo_hook_on sh_inj=$shell_inject_on type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws] pdo_stat=[$_pds]"
+        log "HEALTH tick hook_on=$ladder_hook_on full_on=$full_hook_on warm_on=$warm_hook_on pdo_on=$pdo_hook_on sh_inj=$shell_inject_on plc=$plc_hold type=$g_chgtype temp=$g_temp soc=$g_soc puc_stat=[$_ps] warm_stat=[$_ws] pdo_stat=[$_pds]"
         ladder_health
     fi
     if [ "$g_online" != "1" ]; then
@@ -1449,6 +1456,21 @@ while true; do
             csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,FAILSAFE_HOLD"
             write_state_file
             sleep 1
+            continue
+        fi
+        if plc_bypass_active; then
+            plc_clear_hits=0
+            plc_timeout_hits=0
+            if [ "$plc_hold" = "0" ] || [ "$engaged" = "1" ]; then
+                log "PLC_BYPASS_HOLD status=${_plc_status:-NA} online=0 type=$g_chgtype -> release to stock"
+                csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLC_BYPASS"
+                release_and_sync_proto
+                plc_hold=1
+            else
+                sync_kernel_hooks
+            fi
+            write_state_file
+            sleep 2
             continue
         fi
         if [ "$engaged" = "1" ]; then
@@ -1628,6 +1650,56 @@ while true; do
             write_state_file
             sleep 5
             continue
+        fi
+    fi
+
+    # ---- 系统旁路充电（ColorOS PLC）让渡：优先交还原厂，避免 force_active 覆盖 PLC_VOTER ----
+    # 优先级位于 FAILSAFE / 高温保护之后、sync_kernel_hooks / ENGAGE / TIMER_RESET / BUS_DROP 之前：
+    #   - status=3(enable) / 4(wait)：立即释放全部强控节点、钩子与壳温注入；
+    #   - status=5(timeout)：ColorOS BypassChargeController 每 180s 触发超时后立即续期回 3，
+    #     若已在 plc_hold 中，容忍最多 3 拍（~6s）等待续期，避免 180s 节点瞬时抢占；
+    #   - 退出旁路（status=0/1/2 等）：连续 2 拍（~4s）确证已退出后才解除让渡恢复接管。
+    if plc_bypass_active; then
+        plc_clear_hits=0
+        plc_timeout_hits=0
+        if [ "$plc_hold" = "0" ] || [ "$engaged" = "1" ]; then
+            log "PLC_BYPASS_HOLD status=${_plc_status:-NA} type=$g_chgtype soc=$g_soc temp=$g_temp vbat=$g_vbat_mv -> release to stock"
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLC_BYPASS"
+            release_and_sync_proto
+            plc_hold=1
+        else
+            sync_kernel_hooks
+        fi
+        write_state_file
+        sleep 2
+        continue
+    elif [ "$plc_hold" = "1" ]; then
+        if [ "${_plc_status:-}" = "5" ]; then
+            plc_clear_hits=0
+            plc_timeout_hits=$((plc_timeout_hits + 1))
+            if [ "$plc_timeout_hits" -lt 4 ]; then
+                sync_kernel_hooks
+                write_state_file
+                sleep 2
+                continue
+            fi
+            plc_hold=0
+            plc_timeout_hits=0
+            log "PLC_BYPASS_RESUME status=5(timeout_expired) -> re-allow engage"
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLC_RESUME"
+        else
+            plc_timeout_hits=0
+            plc_clear_hits=$((plc_clear_hits + 1))
+            if [ "$plc_clear_hits" -lt 2 ]; then
+                sync_kernel_hooks
+                write_state_file
+                sleep 2
+                continue
+            fi
+            plc_hold=0
+            plc_clear_hits=0
+            log "PLC_BYPASS_RESUME status=${_plc_status:-NA} -> re-allow engage"
+            csv "$(date +%s.%N),$g_soc,$g_vbat_mv,$g_ibat_ma,$g_temp,$g_vbus_mv,$g_chgtype,$target_current,PLC_RESUME"
         fi
     fi
 

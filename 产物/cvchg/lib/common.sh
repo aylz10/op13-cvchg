@@ -13,7 +13,9 @@
 : "${CVCHG_PARAM_DIR:=/sys/module/cvchg/parameters}"
 : "${UFCS_CAP_MAX:=13700}"
 : "${USB_ONLINE_FILE:=/sys/class/power_supply/usb/online}"
+: "${PLC_FILE:=/sys/class/oplus_chg/common/plc}"
 _aimax=0
+_plc_status=""
 # Active module control votables (9 nodes; VOOC_DISABLE is controlled via VOOC_ENABLE while SVOOC runtime stays stock)
 : "${VOT_NODES:=UFCS_CURR PPS_CURR COOL_DOWN FV_MAX GAUGE_UPDATE UFCS_DISABLE VOOC_DISABLE PPS_DISABLE CHG_DISABLE}"
 # Legacy/stock SVOOC & wired votables: NEVER controlled or activated by this module;
@@ -132,6 +134,40 @@ read_val() {
 read_num_val() {
     read_val "$1"
     is_num "$_rv" || _rv=0
+}
+
+# Zero-fork read of ColorOS bypass charging (PLC) sysfs node ("status=<N>") into global $_plc_status.
+# Kernel enum: 0=not_support 1=not_allow 2=disable 3=enable 4=wait 5=timeout 6=unknown
+read_plc_status() {
+    local _raw=""
+    _plc_status=""
+    [ -r "$PLC_FILE" ] || return 1
+    read -r _raw < "$PLC_FILE" 2>/dev/null || return 1
+    trim_str "$_raw"; _raw=$_ts
+    case "$_raw" in
+        status=*) _raw=${_raw#status=} ;;
+    esac
+    is_num "$_raw" || return 1
+    _plc_status=$_raw
+    return 0
+}
+
+# Returns 0 when system bypass charging (PLC) is enabled or transitioning (status 3/4).
+# Fallback: if PLC_FILE is absent, inspect active PLC_VOTER on WIRED_CHARGING_DISABLE.
+plc_bypass_active() {
+    if read_plc_status; then
+        [ "$_plc_status" = "3" ] || [ "$_plc_status" = "4" ]
+        return $?
+    fi
+    if [ -r "$VOT/WIRED_CHARGING_DISABLE/status" ]; then
+        local _l
+        while IFS= read -r _l; do
+            case "$_l" in
+                *PLC_VOTER*en=1*) _plc_status="voter"; return 0 ;;
+            esac
+        done < "$VOT/WIRED_CHARGING_DISABLE/status"
+    fi
+    return 1
 }
 
 cvchg_loaded() {
@@ -260,6 +296,12 @@ set_disable_node() {
 
 mmi_restore() {
     [ "$DRY_RUN" = "1" ] && return 0
+    [ -e "$MMI" ] || return 1
+    read_val "$MMI"
+    if [ "$_rv" = "1" ]; then
+        chmod 0644 "$MMI" 2>/dev/null
+        return 0
+    fi
     vset "$MMI" 1
     local rc=$?
     chmod 0644 "$MMI" 2>/dev/null
