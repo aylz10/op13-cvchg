@@ -621,7 +621,7 @@ pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io
 }
 
 pub fn write_raw_line(path: &Path, val: &str) -> std::io::Result<()> {
-    let mut f = OpenOptions::new().write(true).open(path)?;
+    let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
     f.write_all(format!("{}\n", val).as_bytes())?;
     let _ = f.flush();
     Ok(())
@@ -925,17 +925,63 @@ pub fn mmi_restore(env: &SysEnv) -> bool {
     ok
 }
 
-pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
+/// Idempotently force `GAUGE_UPDATE` to the configured gauge refresh interval (ms).
+pub fn set_gauge_update(env: &SysEnv, rate: i64) -> bool {
+    if env.dry_run {
+        return true;
+    }
+    let rate_s = rate.clamp(100, 1000).to_string();
+    let fv_path = env.vot_dir.join("GAUGE_UPDATE/force_val");
+    let fa_path = env.vot_dir.join("GAUGE_UPDATE/force_active");
+    if !fv_path.exists() || !fa_path.exists() {
+        return false;
+    }
+    if read_trimmed(&fa_path).as_deref() == Some("1")
+        && read_trimmed(&fv_path).as_deref() == Some(rate_s.as_str())
+    {
+        return true;
+    }
+    vset(env, &fv_path, &rate_s) && vset(env, &fa_path, "1")
+}
+
+/// Clear all forced voters. When `gauge_rate` is `Some(ms)`, keep `GAUGE_UPDATE`
+/// forced to that interval so the system gauge rate recovers to the configured
+/// `GAUGE_RATE` (default 1000 ms) on unplug/release instead of being cleared to 0.
+pub fn clear_all_forces_with_gauge(env: &SysEnv, keep_chg_disable: bool, gauge_rate: Option<i64>) {
     if env.dry_run {
         return;
     }
     let _lock = DirLock::acquire(env.conf_lock_dir(), 40);
+    let gauge_target = gauge_rate.map(|r| r.clamp(100, 1000).to_string());
     for &v in VOT_NODES.iter().chain(STOCK_HANDOVER_NODES.iter()) {
         if keep_chg_disable && v == "CHG_DISABLE" {
             continue;
         }
         let fa_path = env.vot_dir.join(v).join("force_active");
         let fv_path = env.vot_dir.join(v).join("force_val");
+        let gauge_node_target = if v == "GAUGE_UPDATE" && fa_path.exists() && fv_path.exists() {
+            gauge_target.as_deref()
+        } else {
+            None
+        };
+        if let Some(target) = gauge_node_target {
+            let cur_a = read_trimmed(&fa_path).unwrap_or_default();
+            let cur_v = read_trimmed(&fv_path).unwrap_or_default();
+            if cur_a == "1" && cur_v == target {
+                continue;
+            }
+            chmod_mode(&fa_path, 0o644);
+            chmod_mode(&fv_path, 0o644);
+            if cur_v != target {
+                let _ = write_raw_line(&fv_path, target);
+            }
+            if cur_a != "1" {
+                let _ = write_raw_line(&fa_path, "1");
+            }
+            chmod_mode(&fa_path, 0o444);
+            chmod_mode(&fv_path, 0o444);
+            continue;
+        }
         if fa_path.exists() || fv_path.exists() {
             let cur_a = read_trimmed(&fa_path).unwrap_or_default();
             let cur_v = read_trimmed(&fv_path).unwrap_or_default();
@@ -956,6 +1002,10 @@ pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
     }
     drop(_lock);
     let _ = mmi_restore(env);
+}
+
+pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
+    clear_all_forces_with_gauge(env, keep_chg_disable, None);
 }
 
 pub fn sync_protocol_disables_unlocked(env: &SysEnv, ufcs: u8, vooc: u8, pps: u8) -> bool {

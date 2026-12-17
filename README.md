@@ -108,10 +108,10 @@
 主控按协议接管 `UFCS(15)` 与 `PPS(8)`，`SVOOC(14)`、`PD(6)` 或无效功率旁路交还原厂：
 
 - **功率自适应封顶**：结合 `min(adapter_power, cpa_power)`、11V 单调查表与 `ADAPTER_IMAX_VOTER`，受 `CAP_MAX`（默认 `13700 mA`）与 `PPS_CAP_MAX`（默认 `5000 mA`）约束；UFCS 按充电器实际协商功率自适应，最高可达 `13636 mA`。
-- **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；温度达到 `ENGAGE_MAX_TEMP`（默认 `500` = `50.0°C`）时清空全部活动与交接节点、关闭内核钩子并写入 `logs/.ht_hold` 完整交还原厂，回落至 `<= 48.0°C` 恢复。
+- **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；温度达到 `ENGAGE_MAX_TEMP`（默认 `500` = `50.0°C`）时清空全部控流与交接节点（`GAUGE_UPDATE` 保持 `GAUGE_RATE` 配置值）、关闭内核钩子并写入 `logs/.ht_hold` 完整交还原厂，回落至 `<= 48.0°C` 恢复。
 - **恒压、红线锁存与异常恢复**：低端压段在电量计新鲜采样门控下按 `RAMP_COARSE_MA` 粗调爬升；针对三方 PPS 内核 `±40 mV` 步进与 `±200 mA` 死区启用跟流包络上限、停升区快冲预刹车、死区防互锁与 5s 慢刷自动重触发/保守钳流（PPS 默认 `PPS_SETPOINT=4550 mV`、`LADDER_MV_MARGIN=15 mV`，阶梯末档上限 `FAILSAFE-5` 即 PPS `4565 mV` / UFCS `4570 mV`）；达到 `SOC_CV_ONLY`（`85%`）或 `VBAT_CV_ONLY` 切入只降不升的 `CV_ONLY`；`FAILSAFE`（`4575 mV`）首拍即快速降流（PPS 逐级降 `600 mA` 满足内核 `now_curr==target_curr` 门控并解锁 `-100 mV` 快降，UFCS 直降 `DERATE_FLOOR_MA`），跨有效新采样累计 3 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV` 零延迟瞬锁）锁存 `CHG_DISABLE=1`（锁存期遇瞬时 `PROTO_LOST` 亦保持锁存，优先级高于高温退出），回落 `< 4200 mV` 解锁后完整释放待高压重协商再重新接管；`BUS_DROP` 熔断后支持降温 `>= 3.0°C`、SOC `+10` 或 5 分钟自动衰减恢复；满充终止后电量跌至 `< TERM_SOC - 5` 自动复充。
 - **按需 `TIMER_RESET`（仅 UFCS）**：仅在非 CV、`< 48.0°C`、30s 内未温控降流、电流与上限余量充足且连续 3 拍检测到适配器真实降档时才执行伪插拔复位（另保留 180 分钟兜底），触发前临时屏蔽 `VOOC_DISABLE=1` 防止双协议头切至 SVOOC。
-- **内核钩子与壳温注入统一收口**：`full_hook`/`ladder_hook` 仅在 `ENGAGE` 接管期开启，`pdo_hook` 仅在 UFCS 接管期开启；`warm_hook` 与可选 `shell_back` 壳温注入（默认关闭，仅写 `shell_back/emul_temp` `35.0–45.0°C`，每拍回读自愈，不触碰 `horae` 与电池/CPU 热区）在插电在线、`< 50.0°C`、非 `FAILSAFE`、非满充且非 SVOOC 时生效；待机、高温、切 SVOOC、释放、停服或卸载一律清 `0` 还原。
+- **内核钩子与壳温注入统一收口**：`full_hook`/`ladder_hook` 仅在 `ENGAGE` 接管期开启，`pdo_hook` 仅在 UFCS 接管期开启；`warm_hook` 与可选 `shell_back` 壳温注入（默认关闭，仅写 `shell_back/emul_temp` `35.0–45.0°C`，每拍回读自愈，不触碰 `horae` 与电池/CPU 热区）在插电在线、`< 50.0°C`、非 `FAILSAFE`、非满充且非 SVOOC 时生效；待机、高温、切 SVOOC、释放、停服或卸载一律清 `0` 还原。`GAUGE_RATE` 对应的 `GAUGE_UPDATE` 电量计周期投票在拔线/释放后仍保持为 `cvchg.conf` 配置值（默认 `1000 ms`）。
 
 ### 3. 零轮询监听、守护与 WebUI
 

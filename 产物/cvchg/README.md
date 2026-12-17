@@ -18,7 +18,7 @@
 2. **闭环预测温控与 50°C 高温退回原厂**
    - **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗口计算温升速率（预测展示仅正向外推），采用匹配 $I^2 R$ 的电流缩放速度型 PI 律 + 稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）+ 极缓升流（`<= 22 mA/s`）+ **Anti-Windup**（5V/重协商/CV/实测欠流时冻结升流），允许小幅超调后平滑回落并稳在 `THERMAL_TARGET`，消除反复升降流波动。
    - **可选 `shell_back` 壳温注入（默认关闭）**：仅向 `shell_back` 热区写 `emul_temp`（范围 `35.0–45.0°C`，默认 `36.0°C`，满足内核 `|shell_back - batt_temp| <= 14.9°C` 校验），规避高目标温下壳温高出电芯撞破 `50.0°C` WARM 掉 5V；不触碰 `horae` 与电池/CPU 热保护，控充主循环每拍回读自愈，拔线、切 SVOOC、高温退回、FAILSAFE、满充或关闭开关时自动写 `0` 瞬时还原。
-   - **高温退回（`>= ENGAGE_MAX_TEMP`，默认 `500` = 50.0°C）**：清空全部 9 个活动 votable 与 3 个交接防御节点（`VOOC_CURR WIRED_FCC WIRED_ICL`），关闭内核钩子并还原壳温注入，恢复 `mmi_charging_enable=1`，写入 `logs/.ht_hold` 完整交还原厂；期间严禁再写任何 `*_DISABLE=1`。温度回落至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = 48.0°C）后清除标记并恢复协议开关。
+   - **高温退回（`>= ENGAGE_MAX_TEMP`，默认 `500` = 50.0°C）**：清空全部控流投票节点（`GAUGE_UPDATE` 保持 `GAUGE_RATE` 配置值，默认 `1000 ms`）与 3 个交接防御节点（`VOOC_CURR WIRED_FCC WIRED_ICL`），关闭内核钩子并还原壳温注入，恢复 `mmi_charging_enable=1`，写入 `logs/.ht_hold` 完整交还原厂；期间严禁再写任何 `*_DISABLE=1`。温度回落至 `<= ENGAGE_RESUME_TEMP`（默认 `480` = 48.0°C）后清除标记并恢复协议开关。
 
 3. **过压红线、`TIMER_RESET`、`BUS_DROP` 与满充复充**
    - **过压锁存**：`FAILSAFE=4575 mV` 触发首拍即快速降流（PPS 按首拍/新鲜帧相对实测电流逐级降 `600 mA`，避免与内核 `now_curr` 差值过大阻塞 `-100 mV` 快降门控；UFCS 直降 `DERATE_FLOOR_MA`），跨有效新采样（或超时保底）累计 `FAILSAFE_HOLD_TICKS=3` 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV`，默认 `4600 mV`，零延迟瞬锁）才锁存 `CHG_DISABLE=1`，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`）或拔线解锁（锁存期遇瞬时 `PROTO_LOST` 亦保持锁存不误解）；解锁后完整释放并等待高压重协商再按标准流程重新接管。**优先级高于高温交还**，即使主控异常退出且仍插电，守护服务也会保留该锁存。
@@ -105,7 +105,7 @@ cvchg/
 | 满充终止 | `TERM_CURR` | `1100` | `100..3000`（mA） |
 | 满充终止 | `TERM_SOC` | `100` | `90..100`（`%`；拔线前跌至 `< TERM_SOC - 5` 自动复充） |
 | 满充终止 | `TERM_COUNT` | `3` | `1..10`（连续达标拍数） |
-| 底层参数 | `GAUGE_RATE` | `1000` | `100..1000`（ms，电量计更新周期投票） |
+| 底层参数 | `GAUGE_RATE` | `1000` | `100..1000`（ms，电量计更新周期投票；拔线/释放后系统仍保持为该配置值，默认 `1000`） |
 | 底层参数 | `VOTABLE_DIV` | `1` | `1..10`（电流投票除数） |
 | 设备拓扑 | `CELL_SERIES` | `0` | `0`（自动识别）/ `1`（1S）/ `2`（2S） |
 

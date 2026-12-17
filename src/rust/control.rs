@@ -16,13 +16,13 @@ use crate::config::Config;
 use crate::device::{resolve_device, ResolvedDevice};
 use crate::power::cap_for_proto_scaled;
 use crate::sys::{
-    classify_module_argv, clear_all_forces, clear_kernel_hooks, cv_set, cvchg_loaded, epoch_secs,
-    epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
-    ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
-    plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val, read_proc_argv,
-    read_trimmed, set_disable_node, shell_temp_inject_active, shell_temp_inject_clear,
-    shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables, vset, write_atomic,
-    BatteryLog, SysEnv, MODULE_VERSION, VOT_NODES,
+    classify_module_argv, clear_all_forces_with_gauge, clear_kernel_hooks, cv_set, cvchg_loaded,
+    epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
+    ht_hold_is_active, ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool,
+    pid_alive, plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val,
+    read_proc_argv, read_trimmed, set_disable_node, set_gauge_update, shell_temp_inject_active,
+    shell_temp_inject_clear, shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables,
+    vset, write_atomic, BatteryLog, SysEnv, MODULE_VERSION, VOT_NODES,
 };
 
 const INTEGRAL_CLAMP: i64 = 200;
@@ -1436,7 +1436,13 @@ impl Controller {
         self.ladder_fail_logged = false;
 
         log_line(&format!("RELEASE_ALL forces (mode={})", mode));
-        clear_all_forces(&self.env, mode == "keep_chg_disable");
+        // Keep GAUGE_UPDATE at the configured GAUGE_RATE (default 1000 ms) even after
+        // unplug/release so the system gauge rate never drops back to 0.
+        clear_all_forces_with_gauge(
+            &self.env,
+            mode == "keep_chg_disable",
+            Some(self.cfg.gauge_rate),
+        );
         let _ = fs::remove_file(self.env.thermal_file());
         self.last_thermal_line.clear();
 
@@ -2011,20 +2017,10 @@ impl Controller {
             }
             if self.cfg.gauge_rate != self.gauge_last {
                 self.gauge_last = self.cfg.gauge_rate;
-                if self.engaged {
-                    if !vset(
-                        &self.env,
-                        &self.env.vot_dir.join("GAUGE_UPDATE/force_val"),
-                        &self.cfg.gauge_rate.to_string(),
-                    ) || !vset(
-                        &self.env,
-                        &self.env.vot_dir.join("GAUGE_UPDATE/force_active"),
-                        "1",
-                    ) {
-                        self.write_fail = true;
-                    }
-                    log_line(&format!("GAUGE_RATE={} hot-applied", self.cfg.gauge_rate));
+                if !set_gauge_update(&self.env, self.cfg.gauge_rate) {
+                    self.write_fail = true;
                 }
+                log_line(&format!("GAUGE_RATE={} hot-applied", self.cfg.gauge_rate));
             }
 
             if !self.fetch() {

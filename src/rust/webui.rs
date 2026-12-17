@@ -15,13 +15,14 @@ use crate::config::{conf_update_keys, conf_write_default, Config};
 use crate::device::resolve_device;
 use crate::power::cap_for_proto;
 use crate::sys::{
-    clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd, find_module_pids,
-    find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
+    clear_all_forces, clear_all_forces_with_gauge, clear_kernel_hooks, cvchg_loaded, find_cmd,
+    find_module_pids, find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
     ht_hold_clear, ht_hold_is_active, kill_module_procs, parse_i64_strict, parse_kernel_bool,
     parse_u64_strict, plc_bypass_status, plc_force_buck_active, read_battery_log, read_full,
-    read_num_val, read_trimmed, shell_temp_inject_active, shell_temp_inject_clear,
-    sync_plc_force_buck, sync_plc_force_buck_unlocked, sync_protocol_disables_unlocked,
-    write_atomic, write_raw_line, DirLock, SysEnv, MODULE_VERSION, VOT_NODES,
+    read_num_val, read_trimmed, set_gauge_update, shell_temp_inject_active,
+    shell_temp_inject_clear, sync_plc_force_buck, sync_plc_force_buck_unlocked,
+    sync_protocol_disables_unlocked, write_atomic, write_raw_line, DirLock, SysEnv,
+    MODULE_VERSION, VOT_NODES,
 };
 
 pub fn validate_csv_name(bn: &str) -> bool {
@@ -678,6 +679,7 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     let old_vooc = cfg.vooc_enable;
     let old_pps = cfg.pps_enable;
     let old_bypass_buck = cfg.bypass_force_buck;
+    let old_gauge_rate = cfg.gauge_rate;
 
     for arg in args {
         let Some((k, v)) = arg.split_once('=') else {
@@ -736,6 +738,11 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         shell_temp_inject_clear(env);
     }
 
+    // Keep the system gauge rate synced to cvchg.conf while unplugged/idle.
+    if cfg.gauge_rate != old_gauge_rate && pids.ctl_pid == 0 {
+        let _ = set_gauge_update(env, cfg.gauge_rate);
+    }
+
     (
         0,
         format!(
@@ -773,6 +780,7 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
     if pids.ctl_pid == 0 {
         clear_kernel_hooks(env);
         shell_temp_inject_clear(env);
+        let _ = set_gauge_update(env, cfg.gauge_rate);
     }
     let replug = if (old.ufcs_enable != 1 || old.vooc_enable != 1 || old.pps_enable != 1)
         && read_trimmed(&env.usb_online_file).as_deref() == Some("1")
@@ -820,7 +828,8 @@ pub fn cmd_clear_forces(env: &SysEnv) -> (i32, String) {
 
 pub fn cmd_restart_service(env: &SysEnv) -> (i32, String) {
     kill_module_procs(env, true);
-    clear_all_forces(env, false);
+    let cfg = Config::parse_file(&env.conf_path);
+    clear_all_forces_with_gauge(env, false, Some(cfg.gauge_rate));
     let _ = sync_plc_force_buck(env, false);
     clear_kernel_hooks(env);
     shell_temp_inject_clear(env);

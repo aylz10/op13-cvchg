@@ -112,9 +112,10 @@ mod tests {
     use crate::power::{cap_for_proto_with_imax, cap_from_power};
     use crate::service::{cgroup_needs_detach, ko_guard_signature, should_skip_insmod};
     use crate::sys::{
-        classify_module_argv, clear_all_forces, find_shell_back_tz, has_other_service_in_tree,
-        is_valid_cell_vbat_mv, normalize_dir, parse_tz_offset_hhmm, plc_bypass_status,
-        read_battery_log, set_disable_node, unix_to_civil_with_offset, SysEnv, VOT_NODES,
+        classify_module_argv, clear_all_forces, clear_all_forces_with_gauge, find_shell_back_tz,
+        has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir, parse_tz_offset_hhmm,
+        plc_bypass_status, read_battery_log, set_disable_node, set_gauge_update,
+        unix_to_civil_with_offset, SysEnv, VOT_NODES,
     };
     use crate::webui::{dispatch_webui, validate_csv_name};
     use std::collections::HashMap;
@@ -365,6 +366,41 @@ mod tests {
                 .trim(),
             "0"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_gauge_rate_restored_after_release() {
+        let (base, env) = make_temp_env("gauge_rate");
+        let fa = env.vot_dir.join("GAUGE_UPDATE/force_active");
+        let fv = env.vot_dir.join("GAUGE_UPDATE/force_val");
+
+        // Idempotent configured apply (default 1000 ms)
+        assert!(set_gauge_update(&env, 1000));
+        assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+        assert_eq!(fs::metadata(&fa).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // Release/unplug keeps GAUGE_UPDATE at configured rate instead of zeroing it
+        assert!(set_gauge_update(&env, 500));
+        assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "500");
+        clear_all_forces_with_gauge(&env, false, Some(1000));
+        assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+        assert_eq!(fs::metadata(&fv).unwrap().permissions().mode() & 0o777, 0o444);
+
+        // Other control nodes still cleared and explicit plain clear resets gauge node to 0/0
+        assert!(set_disable_node(&env, "UFCS_DISABLE", 1));
+        clear_all_forces(&env, false);
+        assert_eq!(
+            fs::read_to_string(env.vot_dir.join("UFCS_DISABLE/force_active"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "0");
+
         let _ = fs::remove_dir_all(&base);
     }
 
