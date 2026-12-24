@@ -15,12 +15,12 @@ use crate::control::read_effective_temp_bounds;
 use crate::device::{select_ko_for_kernel, DevicePolicy, KoSelection, PlatformCaps};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
-    classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded,
-    find_cmd, find_module_pids, format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
-    ht_hold_set, kill_module_procs, loaded_ko_abi, other_service_running, pid_alive,
-    read_battery_log, read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal,
-    shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv,
-    EXPECTED_KO_ABI,
+    classify_module_argv, clear_all_forces, clear_all_forces_with_gauge,
+    clear_control_forces_with_gauge, clear_kernel_hooks, cvchg_loaded, find_cmd, find_module_pids,
+    format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active, ht_hold_set,
+    kill_module_procs, loaded_ko_abi, other_service_running, pid_alive, read_battery_log,
+    read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal, shell_temp_inject_clear,
+    sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv, EXPECTED_KO_ABI,
 };
 
 const KEEP_LOG: usize = 2;
@@ -528,7 +528,7 @@ fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (
         }
         service_clear_hooks(env);
         let _ = sync_plc_force_buck(env, false);
-        clear_all_forces(env, false);
+        clear_all_forces_with_gauge(env, false, Some(cfg.gauge_rate));
         return (false, cfg);
     }
     if ht_hold_exists(env) {
@@ -543,7 +543,7 @@ fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (
         );
     }
     if force_clear {
-        clear_control_forces(env, false);
+        clear_control_forces_with_gauge(env, false, Some(cfg.gauge_rate));
     }
     let cfg = apply_protocol_modes(env, log_path);
     (true, cfg)
@@ -830,7 +830,7 @@ pub fn run_service(mut env: SysEnv) -> i32 {
     if ht_hold_is_active(&env, boot_bt, tb0.engage_max.0, tb0.engage_resume.0) {
         ht_hold_set(&env);
         let _ = sync_plc_force_buck(&env, false);
-        clear_all_forces(&env, false);
+        clear_all_forces_with_gauge(&env, false, Some(cfg0.gauge_rate));
         append_log(
             &log_path,
             &format!(
@@ -861,7 +861,7 @@ pub fn run_service(mut env: SysEnv) -> i32 {
             );
         }
         if !controller_running(&env) {
-            clear_control_forces(&env, false);
+            clear_control_forces_with_gauge(&env, false, Some(cfg0.gauge_rate));
             let cfg = apply_protocol_modes(&env, &log_path);
             append_log(
                 &log_path,
@@ -1013,7 +1013,8 @@ pub fn run_service(mut env: SysEnv) -> i32 {
             let _ = fs::remove_file(env.thermal_file());
             let _ = fs::remove_file(env.state_file());
             service_clear_hooks(&env);
-            clear_all_forces(&env, true);
+            let (cfg_fs, _) = load_config_and_policy(&env);
+            clear_all_forces_with_gauge(&env, true, Some(cfg_fs.gauge_rate));
             append_log(
                 &log_path,
                 &format!(
@@ -1049,7 +1050,8 @@ pub fn run_service(mut env: SysEnv) -> i32 {
 
 pub fn run_post_fs_data(env: SysEnv) -> i32 {
     kill_module_procs(&env, true);
-    clear_all_forces(&env, false);
+    let (cfg, _) = load_config_and_policy(&env);
+    clear_all_forces_with_gauge(&env, false, Some(cfg.gauge_rate));
     let _ = sync_plc_force_buck(&env, false);
     clear_kernel_hooks(&env);
     shell_temp_inject_clear(&env);
