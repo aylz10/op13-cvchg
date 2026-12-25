@@ -113,7 +113,7 @@
 
 零外部 crate 依赖纯 `std` 单二进制，采用纯函数状态机 `ControlEngine::step_tick`（`ChargePhase` ADT + `DesiredHw` 声明式幂等调谐 + 两级 Min-Vote 仲裁器）、RAII `Drop` + `catch_unwind` 紧急节点释放、开机 `.ko_insmod_pending` 崩溃循环守卫与 `ko_abi=7` 软重启旧 `.ko` 自动热替换、以及纯 Rust `.zip` 脱敏诊断包导出：
 
-主控默认统一接管 `UFCS(15)`、`SVOOC(14)` 与 `PPS(8)`，`PD(6)`、`DCP(4)` 或无效功率旁路交还原厂：
+主控默认统一接管 `UFCS(15)`、`SVOOC(14)` 与 `PPS(8)`，`PD(6)`、`DCP(4)` 或无效功率旁路交还原厂；拔线/释放后系统 `GAUGE_UPDATE` 保持 `cvchg.conf` 配置的 `GAUGE_RATE`（默认 `1000ms`），不再清零回落原厂慢刷新周期：
 
 - **三协议独立功率封顶**：结合 `min(adapter_power, cpa_power)`、11V 单调查表、`ADAPTER_IMAX_VOTER` 与独立封顶 `UFCS_CAP_MAX`（`500..13700`，按机型 DTBO 标定，自动兼容迁移旧键 `CAP_MAX`）、`PPS_CAP_MAX`（`500..6000`，与机型表及低 UFCS 解耦）、`SVOOC_CAP_MAX`（`500..12700`，100 mA 步进），并在 Stage B 强制尊重原厂安全选票（`IBUS_OVER_VOTER`、`IBAT_OVER_VOTER`、`SVOOC_CURR_OCP_VOTER` 等）。
 - **临界阻尼速度型 PI 温控、只读 `T_FG` 与统一 49.5°C 高温退回**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；叠加全协议只读 `T_FG` 软降流（`72.0–77.5°C`）；温度达到 `ENGAGE_MAX_TEMP`（默认 `495` = `49.5°C`）时清空全部强控节点、关闭内核钩子、还原壳温注入并写入 `logs/.ht_hold` 完整交还原厂，回落至 `<= 47.5°C` 恢复。

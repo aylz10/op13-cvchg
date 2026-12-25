@@ -38,8 +38,9 @@ use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
     get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
     parse_tz_offset_hhmm, plc_bypass_status, read_battery_log, read_ufcs_cap_voters,
-    set_disable_node, sync_protocol_disables, unix_to_civil_with_offset, BatteryLog, SysEnv,
-    SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES, VOT_NODES,
+    set_disable_node, set_gauge_update, sync_protocol_disables, unix_to_civil_with_offset,
+    BatteryLog, SysEnv, SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES,
+    VOT_NODES,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 use crate::webui::{dispatch_webui, read_ht_active_fast, validate_csv_name};
@@ -562,7 +563,7 @@ fn test_votable_idempotent_no_blind_write_storm() {
 
     // clear_all_forces resets UFCS_DISABLE back to 0/0 while respecting keep_chg_disable
     assert!(set_disable_node(&env, "CHG_DISABLE", 1));
-    clear_all_forces(&env, true);
+    clear_all_forces(&env, true, None);
     assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "0");
     assert_eq!(
         fs::read_to_string(env.vot_dir.join("CHG_DISABLE/force_active"))
@@ -570,13 +571,55 @@ fn test_votable_idempotent_no_blind_write_storm() {
             .trim(),
         "1"
     );
-    clear_all_forces(&env, false);
+    clear_all_forces(&env, false, None);
     assert_eq!(
         fs::read_to_string(env.vot_dir.join("CHG_DISABLE/force_active"))
             .unwrap()
             .trim(),
         "0"
     );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_gauge_rate_restored_after_unplug_release() {
+    let (base, env) = make_temp_env("gauge_restore");
+    let fa = env.vot_dir.join("GAUGE_UPDATE/force_active");
+    let fv = env.vot_dir.join("GAUGE_UPDATE/force_val");
+
+    // Configured GAUGE_RATE defaults to 1000 ms and can be hot-applied idempotently.
+    assert!(set_gauge_update(&env, 1000));
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+    assert_eq!(fs::metadata(&fa).unwrap().permissions().mode() & 0o777, 0o444);
+
+    // Active override with a different-width value, then unplug release restores config rate.
+    assert!(set_gauge_update(&env, 500));
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "500");
+    assert!(clear_control_forces(&env, false, Some(1000)));
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+    assert_eq!(fs::metadata(&fa).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(fs::metadata(&fv).unwrap().permissions().mode() & 0o777, 0o444);
+
+    // Full release also keeps configured gauge rate while clearing other nodes; later clear
+    // must truncate the longer "1000\n" value back to "0\n" cleanly.
+    assert!(set_disable_node(&env, "UFCS_DISABLE", 1));
+    assert!(clear_all_forces(&env, false, Some(1000)));
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+    assert_eq!(
+        fs::read_to_string(env.vot_dir.join("UFCS_DISABLE/force_active"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+
+    // Explicit zeroing path (uninstall/manual clear) still resets GAUGE_UPDATE to 0/0.
+    clear_all_forces(&env, false, None);
+    assert_eq!(fs::read_to_string(&fa).unwrap(), "0\n");
+    assert_eq!(fs::read_to_string(&fv).unwrap(), "0\n");
+
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -2375,7 +2418,7 @@ fn test_phase2_hal_node_groups_no_glitch_and_missing_disable_skip() {
     let ufcs_fa = env.vot_dir.join("UFCS_CURR/force_active");
     let chg_fa = env.vot_dir.join("CHG_DISABLE/force_active");
 
-    clear_control_forces(&env, true);
+    clear_control_forces(&env, true, None);
     assert_eq!(fs::read_to_string(&ufcs_fa).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&chg_fa).unwrap().trim(), "1");
     assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "1");
@@ -2388,7 +2431,7 @@ fn test_phase2_hal_node_groups_no_glitch_and_missing_disable_skip() {
     assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "1");
 
     // Full release (`clear_all_forces`) clears BOTH control and protocol-disable nodes
-    clear_all_forces(&env, false);
+    clear_all_forces(&env, false, None);
     assert_eq!(fs::read_to_string(&chg_fa).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "0");
