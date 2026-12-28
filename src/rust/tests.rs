@@ -44,8 +44,9 @@ use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
     get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
     parse_tz_offset_hhmm, plc_bypass_status, read_battery_log, read_ufcs_cap_voters,
-    set_disable_node, sync_protocol_disables, unix_to_civil_with_offset, BatteryLog, SysEnv,
-    SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES, VOT_NODES,
+    set_disable_node, set_gauge_update, sync_protocol_disables, unix_to_civil_with_offset,
+    BatteryLog, SysEnv, SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES,
+    VOT_NODES,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 use crate::webui::{classify_idle_phase, dispatch_webui, read_ht_active_fast, validate_csv_name};
@@ -791,7 +792,7 @@ fn test_votable_idempotent_no_blind_write_storm() {
 
     // clear_all_forces resets UFCS_DISABLE back to 0/0 while respecting keep_chg_disable
     assert!(set_disable_node(&env, "CHG_DISABLE", 1));
-    clear_all_forces(&env, true);
+    clear_all_forces(&env, true, None);
     assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "0");
     assert_eq!(
         fs::read_to_string(env.vot_dir.join("CHG_DISABLE/force_active"))
@@ -799,7 +800,7 @@ fn test_votable_idempotent_no_blind_write_storm() {
             .trim(),
         "1"
     );
-    clear_all_forces(&env, false);
+    clear_all_forces(&env, false, None);
     assert_eq!(
         fs::read_to_string(env.vot_dir.join("CHG_DISABLE/force_active"))
             .unwrap()
@@ -2679,7 +2680,7 @@ fn test_phase2_hal_node_groups_no_glitch_and_missing_disable_skip() {
     let ufcs_fa = env.vot_dir.join("UFCS_CURR/force_active");
     let chg_fa = env.vot_dir.join("CHG_DISABLE/force_active");
 
-    clear_control_forces(&env, true);
+    clear_control_forces(&env, true, None);
     assert_eq!(fs::read_to_string(&ufcs_fa).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&chg_fa).unwrap().trim(), "1");
     assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "1");
@@ -2692,7 +2693,7 @@ fn test_phase2_hal_node_groups_no_glitch_and_missing_disable_skip() {
     assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "1");
 
     // Full release (`clear_all_forces`) clears BOTH control and protocol-disable nodes
-    clear_all_forces(&env, false);
+    clear_all_forces(&env, false, None);
     assert_eq!(fs::read_to_string(&chg_fa).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "0");
     assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "0");
@@ -2719,6 +2720,58 @@ fn test_phase2_hal_node_groups_no_glitch_and_missing_disable_skip() {
     assert!(nodes_out.contains("FAV=UFCS_CURR|0|0\n"));
     assert!(nodes_out.contains("FAV=PPS_DISABLE|0|0\n"));
     assert!(nodes_out.contains("FAV=CHG_DISABLE|0|0\n"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_gauge_rate_restored_after_unplug_release() {
+    let (base, env) = make_temp_env("gauge_release");
+    let fa = env.vot_dir.join("GAUGE_UPDATE/force_active");
+    let fv = env.vot_dir.join("GAUGE_UPDATE/force_val");
+    let mode_of = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+    // Default config `GAUGE_RATE=1000` is applied and kept across unplug/release cleanup.
+    assert_eq!(load_config_and_policy(&env).0.gauge_rate, 1000);
+    assert!(set_gauge_update(&env, 1000));
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+    assert_eq!(mode_of(&fa), 0o444);
+    assert_eq!(mode_of(&fv), 0o444);
+
+    assert!(set_disable_node(&env, "UFCS_CURR", 1));
+    clear_control_forces(&env, false, Some(1000));
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "1000");
+    assert_eq!(
+        fs::read_to_string(env.vot_dir.join("UFCS_CURR/force_active"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(mode_of(&fa), 0o444);
+    assert_eq!(mode_of(&fv), 0o444);
+
+    // Idle WebUI `set_conf` updates `GAUGE_UPDATE` immediately; 1000 -> 500 overwrites cleanly
+    // (guards against non-truncating writes leaving "500\n0" residue).
+    let (rc, out) = dispatch_webui(
+        &env,
+        &["set_conf".into(), "GAUGE_RATE=500".into()],
+    );
+    assert_eq!(rc, 0, "set_conf failed: {}", out);
+    let cfg = load_config_and_policy(&env).0;
+    assert_eq!(cfg.gauge_rate, 500);
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "500");
+
+    // Full unplug/failsafe release preserves configured rate; explicit `None` clears to 0/0.
+    clear_all_forces(&env, false, Some(cfg.gauge_rate));
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "1");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "500");
+    clear_all_forces(&env, false, None);
+    assert_eq!(fs::read_to_string(&fa).unwrap().trim(), "0");
+    assert_eq!(fs::read_to_string(&fv).unwrap().trim(), "0");
+    assert_eq!(mode_of(&fv), 0o444);
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -2941,7 +2994,7 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
         let sup = !st.ir_drop_hold && vbat < eff.warn && vbat + g.dv_mv.max(0) < eff.warn;
         let ed = if sup && deriv < 0 { 0 } else { deriv };
         let p = cfg.kp * err + cfg.ki * st.integral + cfg.kd * ed;
-        let mut adj = if p > 0 { 1 } else if p < 0 { -1 } else { 0 };
+        let mut adj = p.signum();
         if vbat > eff.setpoint && adj > 0 {
             adj = 0;
         }
@@ -4742,7 +4795,7 @@ fn test_v230_real_device_replays_3dmark_ir_drop_high_soc_ramp_and_100w_tr_platea
     assert!(tr_hits >= 3, "3-tick debounce must trigger on 4510..4535mV plateau");
     // Above 4535mV (close to natural CV setpoint 4560mV), Timer Reset stays suppressed.
     assert!(
-        !(4536 <= eff15.setpoint - cfg.timer_reset_vbat_margin),
+        4536 > eff15.setpoint - cfg.timer_reset_vbat_margin,
         "4536mV must remain suppressed to protect CV tail"
     );
 }
@@ -11743,8 +11796,8 @@ fn test_uv_webui_set_conf_low_volt_guard_reset_and_charging_isolation() {
     assert_eq!(mode, 0o444);
 
     // 4. Charging lifecycle operations MUST NEVER disturb Mode A1 shutdown votables
-    clear_control_forces(&env, false);
-    clear_all_forces(&env, false);
+    clear_control_forces(&env, false, None);
+    clear_all_forces(&env, false, None);
     let (rc_sc, _) = dispatch_webui(&env, &["stop_and_clear".into()]);
     assert_eq!(rc_sc, 0);
     assert_eq!(
