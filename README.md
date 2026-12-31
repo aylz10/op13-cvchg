@@ -128,6 +128,7 @@
 - **无条件单级最小值仲裁（`MinArbiter`）**：所有约束只输出电流上限 `BusMa`，统一取最小值，无绕过分支；平局归因顺序固定为 `KernelSafety > Failsafe > CpHeadroom > Cap > TfgProtect > Thermal > OverVoltCut > VoltageCv`。
 - **原厂对齐执行节拍（`ActuatorPacer`）**：依据 15 款欧加原厂 `.ko` 驱动与 10 款高通 ADSP/SOCCP 固件行为对齐各协议步进与周期——UFCS 200ms 步进（PR 模式 10mA 精度 / 500mA 下限）、PPS 500ms 周期与 50mA/25mA 细步进、AP-SVOOC 100mA 步进 / 500ms 间隔与临界回滞、ADSP/SOCCP SVOOC 向下对齐合法档位表（避开向上取档与 `7300mA` 空缺档位跳档）并按 2s 初始 / 6s 稳态节奏写入；所有降流和保护指令立即下发。
 - **采样新鲜度与安全护栏**：`GaugeTracker` 按 `sample_seq` 统一判断采样更新与冻结帧（去重 `TERM_COUNT`）；过滤异常/矛盾功率占位值并对 `cap_valid` 与 ADSP `vbus` 防抖；对齐 `DUAL_CELLS` 原厂安全白名单；修复低电流 `BUS_DROP` 误判、解除离线 `FailsafeLatch` 恢复阻断、瞬态切协议保留 OVP 状态；`TIMER_RESET` 改用边沿检测（过滤瞬态 `fetch_none`）；统一 `RAMP_COARSE_MA` 慢爬升语义（`0` 关闭深度粗调，并在慢爬跟流时暂停 `TrVerify` 40s 失败倒计时）。
+- **电量计刷新周期保持**：`GAUGE_RATE`（`100..1000 ms`，默认 `1000`）在插电接管及拔线/释放（含高温退回、FAILSAFE 锁存、静置待机）后均保持为配置值并幂等强制写入 `GAUGE_UPDATE`（权限保持 `0444`）；仅卸载模块或手动清空全部强控节点时归零。
 - **闭环温控、夜间定时与 `T_FG` 阶梯防断**：30s 滑窗速度型 PI 温控 + 门控 `shell_back` 壳温注入（UFCS/PPS ≥37°C，SVOOC ≥33°C）+ 夜间定时控温窗口（`NIGHT_THERMAL_*`）+ `T_FG` 只读阶梯保护（`72.0°C` 起降流、`75.0°C` 目标、`77.5°C` 强退、`78.5°C` 底线切断，提前于原厂 `80.0°C`）+ 低温（`<15.0°C` 释放 / `>=17.0°C` 恢复）与高温（`>=49.5°C` 释放 / `<=47.5°C` 恢复）自动交还。
 - **内置关机截止电压解容（`uv_unlock/`，Mode A1）**：纯用户态操作 `GAUGE_SHUTDOWN_VOLTAGE` / `TARGET_SHUTDOWN_VOLTAGE`，启动自动解析设备树 `ddrc_strategy`（4/6 温区与 2450mV 硅碳电池、支持父节点回退），低电压下禁止抬高门槛或关闭解容，可选原子改写 `devicepolicy.xml` 禁止 1% 超级省电；检测到 `uvctl` / `uv2800` 自动让渡。
 

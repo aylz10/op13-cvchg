@@ -889,13 +889,17 @@ fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
             wr_n,
             PidStepContext::default(),
         );
-        if i < 4 {
-            assert!(out.target_current > tgt_n, "100W UFCS CC must climb at tick {}", i);
-        } else if i == 4 {
-            assert_eq!(out.adjust, -1, "100W UFCS over-setpoint must taper down");
-        } else {
-            assert_eq!(out.target_current, 3500, "thermal ceiling must clamp immediately");
-            assert_eq!(out.win_voter, VoteSource::Thermal);
+        match i.cmp(&4) {
+            std::cmp::Ordering::Less => {
+                assert!(out.target_current > tgt_n, "100W UFCS CC must climb at tick {}", i);
+            }
+            std::cmp::Ordering::Equal => {
+                assert_eq!(out.adjust, -1, "100W UFCS over-setpoint must taper down");
+            }
+            std::cmp::Ordering::Greater => {
+                assert_eq!(out.target_current, 3500, "thermal ceiling must clamp immediately");
+                assert_eq!(out.win_voter, VoteSource::Thermal);
+            }
         }
         tgt_n = out.target_current;
         if out.should_write {
@@ -2163,7 +2167,7 @@ fn test_v230_real_device_replays_3dmark_ir_drop_high_soc_ramp_and_100w_tr_platea
     }
     assert!(tr_hits >= 3, "3-tick debounce must trigger on 4510..4535mV plateau");
     assert!(
-        !(4536 <= eff15.setpoint - cfg.timer_reset_vbat_margin),
+        4536 > eff15.setpoint - cfg.timer_reset_vbat_margin,
         "4536mV must remain suppressed to protect CV tail"
     );
 }

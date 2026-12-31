@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::config::load_config_and_policy;
 use crate::sys::{
     clear_all_forces, clear_control_forces, clear_kernel_hooks, find_module_pids,
     find_module_pids_fast, format_compact_ts, format_ymd_hms, ht_hold_clear, kill_module_procs,
@@ -89,7 +90,7 @@ pub fn cmd_diag(env: &SysEnv) -> String {
 
 pub fn cmd_stop_and_clear(env: &SysEnv) -> String {
     kill_module_procs(env, true);
-    clear_all_forces(env, false);
+    clear_all_forces(env, false, None);
     let _ = sync_plc_force_buck(env, false);
     clear_kernel_hooks(env);
     shell_temp_inject_clear(env);
@@ -111,14 +112,15 @@ pub fn cmd_clear_forces(env: &SysEnv) -> (i32, String) {
     if pids.ctl_pid != 0 {
         return (1, err_out("controller_running", None));
     }
-    clear_all_forces(env, false);
+    clear_all_forces(env, false, None);
     let _ = sync_plc_force_buck(env, false);
     (0, "RESULT=ok\nCODE=ok\n".to_string())
 }
 
 pub fn cmd_restart_service(env: &SysEnv) -> (i32, String) {
     kill_module_procs(env, true);
-    clear_control_forces(env, false);
+    let gauge_rate = load_config_and_policy(env).0.gauge_rate;
+    clear_control_forces(env, false, Some(gauge_rate));
     let _ = sync_plc_force_buck(env, false);
     clear_kernel_hooks(env);
     shell_temp_inject_clear(env);

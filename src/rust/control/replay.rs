@@ -335,8 +335,8 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     let mut x = [0.0; 3];
     for i in (0..3).rev() {
         let mut s = b[i];
-        for j in (i + 1)..3 {
-            s -= a[i][j] * x[j];
+        for (j, xj) in x.iter().enumerate().skip(i + 1) {
+            s -= a[i][j] * xj;
         }
         x[i] = s / a[i][i];
     }

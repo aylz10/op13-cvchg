@@ -34,8 +34,9 @@ use crate::sys::{
     cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
     ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
     plc_bypass_status, read_battery_log, read_num_val, read_proc_argv, read_trimmed,
-    set_disable_node, shell_temp_inject_active, shell_temp_inject_clear, shell_temp_inject_set,
-    sync_plc_force_buck, sync_protocol_disables, vset, write_atomic, BatteryLog, SysEnv,
+    set_disable_node, set_gauge_update, shell_temp_inject_active, shell_temp_inject_clear,
+    shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables, vset, write_atomic,
+    BatteryLog, SysEnv,
 };
 
 // ---- Production crate-internal facade (minimal surface for main / service / device / webui) ----
@@ -732,10 +733,10 @@ impl HwReconciler {
                         if clear_proto_disables { "clear" } else { "keep" }
                     ));
                     if clear_proto_disables {
-                        clear_all_forces(env, self.chg_disabled);
+                        clear_all_forces(env, self.chg_disabled, Some(engine.cfg.gauge_rate));
                         self.last_proto_switches = None;
                     } else {
-                        clear_control_forces(env, self.chg_disabled);
+                        clear_control_forces(env, self.chg_disabled, Some(engine.cfg.gauge_rate));
                     }
                     let _ = fs::remove_file(env.thermal_file());
                     self.mode = ReconcilerMode::Released;
@@ -753,7 +754,7 @@ impl HwReconciler {
                 // Transitioning from Active UFCS/PPS/AP-SVOOC: clear FV_MAX/GAUGE_UPDATE & active curr first
                 if matches!(self.mode, ReconcilerMode::Active(_)) || self.forces_applied {
                     self.clear_hooks(env, false);
-                    clear_control_forces(env, self.chg_disabled);
+                    clear_control_forces(env, self.chg_disabled, Some(engine.cfg.gauge_rate));
                     self.mode = ReconcilerMode::Released;
                     self.forces_applied = false;
                     self.last_hw_ma = -1;
@@ -1056,8 +1057,12 @@ impl Controller {
             return;
         }
         self.conf_meta = cur_meta;
+        let old_gauge = self.engine.cfg.gauge_rate;
         let (cfg, new_policy) = load_config_and_policy(&self.env);
         let events = self.engine.apply_config_update(cfg, new_policy, now_ms(), cvchg_loaded(&self.env));
+        if self.engine.cfg.gauge_rate != old_gauge {
+            let _ = set_gauge_update(&self.env, self.engine.cfg.gauge_rate);
+        }
         self.handle_events(events);
     }
 
@@ -1673,12 +1678,13 @@ impl Controller {
         self.csv_file = None;
         log_line("CLEANUP");
         self.restore_temp_proto_disable();
+        let gauge_rate = Some(self.engine.cfg.gauge_rate);
         if self.engine.preserve_chg_disable {
-            clear_all_forces(&self.env, true);
+            clear_all_forces(&self.env, true, gauge_rate);
         } else if self.engine.clean_unplug_exit && !self.engine.is_high_temp_hold() {
-            clear_control_forces(&self.env, false);
+            clear_control_forces(&self.env, false, gauge_rate);
         } else {
-            clear_all_forces(&self.env, false);
+            clear_all_forces(&self.env, false, gauge_rate);
         }
         let _ = fs::remove_file(self.env.thermal_file());
         let _ = fs::remove_file(self.env.state_file());

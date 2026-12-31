@@ -508,8 +508,8 @@ fn test_uv_webui_set_conf_low_volt_guard_reset_and_charging_isolation() {
     assert_eq!(mode, 0o444);
 
     // 4. Charging lifecycle operations MUST NEVER disturb Mode A1 shutdown votables
-    clear_control_forces(&env, false);
-    clear_all_forces(&env, false);
+    clear_control_forces(&env, false, None);
+    clear_all_forces(&env, false, None);
     let (rc_sc, _) = dispatch_webui(&env, &["stop_and_clear".into()]);
     assert_eq!(rc_sc, 0);
     assert_eq!(

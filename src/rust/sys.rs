@@ -943,7 +943,7 @@ pub fn write_atomic(dst: &Path, content: &str, mode: u32, sync: bool) -> std::io
 }
 
 pub fn write_raw_line(path: &Path, val: &str) -> std::io::Result<()> {
-    let mut f = OpenOptions::new().write(true).open(path)?;
+    let mut f = OpenOptions::new().write(true).truncate(true).open(path)?;
     f.write_all(format!("{}\n", val).as_bytes())?;
     let _ = f.flush();
     Ok(())
@@ -1191,6 +1191,54 @@ pub fn set_disable_node_unlocked(env: &SysEnv, node: &str, val: u8) -> bool {
     ok_v && ok_a
 }
 
+/// Idempotently force `GAUGE_UPDATE` to the configured `GAUGE_RATE` (caller MUST hold
+/// `conf_lock_dir`). Missing `GAUGE_UPDATE` votables are treated as a clean skip so non-Oplus
+/// stacks degrade gracefully.
+pub fn set_gauge_update_unlocked(env: &SysEnv, rate: i64) -> bool {
+    if env.dry_run {
+        return true;
+    }
+    let dir = env.vot_dir.join("GAUGE_UPDATE");
+    if !dir.is_dir() {
+        return true;
+    }
+    let fa_path = dir.join("force_active");
+    let fv_path = dir.join("force_val");
+    if !fa_path.exists() || !fv_path.exists() {
+        return false;
+    }
+    let rate_s = rate.to_string();
+    let cur_act = read_trimmed(&fa_path).unwrap_or_default();
+    let cur_val = read_trimmed(&fv_path).unwrap_or_default();
+    if cur_act == "1" && cur_val == rate_s {
+        return true;
+    }
+    chmod_mode(&fa_path, 0o644);
+    chmod_mode(&fv_path, 0o644);
+    if cur_val != rate_s {
+        let _ = write_raw_line(&fv_path, &rate_s);
+    }
+    if cur_act != "1" {
+        let _ = write_raw_line(&fa_path, "1");
+    }
+    chmod_mode(&fa_path, 0o444);
+    chmod_mode(&fv_path, 0o444);
+    read_trimmed(&fa_path).as_deref() == Some("1")
+        && read_trimmed(&fv_path).as_deref() == Some(rate_s.as_str())
+}
+
+/// Locked wrapper around `set_gauge_update_unlocked`.
+pub fn set_gauge_update(env: &SysEnv, rate: i64) -> bool {
+    if env.dry_run {
+        return true;
+    }
+    let _lock = match DirLock::acquire(env.conf_lock_dir(), 40) {
+        Some(l) => l,
+        None => return false,
+    };
+    set_gauge_update_unlocked(env, rate)
+}
+
 pub fn set_disable_node(env: &SysEnv, node: &str, val: u8) -> bool {
     if env.dry_run {
         return true;
@@ -1247,10 +1295,21 @@ pub fn mmi_restore(env: &SysEnv) -> bool {
     ok
 }
 
-fn clear_votable_nodes_unlocked(env: &SysEnv, nodes: &[&str], keep_chg_disable: bool) {
+fn clear_votable_nodes_unlocked(
+    env: &SysEnv,
+    nodes: &[&str],
+    keep_chg_disable: bool,
+    gauge_rate: Option<i64>,
+) {
     for &v in nodes {
         if keep_chg_disable && v == "CHG_DISABLE" {
             continue;
+        }
+        if v == "GAUGE_UPDATE" {
+            if let Some(rate) = gauge_rate {
+                let _ = set_gauge_update_unlocked(env, rate);
+                continue;
+            }
         }
         let fa_path = env.vot_dir.join(v).join("force_active");
         let fv_path = env.vot_dir.join(v).join("force_val");
@@ -1276,29 +1335,30 @@ fn clear_votable_nodes_unlocked(env: &SysEnv, nodes: &[&str], keep_chg_disable: 
 
 /// Clear only control-plane + stock handover votables while leaving `PROTO_DISABLE_NODES` intact.
 /// Used for routine releases (`PROTO_LOST`, `BUS_DROP`, `PLC_BYPASS`, `DONE_FULL`, pre-start cleanup)
-/// to eliminate `1 -> 0 -> 1` protocol-disable glitches.
-pub fn clear_control_forces(env: &SysEnv, keep_chg_disable: bool) {
+/// to eliminate `1 -> 0 -> 1` protocol-disable glitches. Passing `Some(rate)` keeps `GAUGE_UPDATE`
+/// forced at the configured `GAUGE_RATE` after unplug/release; `None` releases it to stock (`0/0`).
+pub fn clear_control_forces(env: &SysEnv, keep_chg_disable: bool, gauge_rate: Option<i64>) {
     if env.dry_run {
         return;
     }
     let _lock = DirLock::acquire(env.conf_lock_dir(), 40);
-    clear_votable_nodes_unlocked(env, CONTROL_VOT_NODES, keep_chg_disable);
-    clear_votable_nodes_unlocked(env, STOCK_HANDOVER_NODES, keep_chg_disable);
+    clear_votable_nodes_unlocked(env, CONTROL_VOT_NODES, keep_chg_disable, gauge_rate);
+    clear_votable_nodes_unlocked(env, STOCK_HANDOVER_NODES, keep_chg_disable, gauge_rate);
     drop(_lock);
     let _ = mmi_restore(env);
 }
 
 /// Full force release including `PROTO_DISABLE_NODES` (`UFCS_DISABLE`, `VOOC_DISABLE`, `PPS_DISABLE`).
 /// Reserved for high-temp handover, `stop_and_clear`, `clear_forces`, `post-fs-data`, `uninstall`,
-/// and abnormal exit / failsafe teardown.
-pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
+/// and abnormal exit / failsafe teardown. `gauge_rate` semantics match `clear_control_forces`.
+pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool, gauge_rate: Option<i64>) {
     if env.dry_run {
         return;
     }
     let _lock = DirLock::acquire(env.conf_lock_dir(), 40);
-    clear_votable_nodes_unlocked(env, CONTROL_VOT_NODES, keep_chg_disable);
-    clear_votable_nodes_unlocked(env, PROTO_DISABLE_NODES, keep_chg_disable);
-    clear_votable_nodes_unlocked(env, STOCK_HANDOVER_NODES, keep_chg_disable);
+    clear_votable_nodes_unlocked(env, CONTROL_VOT_NODES, keep_chg_disable, gauge_rate);
+    clear_votable_nodes_unlocked(env, PROTO_DISABLE_NODES, keep_chg_disable, gauge_rate);
+    clear_votable_nodes_unlocked(env, STOCK_HANDOVER_NODES, keep_chg_disable, gauge_rate);
     drop(_lock);
     let _ = mmi_restore(env);
 }

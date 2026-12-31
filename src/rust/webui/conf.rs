@@ -5,8 +5,8 @@ use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy
 use crate::device::DevicePolicy;
 use crate::sys::{
     clear_kernel_hooks, cvchg_loaded, find_module_pids_fast, read_trimmed,
-    shell_temp_inject_clear, sync_plc_force_buck_unlocked, sync_protocol_disables_unlocked,
-    write_raw_line, DirLock, SysEnv,
+    set_gauge_update_unlocked, shell_temp_inject_clear, sync_plc_force_buck_unlocked,
+    sync_protocol_disables_unlocked, write_raw_line, DirLock, SysEnv,
 };
 
 use super::err_out;
@@ -29,6 +29,7 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     let old_svooc_cap = cfg.svooc_cap_max;
     let old_bypass_buck = cfg.bypass_force_buck;
     let old_cell_series = cfg.cell_series;
+    let old_gauge = cfg.gauge_rate;
     let old_uv = cfg.uv_config();
 
     let mut touched_night_win = false;
@@ -170,6 +171,10 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         }
     }
 
+    if cfg.gauge_rate != old_gauge && pids.ctl_pid == 0 {
+        let _ = set_gauge_update_unlocked(env, cfg.gauge_rate);
+    }
+
     if cfg.shell_temp_inject == 0 && pids.ctl_pid == 0 {
         shell_temp_inject_clear(env);
     }
@@ -239,6 +244,7 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
         let _ = sync_plc_force_buck_unlocked(env, false);
     }
     if pids.ctl_pid == 0 {
+        let _ = set_gauge_update_unlocked(env, cfg.gauge_rate);
         clear_kernel_hooks(env);
         shell_temp_inject_clear(env);
         if !ht_hold {

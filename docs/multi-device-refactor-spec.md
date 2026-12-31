@@ -248,7 +248,7 @@ impl CellSeries {
 
 | 分组 | 包含节点 | 清理时机 |
 | :--- | :--- | :--- |
-| `CONTROL_VOT_NODES` | `UFCS_CURR`, `PPS_CURR`, `COOL_DOWN`, `FV_MAX`, `GAUGE_UPDATE`, `CHG_DISABLE` | 常规释放（`PROTO_LOST`/`BUS_DROP`/`PLC_BYPASS`/`DONE_FULL`/启动前清理），支持 `keep_chg_disable` |
+| `CONTROL_VOT_NODES` | `UFCS_CURR`, `PPS_CURR`, `COOL_DOWN`, `FV_MAX`, `GAUGE_UPDATE`, `CHG_DISABLE` | 常规释放（`PROTO_LOST`/`BUS_DROP`/`PLC_BYPASS`/`DONE_FULL`/启动前清理），支持 `keep_chg_disable`；`gauge_rate: Some(rate)` 时 `GAUGE_UPDATE` 保持配置的 `GAUGE_RATE`，`None` 时归零 |
 | `PROTO_DISABLE_NODES` | `UFCS_DISABLE`, `VOOC_DISABLE`, `PPS_DISABLE` | **仅在**高温交还原厂、`stop_and_clear`、`clear_forces`、`post-fs-data`、`uninstall` 时全清为 `0/0`；其余场景只做幂等 `sync_protocol_disables()` |
 | `STOCK_HANDOVER_NODES` | `VOOC_CURR`, `WIRED_FCC`, `WIRED_ICL` | 仅防御性清零 |
 
